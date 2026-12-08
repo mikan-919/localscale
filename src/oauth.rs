@@ -590,6 +590,9 @@ pub(crate) fn handle_oauth_authorize_get(
             .insert(csrf_token.clone(), now + CSRF_TOKEN_TTL_SECS);
     }
 
+    const LOGO_SVG: &str = include_str!("../assets/logo.svg");
+
+    let favicon_href = format!("data:image/svg+xml,{}", url_encode(LOGO_SVG));
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -597,10 +600,13 @@ pub(crate) fn handle_oauth_authorize_get(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Authorize {server}</title>
+<link rel="icon" type="image/svg+xml" href="{favicon_href}">
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f172a; color: #e2e8f0; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; }}
   .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; max-width: 460px; width: 100%; box-shadow: 0 10px 30px rgba(0,0,0,0.4); }}
-  h1 {{ font-size: 1.25rem; margin: 0 0 12px; }}
+  .brand {{ display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }}
+  .brand svg {{ width: 32px; height: 32px; flex-shrink: 0; }}
+  h1 {{ font-size: 1.25rem; margin: 0; }}
   .meta {{ background: #0f172a; border-radius: 8px; padding: 12px; font-size: 0.85rem; margin-bottom: 16px; word-break: break-all; }}
   .meta div {{ margin: 4px 0; }}
   .label {{ color: #94a3b8; font-weight: 600; }}
@@ -613,7 +619,10 @@ pub(crate) fn handle_oauth_authorize_get(
 </head>
 <body>
 <div class="card">
-  <h1>Authorize MCP Access</h1>
+  <div class="brand">
+    {logo_svg}
+    <h1>Authorize {server}</h1>
+  </div>
   <div class="meta">
     <div><span class="label">Client:</span> {client_label}</div>
     <div><span class="label">Redirect URI:</span> {redirect_uri}</div>
@@ -640,6 +649,8 @@ pub(crate) fn handle_oauth_authorize_get(
 </body>
 </html>"#,
         server = html_escape(SERVER_NAME),
+        favicon_href = html_escape(&favicon_href),
+        logo_svg = LOGO_SVG,
         client_label = html_escape(&client_label),
         redirect_uri = html_escape(redirect_uri),
         scope = html_escape(scope),
@@ -661,7 +672,7 @@ pub(crate) fn handle_oauth_authorize_get(
             ("X-Frame-Options", "DENY"),
             (
                 "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'",
             ),
         ],
         html.as_bytes(),

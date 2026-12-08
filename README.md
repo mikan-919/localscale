@@ -1,4 +1,22 @@
-# localscale
+<div align="center">
+  <img src="assets/logo.svg" width="72" height="72" alt="localscale logo">
+  <h1>localscale</h1>
+  <p>Zero-dependency Rust MCP server with built-in Tailscale &amp; OAuth 2.1</p>
+
+  <p>
+    <a href="https://github.com/mikan-919/localscale/actions/workflows/ci.yml">
+      <img src="https://github.com/mikan-919/localscale/actions/workflows/ci.yml/badge.svg" alt="CI">
+    </a>
+    <a href="https://github.com/mikan-919/localscale/actions/workflows/release.yml">
+      <img src="https://github.com/mikan-919/localscale/actions/workflows/release.yml/badge.svg" alt="Release">
+    </a>
+    <a href="https://github.com/mikan-919/localscale/releases/latest">
+      <img src="https://img.shields.io/github/v/release/mikan-919/localscale?color=2563eb&label=release" alt="Latest Release">
+    </a>
+    <img src="https://img.shields.io/badge/dependencies-0-38bdf8" alt="Zero Dependencies">
+    <img src="https://img.shields.io/badge/rust-2024%20edition-f97316" alt="Rust 2024">
+  </p>
+</div>
 
 外部クレートを一切使わず（Rust 標準ライブラリのみ）、**単一コマンドでローカルのワークスペースをクラウドエージェント（Gemini 等）へ安全に公開できる** OAuth 2.1 対応 Streamable HTTP MCP サーバーです。
 
