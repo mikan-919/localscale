@@ -1,0 +1,130 @@
+use crate::config::now_unix;
+use crate::json::JsonValue;
+
+pub(crate) fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+
+    // Howard Hinnant's civil_from_days algorithm (UTC)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+pub(crate) fn audit_log(msg: &str) {
+    let ts = format_utc_timestamp(now_unix());
+    eprintln!("[{ts}] [audit] {msg}");
+}
+
+pub(crate) fn security_log(msg: &str) {
+    let ts = format_utc_timestamp(now_unix());
+    eprintln!("[{ts}] [security] {msg}");
+}
+
+pub(crate) fn truncate_log_val(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        let mut out: String = cleaned.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
+    match name {
+        "list_dir" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            format!("path={}", truncate_log_val(p, 120))
+        }
+        "find_files" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+            format!(
+                "path={} pattern={:?}",
+                truncate_log_val(p, 80),
+                truncate_log_val(pat, 80)
+            )
+        }
+        "search_text" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            format!(
+                "path={} query={:?}",
+                truncate_log_val(p, 80),
+                truncate_log_val(q, 80)
+            )
+        }
+        "read_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let off = args.get("offset_line").and_then(|v| v.as_u64());
+            let lim = args.get("limit_lines").and_then(|v| v.as_u64());
+            match (off, lim) {
+                (Some(o), Some(l)) => format!("path={} lines={o}+{}", truncate_log_val(p, 120), l),
+                (Some(o), None) => format!("path={} from={o}", truncate_log_val(p, 120)),
+                (None, Some(l)) => format!("path={} limit={l}", truncate_log_val(p, 120)),
+                (None, None) => format!("path={}", truncate_log_val(p, 120)),
+            }
+        }
+        "write_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let bytes = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            format!("path={} content=<{bytes} bytes>", truncate_log_val(p, 120))
+        }
+        "edit_file" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let old_len = args
+                .get("old_text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            let new_len = args
+                .get("new_text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.len())
+                .unwrap_or(0);
+            format!(
+                "path={} old=<{old_len}B> new=<{new_len}B>",
+                truncate_log_val(p, 120)
+            )
+        }
+        "delete_path" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rec = args
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            format!("path={} recursive={rec}", truncate_log_val(p, 120))
+        }
+        "run_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+            format!(
+                "cwd={} cmd={:?}",
+                truncate_log_val(cwd, 80),
+                truncate_log_val(cmd, 120)
+            )
+        }
+        _ => String::new(),
+    }
+}
+

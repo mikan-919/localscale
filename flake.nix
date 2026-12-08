@@ -1,5 +1,5 @@
 {
-  description = "Project Galois (galois-rs) — Rust + CUDA devShell (NixOS / WSL2 ready)";
+  description = "localscale — Zero-dependency Rust MCP server with built-in Tailscale Funnel/Serve";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -7,34 +7,43 @@
 
   outputs = { self, nixpkgs }:
     let
-      system = "x86_64-linux";
-      pkgs = import nixpkgs {
-        inherit system;
-        config.allowUnfree = true;
-      };
-      cuda = pkgs.cudaPackages;
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
     in
     {
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          pkgs.rustc
-          pkgs.cargo
-          pkgs.rustfmt
-          pkgs.clippy
-          pkgs.pkg-config
-          pkgs.binutils
-          cuda.cudatoolkit
-          cuda.backendStdenv.cc
-        ];
+      packages = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        {
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "localscale";
+            version = "0.3.0";
+            src = ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+          };
+        }
+      );
 
-        CUDA_PATH = "${cuda.cudatoolkit}";
-        NVCC_CCBIN = "${cuda.backendStdenv.cc}/bin/g++";
+      devShells = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              pkgs.rustc
+              pkgs.cargo
+              pkgs.rustfmt
+              pkgs.clippy
+              pkgs.tailscale
+            ];
 
-        shellHook = ''
-          export LD_LIBRARY_PATH="/usr/lib/wsl/lib:/run/opengl-driver/lib:${cuda.cudatoolkit}/lib:${cuda.cudatoolkit}/lib64:${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
-          export CUDA_ARCH="''${CUDA_ARCH:-native}"
-          echo "galois-rs devShell ready | rustc: $(rustc --version) | nvcc: $(nvcc --version | tail -n 1)"
-        '';
-      };
+            shellHook = ''
+              echo "localscale devShell ready | rustc: $(rustc --version) | tailscale: $(tailscale version | head -n 1)"
+            '';
+          };
+        }
+      );
     };
 }
