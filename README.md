@@ -93,8 +93,8 @@ localscale --ephemeral
 | --- | --- |
 | `list_dir` | ディレクトリ内のファイル・ディレクトリ一覧を取得 |
 | `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応） |
-| `find_files` | グロブ対応の再帰ファイル検索（`.git` / `target` / `node_modules` 等を自動除外） |
-| `search_text` | UTF-8 ファイル横断テキスト検索（`glob` / `case_sensitive` / バイナリ自動スキップ） |
+| `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
+| `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / バイナリ自動スキップ） |
 | `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成対応） |
 | `edit_file` | 一意一致または全置換による部分編集 |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |

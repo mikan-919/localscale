@@ -37,6 +37,7 @@
               pkgs.rustfmt
               pkgs.clippy
               pkgs.tailscale
+              pkgs.ripgrep
             ];
 
             shellHook = ''

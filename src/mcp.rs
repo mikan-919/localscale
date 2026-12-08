@@ -158,9 +158,9 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         ),
         tool_def(
             "search_text",
-            "Search for text across UTF-8 files inside the workspace root (auto-skips binary files and .git/target/node_modules).",
+            "Search for text across UTF-8 files inside the workspace root (powered by ripgrep when available; auto-skips binary files and .git/target/node_modules).",
             vec![
-                ("query", "string", "Text substring to search for"),
+                ("query", "string", "Text substring (or regex if regex=true) to search for"),
                 ("path", "string", "Relative file or directory to search in (default: '.')"),
                 (
                     "glob",
@@ -171,6 +171,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "case_sensitive",
                     "boolean",
                     "Case-sensitive search (default: true)",
+                ),
+                (
+                    "regex",
+                    "boolean",
+                    "Treat query as a regular expression (requires ripgrep; default: false)",
                 ),
                 (
                     "max_matches",

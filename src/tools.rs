@@ -1,9 +1,9 @@
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::io::Read;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -570,6 +570,10 @@ pub(crate) fn tool_find_files(args: &JsonValue, config: &Config) -> Result<Strin
         return Err(format!("not a directory: {raw_dir}"));
     }
 
+    if let Some(res) = try_rg_find_files(&start_dir, pattern, include_hidden, max_results) {
+        return res;
+    }
+
     let mut all_files = Vec::new();
     // Collect up to a generous internal cap so pattern filtering still finds matches
     collect_workspace_files(&start_dir, &start_dir, include_hidden, &mut all_files, 20_000);
@@ -606,6 +610,182 @@ pub(crate) fn tool_find_files(args: &JsonValue, config: &Config) -> Result<Strin
     Ok(out)
 }
 
+fn try_rg_find_files(
+    start_dir: &Path,
+    pattern: Option<&str>,
+    include_hidden: bool,
+    max_results: usize,
+) -> Option<Result<String, String>> {
+    let mut cmd = Command::new("rg");
+    cmd.current_dir(start_dir)
+        .args(["--files", "--color=never", "--sort=path"]);
+    if include_hidden {
+        cmd.arg("--hidden");
+    }
+    for ignored in DEFAULT_IGNORED_DIRS {
+        cmd.args(["-g", &format!("!{ignored}")]);
+    }
+    if let Some(pat) = pattern
+        && !pat.is_empty()
+    {
+        cmd.args(["-g", pat]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("failed to run rg: {e}"))),
+    };
+
+    let stdout = child.stdout.take()?;
+    let mut matched = Vec::new();
+    let mut truncated = false;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let clean = line.strip_prefix("./").unwrap_or(&line);
+        if clean.is_empty() {
+            continue;
+        }
+        if matched.len() >= max_results {
+            truncated = true;
+            let _ = child.kill();
+            break;
+        }
+        matched.push(clean.replace('\\', "/"));
+    }
+
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => return Some(Err(format!("rg wait failed: {e}"))),
+    };
+    if !truncated && !status.success() && matched.is_empty() {
+        let stderr = child
+            .stderr
+            .map(|s| read_capped(Some(s), 4096).0)
+            .unwrap_or_default();
+        if !stderr.trim().is_empty() {
+            return Some(Err(format!("rg error: {}", stderr.trim())));
+        }
+    }
+
+    if matched.is_empty() {
+        return Some(Ok("(no matching files)\n".to_string()));
+    }
+    let mut out = matched.join("\n");
+    out.push('\n');
+    if truncated {
+        out.push_str(&format!("... (truncated at {max_results} results)\n"));
+    }
+    Some(Ok(out))
+}
+
+fn try_rg_search_text(
+    root: &Path,
+    target: &Path,
+    query: &str,
+    glob: Option<&str>,
+    case_sensitive: bool,
+    regex: bool,
+    max_matches: usize,
+) -> Option<Result<String, String>> {
+    let (work_dir, target_arg) = if target.is_file() {
+        let rel = target
+            .strip_prefix(root)
+            .unwrap_or(target)
+            .to_string_lossy()
+            .replace('\\', "/");
+        (root, rel)
+    } else {
+        (target, ".".to_string())
+    };
+
+    let mut cmd = Command::new("rg");
+    cmd.current_dir(work_dir).args([
+        "--line-number",
+        "--no-heading",
+        "--with-filename",
+        "--color=never",
+        "--max-filesize=1M",
+        "--sort=path",
+    ]);
+    if !regex {
+        cmd.arg("-F");
+    }
+    if !case_sensitive {
+        cmd.arg("-i");
+    }
+    if target.is_dir() {
+        for ignored in DEFAULT_IGNORED_DIRS {
+            cmd.args(["-g", &format!("!{ignored}")]);
+        }
+    }
+    if let Some(g) = glob
+        && !g.is_empty()
+    {
+        cmd.args(["-g", g]);
+    }
+    cmd.arg("--").arg(query).arg(&target_arg);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("failed to run rg: {e}"))),
+    };
+
+    let stdout = child.stdout.take()?;
+    let mut out = String::new();
+    let mut match_count = 0usize;
+    let mut truncated = false;
+
+    for raw_line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let clean = raw_line.strip_prefix("./").unwrap_or(&raw_line);
+        if clean.is_empty() {
+            continue;
+        }
+        if match_count >= max_matches {
+            truncated = true;
+            let _ = child.kill();
+            break;
+        }
+        match_count += 1;
+        if clean.chars().count() > MAX_SEARCH_LINE_CHARS + 64 {
+            let mut s: String = clean.chars().take(MAX_SEARCH_LINE_CHARS + 64).collect();
+            s.push_str("...");
+            out.push_str(&s);
+        } else {
+            out.push_str(clean);
+        }
+        out.push('\n');
+    }
+
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => return Some(Err(format!("rg wait failed: {e}"))),
+    };
+
+    // rg exits with 0 = matches found, 1 = no matches, 2 = error
+    if !truncated && status.code() == Some(2) {
+        let stderr = child
+            .stderr
+            .map(|s| read_capped(Some(s), 4096).0)
+            .unwrap_or_default();
+        return Some(Err(format!("rg error: {}", stderr.trim())));
+    }
+
+    if match_count == 0 {
+        return Some(Ok("(no matches)\n".to_string()));
+    }
+    if truncated {
+        out.push_str(&format!("... (truncated at {max_matches} matches)\n"));
+    }
+    Some(Ok(out))
+}
+
 fn is_probably_binary(bytes: &[u8]) -> bool {
     let sample = &bytes[..bytes.len().min(8192)];
     sample.contains(&0)
@@ -625,6 +805,10 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
         .get("case_sensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let regex = args
+        .get("regex")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -632,6 +816,25 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
         .clamp(1, MAX_SEARCH_MATCHES_CAP as u64) as usize;
 
     let target = resolve_workspace_path(&config.root, raw_path, true)?;
+    if !target.is_file() && !target.is_dir() {
+        return Err(format!("not a file or directory: {raw_path}"));
+    }
+
+    if let Some(res) = try_rg_search_text(
+        &config.root,
+        &target,
+        query,
+        glob,
+        case_sensitive,
+        regex,
+        max_matches,
+    ) {
+        return res;
+    }
+
+    if regex {
+        return Err("regex search requires ripgrep (rg) installed in PATH".to_string());
+    }
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     if target.is_file() {
         let rel = target
