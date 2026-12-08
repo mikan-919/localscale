@@ -1,14 +1,22 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{Config, SERVER_NAME, SERVER_VERSION, SUPPORTED_VERSIONS};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
+use crate::tasks::{
+    tool_collect_task, tool_run_command_background, tool_stop_task, TaskManager,
+};
 use crate::tools::{
     tool_delete_path, tool_edit_file, tool_find_files, tool_list_dir, tool_read_file,
     tool_run_command, tool_search_text, tool_write_file,
 };
 
-pub(crate) fn dispatch_json_rpc(msg: &JsonValue, config: &Config) -> Option<JsonValue> {
+pub(crate) fn dispatch_json_rpc(
+    msg: &JsonValue,
+    config: &Config,
+    tasks: &Arc<TaskManager>,
+) -> Option<JsonValue> {
     let obj = match msg.as_object() {
         Some(o) => o,
         None => {
@@ -47,7 +55,7 @@ pub(crate) fn dispatch_json_rpc(msg: &JsonValue, config: &Config) -> Option<Json
         "initialize" => Ok(handle_initialize(params)),
         "ping" => Ok(JsonValue::object(vec![])),
         "tools/list" => Ok(handle_tools_list(config)),
-        "tools/call" => handle_tools_call(params, config),
+        "tools/call" => handle_tools_call(params, config, tasks),
         _ => Err((-32601, format!("Method not found: {method}"))),
     };
 
@@ -228,13 +236,47 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
     if config.allow_exec {
         tools.push(tool_def(
             "run_command",
-            "Run a shell command inside the workspace root with a strict timeout.",
+            "Run a shell command inside the workspace root (synchronously with strict timeout, or asynchronously with background=true).",
             vec![
                 ("command", "string", "Shell command to execute"),
                 ("cwd", "string", "Working directory relative to workspace root (default: '.')"),
-                ("timeout_secs", "integer", "Timeout in seconds (clamped to server max)"),
+                ("timeout_secs", "integer", "Timeout in seconds for synchronous runs (clamped to server max)"),
+                (
+                    "background",
+                    "boolean",
+                    "Run asynchronously in the background and return a task_id (default: false)",
+                ),
             ],
             &["command"],
+        ));
+        tools.push(tool_def(
+            "collect_task",
+            "Check status and collect stdout/stderr from a background task (or omit task_id to list all tasks).",
+            vec![
+                ("task_id", "string", "Task ID returned by run_command(background=true); omit to list all tasks"),
+                (
+                    "wait_secs",
+                    "integer",
+                    "Wait up to N seconds for the task to finish before returning (0-30, default: 0)",
+                ),
+                (
+                    "stdout_offset",
+                    "integer",
+                    "Byte offset for incremental stdout reading (default: 0)",
+                ),
+                (
+                    "stderr_offset",
+                    "integer",
+                    "Byte offset for incremental stderr reading (default: 0)",
+                ),
+            ],
+            &[],
+        ));
+        tools.push(tool_def(
+            "stop_task",
+            "Terminate a running background task and its subprocess tree.",
+            vec![("task_id", "string", "Task ID to stop")],
+            &["task_id"],
         ));
     }
 
@@ -302,6 +344,7 @@ pub(crate) fn tool_err(text: String) -> JsonValue {
 pub(crate) fn handle_tools_call(
     params: Option<&JsonValue>,
     config: &Config,
+    tasks: &Arc<TaskManager>,
 ) -> Result<JsonValue, (i64, String)> {
     let params = params.ok_or((-32602, "missing params".to_string()))?;
     let name = params
@@ -325,8 +368,28 @@ pub(crate) fn handle_tools_call(
         "run_command" => {
             if !config.allow_exec {
                 Err("run_command is disabled by --no-exec".to_string())
+            } else if args
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                tool_run_command_background(args, config, tasks)
             } else {
                 tool_run_command(args, config)
+            }
+        }
+        "collect_task" => {
+            if !config.allow_exec {
+                Err("collect_task is disabled by --no-exec".to_string())
+            } else {
+                tool_collect_task(args, tasks)
+            }
+        }
+        "stop_task" => {
+            if !config.allow_exec {
+                Err("stop_task is disabled by --no-exec".to_string())
+            } else {
+                tool_stop_task(args, tasks)
             }
         }
         other => return Err((-32602, format!("unknown tool: {other}"))),

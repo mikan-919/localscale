@@ -17,6 +17,14 @@ unsafe extern "C" {
 }
 
 #[cfg(unix)]
+pub(crate) fn terminate_process_group(pgid: i32) {
+    const SIGTERM: i32 = 15;
+    unsafe {
+        kill(-pgid, SIGTERM);
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn kill_process_group(pgid: i32) {
     const SIGKILL: i32 = 9;
     unsafe {

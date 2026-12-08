@@ -98,7 +98,9 @@ localscale --ephemeral
 | `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成対応） |
 | `edit_file` | 一意一致または全置換による部分編集 |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
-| `run_command` | ワークスペース内でのコマンド実行（プロセスグループ単位のタイムアウト終了、`--no-exec` で無効化可） |
+| `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、`--no-exec` で無効化可） |
+| `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・増分オフセット読取・省略で一覧表示） |
+| `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |
 
 ## 状態永続化とセキュリティ
 
@@ -115,7 +117,8 @@ localscale --ephemeral
 - `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
 - `http.rs`: HTTP/1.1 パーサ（chunked 対応）・レスポンス生成・Host 検証・同時接続制御
 - `mcp.rs`: JSON-RPC 2.0 ディスパッチャ・MCP ツール定義
-- `tools.rs`: パスサンドボックス・ファイル操作・ネイティブ検索・コマンド実行
+- `tools.rs`: パスサンドボックス・ファイル操作・ネイティブ検索・同期コマンド実行
+- `tasks.rs`: バックグラウンドタスク管理・差分出力バッファ・停止・シャットダウン時一括終了
 - `logging.rs`: 監査ログ・セキュリティログ・引数要約
 - `json.rs`: ゼロ依存 RFC 8259 JSON パーサ＆シリアライザ
 - `crypto.rs`: ゼロ依存 SHA-256 / PKCE S256 / Base64 / CSPRNG / URL・HTML エスケープ

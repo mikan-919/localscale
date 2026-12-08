@@ -118,11 +118,27 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
         "run_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+            let bg = args
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             format!(
-                "cwd={} cmd={:?}",
+                "cwd={} bg={bg} cmd={:?}",
                 truncate_log_val(cwd, 80),
                 truncate_log_val(cmd, 120)
             )
+        }
+        "collect_task" => {
+            let tid = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(list)");
+            let wait = args.get("wait_secs").and_then(|v| v.as_u64()).unwrap_or(0);
+            format!("task_id={} wait={wait}s", truncate_log_val(tid, 64))
+        }
+        "stop_task" => {
+            let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+            format!("task_id={}", truncate_log_val(tid, 64))
         }
         _ => String::new(),
     }

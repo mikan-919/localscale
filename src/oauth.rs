@@ -4,7 +4,7 @@ use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::config::{
     atomic_write_private_file, now_unix, Config, ACCESS_TOKEN_TTL_SECS, AUTH_CODE_TTL_SECS,
@@ -18,6 +18,7 @@ use crate::crypto::{
 use crate::http::{parse_basic_auth, write_http_response, HttpRequest};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, security_log, truncate_log_val};
+use crate::tasks::TaskManager;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RegisteredClient {
@@ -92,6 +93,7 @@ pub(crate) struct AppState {
     pub(crate) oauth_state_path: Option<PathBuf>,
     pub(crate) rate_limiter: Mutex<AuthRateLimiter>,
     pub(crate) active_conns: AtomicUsize,
+    pub(crate) tasks: Arc<TaskManager>,
 }
 
 impl OAuthStore {

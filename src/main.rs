@@ -46,6 +46,7 @@ mod logging;
 mod mcp;
 mod oauth;
 mod tailscale;
+mod tasks;
 mod tools;
 
 use std::io;
@@ -75,6 +76,7 @@ use crate::tailscale::{
     format_tailscale_public_url, inspect_tailscale_status, install_signal_handlers,
     TailscaleGuard, SHUTDOWN_REQUESTED,
 };
+use crate::tasks::TaskManager;
 
 fn main() {
     let mut config = match parse_args() {
@@ -224,6 +226,7 @@ fn main() {
         oauth_state_path,
         rate_limiter: Mutex::new(AuthRateLimiter::default()),
         active_conns: AtomicUsize::new(0),
+        tasks: Arc::new(TaskManager::default()),
     });
 
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
@@ -280,6 +283,7 @@ fn main() {
     }
 
     eprintln!("[{SERVER_NAME}] shutting down...");
+    state.tasks.shutdown_all();
     if let Some(mut guard) = tailscale_guard {
         guard.shutdown();
     }
@@ -523,7 +527,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
         })
         .unwrap_or(false);
 
-    match dispatch_json_rpc(&parsed, &state.config) {
+    match dispatch_json_rpc(&parsed, &state.config, &state.tasks) {
         None => write_http_response(&mut stream, 202, "Accepted", "text/plain", &[], b""),
         Some(resp_json) => {
             let serialized = resp_json.to_json_string();
@@ -571,6 +575,7 @@ mod tests {
     use crate::logging::*;
     use crate::oauth::*;
     use crate::tailscale::*;
+    use crate::tasks::*;
     use crate::tools::*;
 
     #[test]
@@ -919,6 +924,101 @@ mod tests {
         .unwrap();
         assert!(numbered.contains("# src/lib.rs (lines 2-2 of 3)"));
         assert!(numbered.contains("2 |     println!(\"Hello World\");"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_tasks_collect_incremental_and_stop() {
+        use std::sync::Arc;
+
+        let tmp = env::temp_dir().join(format!("localscale_tasks_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let cfg = Config {
+            bind: "127.0.0.1:0".to_string(),
+            root,
+            public_url: None,
+            secret: "test".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            allow_ts_users: vec![],
+            default_timeout_secs: 5,
+            max_timeout_secs: 10,
+            allow_exec: true,
+            allow_static_bearer: false,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+        };
+        let mgr = Arc::new(TaskManager::default());
+
+        // 1. Spawn fast task and wait_secs=5 to collect
+        let start_out = tool_run_command_background(
+            &JsonValue::object(vec![(
+                "command",
+                JsonValue::str("echo part1; sleep 0.1; echo part2"),
+            )]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        assert!(start_out.contains("task_id: task_1"));
+
+        let res1 = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_1")),
+                ("wait_secs", JsonValue::int(5)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(res1.contains("status: exited(0)"));
+        assert!(res1.contains("part1"));
+        assert!(res1.contains("part2"));
+
+        // Incremental offset read from end should return empty stdout
+        let next_off: usize = res1
+            .lines()
+            .find_map(|l| l.strip_prefix("next_stdout_offset: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let res2 = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_1")),
+                ("stdout_offset", JsonValue::int(next_off as i64)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+        let res2_stdout_section = res2.split("--- stdout ---\n").nth(1).unwrap();
+        assert!(!res2_stdout_section.contains("part1"));
+
+        // 2. Spawn long-running task and stop_task
+        let start_long = tool_run_command_background(
+            &JsonValue::object(vec![("command", JsonValue::str("sleep 30"))]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        assert!(start_long.contains("task_id: task_2"));
+
+        let list = tool_collect_task(&JsonValue::object(vec![]), &mgr).unwrap();
+        assert!(list.contains("task_1"));
+        assert!(list.contains("task_2"));
+        assert!(list.contains("running"));
+
+        let stopped = tool_stop_task(
+            &JsonValue::object(vec![("task_id", JsonValue::str("task_2"))]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(stopped.contains("stopped task_2"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
