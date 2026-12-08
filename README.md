@@ -15,7 +15,15 @@
 
 ## クイックスタート
 
-### ビルド
+### ワンライナーインストール
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mikan-919/localscale/main/install.sh | sh
+```
+
+デフォルトでは `~/.local/bin/localscale` にインストールされます（`LOCALSCALE_INSTALL_DIR` または `--dir <DIR>` で変更可）。
+
+### 手動ビルド
 
 ```bash
 # Cargo
