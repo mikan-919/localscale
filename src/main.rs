@@ -922,15 +922,20 @@ mod tests {
         assert!(!hits.contains("target/"));
         assert!(!hits.contains(".git/"));
 
-        let regex_hits = tool_search_text(
+        let regex_res = tool_search_text(
             &JsonValue::object(vec![
                 ("query", JsonValue::str(r"println!\(.*World")),
                 ("regex", JsonValue::Bool(true)),
             ]),
             &cfg,
-        )
-        .unwrap();
-        assert!(regex_hits.contains("src/lib.rs:2:"));
+        );
+        match regex_res {
+            Ok(regex_hits) => assert!(regex_hits.contains("src/lib.rs:2:")),
+            Err(msg) => assert!(
+                msg.contains("requires ripgrep"),
+                "unexpected regex error: {msg}"
+            ),
+        }
 
         let numbered = tool_read_file(
             &JsonValue::object(vec![
