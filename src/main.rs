@@ -57,24 +57,24 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{
-    parse_args, print_usage, SecretSource, TailscaleMode, DEFAULT_SCOPE,
-    MAX_CONCURRENT_CONNECTIONS, SERVER_NAME, SERVER_VERSION,
+    DEFAULT_SCOPE, MAX_CONCURRENT_CONNECTIONS, SERVER_NAME, SERVER_VERSION, SecretSource,
+    TailscaleMode, parse_args, print_usage,
 };
 use crate::http::{
-    infer_base_url, is_allowed_host, read_http_request, write_http_response, ConnectionSlot,
-    HttpReadError,
+    ConnectionSlot, HttpReadError, infer_base_url, is_allowed_host, read_http_request,
+    write_http_response,
 };
-use crate::json::{json_escape, JsonValue};
+use crate::json::{JsonValue, json_escape};
 use crate::logging::{security_log, truncate_log_val};
 use crate::mcp::{dispatch_json_rpc, json_rpc_error};
 use crate::oauth::{
-    check_mcp_auth, handle_auth_server_metadata, handle_oauth_authorize_get,
-    handle_oauth_authorize_post, handle_oauth_register, handle_oauth_token,
-    handle_protected_resource_metadata, AppState, AuthRateLimiter, OAuthStore,
+    AppState, AuthRateLimiter, OAuthStore, check_mcp_auth, handle_auth_server_metadata,
+    handle_oauth_authorize_get, handle_oauth_authorize_post, handle_oauth_register,
+    handle_oauth_token, handle_protected_resource_metadata,
 };
 use crate::tailscale::{
-    format_tailscale_public_url, inspect_tailscale_status, install_signal_handlers,
-    TailscaleGuard, SHUTDOWN_REQUESTED,
+    SHUTDOWN_REQUESTED, TailscaleGuard, format_tailscale_public_url, inspect_tailscale_status,
+    install_signal_handlers,
 };
 use crate::tasks::TaskManager;
 
@@ -134,9 +134,7 @@ fn main() {
         }
     };
 
-    eprintln!(
-        "[{SERVER_NAME} v{SERVER_VERSION}] listening on http://{local_addr}/mcp"
-    );
+    eprintln!("[{SERVER_NAME} v{SERVER_VERSION}] listening on http://{local_addr}/mcp");
     if let Some(ref pub_url) = config.public_url {
         eprintln!("  mcp endpoint   : {pub_url}/mcp");
     } else {
@@ -288,7 +286,6 @@ fn main() {
         guard.shutdown();
     }
 }
-
 
 fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -555,7 +552,6 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
     }
 }
 
-
 // Unit Tests
 // ============================================================================
 
@@ -624,7 +620,10 @@ mod tests {
 
     #[test]
     fn tailscale_status_and_args() {
-        assert_eq!(TailscaleMode::parse("funnel").unwrap(), TailscaleMode::Funnel);
+        assert_eq!(
+            TailscaleMode::parse("funnel").unwrap(),
+            TailscaleMode::Funnel
+        );
         assert_eq!(TailscaleMode::parse("SERVE").unwrap(), TailscaleMode::Serve);
         assert_eq!(TailscaleMode::parse("off").unwrap(), TailscaleMode::Off);
         assert!(TailscaleMode::parse("invalid").is_err());
@@ -641,7 +640,8 @@ mod tests {
             "https://box.tail123.ts.net:8443"
         );
 
-        let stopped_json = r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"box.tail123.ts.net."}}"#;
+        let stopped_json =
+            r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"box.tail123.ts.net."}}"#;
         assert!(parse_tailscale_status_json(stopped_json).is_err());
 
         let addr_lo: SocketAddr = "127.0.0.1:8787".parse().unwrap();
@@ -649,13 +649,23 @@ mod tests {
         let addr_any: SocketAddr = "0.0.0.0:9000".parse().unwrap();
         assert_eq!(tailscale_proxy_target(addr_any), "http://127.0.0.1:9000");
 
-        let fg_args = build_tailscale_args(TailscaleMode::Funnel, 443, false, "http://127.0.0.1:8787").unwrap();
+        let fg_args =
+            build_tailscale_args(TailscaleMode::Funnel, 443, false, "http://127.0.0.1:8787")
+                .unwrap();
         assert_eq!(fg_args, vec!["funnel", "--yes", "http://127.0.0.1:8787"]);
 
-        let bg_args = build_tailscale_args(TailscaleMode::Serve, 8443, true, "http://127.0.0.1:8787").unwrap();
+        let bg_args =
+            build_tailscale_args(TailscaleMode::Serve, 8443, true, "http://127.0.0.1:8787")
+                .unwrap();
         assert_eq!(
             bg_args,
-            vec!["serve", "--bg", "--yes", "--https=8443", "http://127.0.0.1:8787"]
+            vec![
+                "serve",
+                "--bg",
+                "--yes",
+                "--https=8443",
+                "http://127.0.0.1:8787"
+            ]
         );
     }
 
@@ -671,7 +681,11 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let mode = fs::metadata(tmp.join("secret")).unwrap().permissions().mode() & 0o777;
+            let mode = fs::metadata(tmp.join("secret"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600);
         }
 
@@ -725,7 +739,10 @@ mod tests {
         let loaded = OAuthStore::load_from_file(&oauth_path).unwrap();
         assert_eq!(loaded.clients.len(), 1);
         assert_eq!(loaded.clients["mcp_abc"].client_name, "Gemini");
-        assert_eq!(loaded.clients["mcp_abc"].client_secret.as_deref(), Some("sec_xyz"));
+        assert_eq!(
+            loaded.clients["mcp_abc"].client_secret.as_deref(),
+            Some("sec_xyz")
+        );
         assert!(loaded.access_tokens.contains_key("tok_valid"));
         assert!(!loaded.access_tokens.contains_key("tok_expired"));
         assert!(loaded.refresh_tokens.contains_key("rt_valid"));
@@ -792,7 +809,10 @@ mod tests {
 
         let del_args = JsonValue::object(vec![("path", JsonValue::str("alias.txt"))]);
         assert!(tool_delete_path(&del_args, &cfg).is_ok());
-        assert!(fs::symlink_metadata(&link).is_err(), "symlink should be removed");
+        assert!(
+            fs::symlink_metadata(&link).is_err(),
+            "symlink should be removed"
+        );
         assert!(target.exists(), "symlink target must remain intact");
 
         // Subprocess tree timeout test: grandchild sleep should be killed with process group

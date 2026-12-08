@@ -12,7 +12,11 @@ use crate::json::JsonValue;
 #[cfg(unix)]
 use crate::tailscale::kill_process_group;
 
-pub(crate) fn resolve_workspace_path(root: &Path, raw_path: &str, must_exist: bool) -> Result<PathBuf, String> {
+pub(crate) fn resolve_workspace_path(
+    root: &Path,
+    raw_path: &str,
+    must_exist: bool,
+) -> Result<PathBuf, String> {
     let input = Path::new(raw_path);
     let joined = if input.is_absolute() {
         input.to_path_buf()
@@ -36,8 +40,8 @@ pub(crate) fn resolve_workspace_path(root: &Path, raw_path: &str, must_exist: bo
     }
 
     if must_exist {
-        let canon = fs::canonicalize(&normalized)
-            .map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
+        let canon =
+            fs::canonicalize(&normalized).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
         if !canon.starts_with(root) {
             return Err("access denied: path resolves outside workspace root".to_string());
         }
@@ -56,8 +60,8 @@ pub(crate) fn resolve_workspace_path(root: &Path, raw_path: &str, must_exist: bo
             .ok_or_else(|| "path has no existing ancestor".to_string())?;
     }
 
-    let mut resolved = fs::canonicalize(ancestor)
-        .map_err(|e| format!("ancestor canonicalize error: {e}"))?;
+    let mut resolved =
+        fs::canonicalize(ancestor).map_err(|e| format!("ancestor canonicalize error: {e}"))?;
     if !resolved.starts_with(root) {
         return Err("access denied: path escapes workspace root".to_string());
     }
@@ -185,10 +189,8 @@ pub(crate) fn tool_write_file(args: &JsonValue, config: &Config) -> Result<Strin
         .unwrap_or(true);
 
     let path = resolve_workspace_path(&config.root, raw, false)?;
-    if create_dirs {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
-        }
+    if create_dirs && let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     fs::write(&path, content.as_bytes()).map_err(|e| format!("write_file failed: {e}"))?;
     Ok(format!("wrote {} bytes to {}", content.len(), raw))
@@ -241,7 +243,10 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
     ))
 }
 
-pub(crate) fn resolve_workspace_path_no_follow(root: &Path, raw_path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_workspace_path_no_follow(
+    root: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
     let input = Path::new(raw_path);
     let joined = if input.is_absolute() {
         input.to_path_buf()
@@ -273,8 +278,8 @@ pub(crate) fn resolve_workspace_path_no_follow(root: &Path, raw_path: &str) -> R
     let parent = normalized
         .parent()
         .ok_or_else(|| "path escapes workspace root".to_string())?;
-    let canon_parent = fs::canonicalize(parent)
-        .map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
+    let canon_parent =
+        fs::canonicalize(parent).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
     if !canon_parent.starts_with(root) {
         return Err("access denied: path resolves outside workspace root".to_string());
     }
@@ -576,7 +581,13 @@ pub(crate) fn tool_find_files(args: &JsonValue, config: &Config) -> Result<Strin
 
     let mut all_files = Vec::new();
     // Collect up to a generous internal cap so pattern filtering still finds matches
-    collect_workspace_files(&start_dir, &start_dir, include_hidden, &mut all_files, 20_000);
+    collect_workspace_files(
+        &start_dir,
+        &start_dir,
+        include_hidden,
+        &mut all_files,
+        20_000,
+    );
 
     let mut matched = Vec::new();
     let mut truncated = false;
@@ -805,10 +816,7 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
         .get("case_sensitive")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let regex = args
-        .get("regex")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -919,4 +927,3 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
     }
     Ok(out)
 }
-

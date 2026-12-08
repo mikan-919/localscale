@@ -13,7 +13,6 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-
 pub(crate) fn random_hex(num_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; num_bytes];
     let mut f = fs::File::open("/dev/urandom")
@@ -59,7 +58,7 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -120,7 +119,7 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 
 pub(crate) fn base64url_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4 + 2) / 3);
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -239,4 +238,3 @@ pub(crate) fn html_escape(s: &str) -> String {
     }
     out
 }
-

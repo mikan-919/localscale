@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use crate::config::MAX_JSON_DEPTH;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum JsonValue {
@@ -177,7 +177,11 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    pub(crate) fn parse_literal(&mut self, expected: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+    pub(crate) fn parse_literal(
+        &mut self,
+        expected: &[u8],
+        val: JsonValue,
+    ) -> Result<JsonValue, String> {
         if self.bytes[self.pos..].starts_with(expected) {
             self.pos += expected.len();
             Ok(val)
@@ -366,4 +370,3 @@ pub(crate) fn utf8_char_width(first: u8) -> Option<usize> {
         _ => None,
     }
 }
-

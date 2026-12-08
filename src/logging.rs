@@ -143,4 +143,3 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
         _ => String::new(),
     }
 }
-

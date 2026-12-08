@@ -59,7 +59,9 @@ impl OutputBuffer {
     fn slice_from(&self, offset: usize) -> (String, usize, bool) {
         let next_offset = self.base_offset.saturating_add(self.bytes.len());
         let skipped = offset < self.base_offset;
-        let start = offset.saturating_sub(self.base_offset).min(self.bytes.len());
+        let start = offset
+            .saturating_sub(self.base_offset)
+            .min(self.bytes.len());
         let text = String::from_utf8_lossy(&self.bytes[start..]).into_owned();
         (text, next_offset, skipped)
     }
@@ -256,8 +258,7 @@ impl TaskManager {
                 if now >= deadline {
                     break;
                 }
-                let (guard, timeout_res) =
-                    self.cv.wait_timeout(store, deadline - now).unwrap();
+                let (guard, timeout_res) = self.cv.wait_timeout(store, deadline - now).unwrap();
                 store = guard;
                 if timeout_res.timed_out() {
                     break;
@@ -367,7 +368,9 @@ impl TaskManager {
             .get(task_id)
             .map(|t| t.status.label())
             .unwrap_or_else(|| "stopped".to_string());
-        Ok(format!("stopped {task_id} (pid {pid}, status: {status_label})"))
+        Ok(format!(
+            "stopped {task_id} (pid {pid}, status: {status_label})"
+        ))
     }
 
     pub(crate) fn shutdown_all(&self) {

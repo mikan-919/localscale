@@ -56,8 +56,8 @@ pub(crate) struct TailscaleStatusInfo {
 }
 
 pub(crate) fn parse_tailscale_status_json(raw: &str) -> Result<TailscaleStatusInfo, String> {
-    let parsed =
-        JsonValue::parse(raw).map_err(|e| format!("failed to parse `tailscale status --json`: {e}"))?;
+    let parsed = JsonValue::parse(raw)
+        .map_err(|e| format!("failed to parse `tailscale status --json`: {e}"))?;
     let backend_state = parsed
         .get("BackendState")
         .and_then(|v| v.as_str())
@@ -285,4 +285,3 @@ impl Drop for TailscaleGuard {
         self.shutdown();
     }
 }
-

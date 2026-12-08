@@ -4,9 +4,7 @@ use std::time::Instant;
 use crate::config::{Config, SERVER_NAME, SERVER_VERSION, SUPPORTED_VERSIONS};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
-use crate::tasks::{
-    tool_collect_task, tool_run_command_background, tool_stop_task, TaskManager,
-};
+use crate::tasks::{TaskManager, tool_collect_task, tool_run_command_background, tool_stop_task};
 use crate::tools::{
     tool_delete_path, tool_edit_file, tool_find_files, tool_list_dir, tool_read_file,
     tool_run_command, tool_search_text, tool_write_file,
@@ -24,7 +22,7 @@ pub(crate) fn dispatch_json_rpc(
                 JsonValue::Null,
                 -32600,
                 "Invalid Request: expected JSON object",
-            ))
+            ));
         }
     };
 
@@ -44,10 +42,7 @@ pub(crate) fn dispatch_json_rpc(
         }
     };
 
-    let id = match id {
-        Some(id_val) => id_val,
-        None => return None,
-    };
+    let id = id?;
 
     let params = obj.get("params");
 
@@ -123,7 +118,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         tool_def(
             "list_dir",
             "List files and directories inside the workspace root.",
-            vec![("path", "string", "Relative path to directory (default: '.')")],
+            vec![(
+                "path",
+                "string",
+                "Relative path to directory (default: '.')",
+            )],
             &[],
         ),
         tool_def(
@@ -131,8 +130,16 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             "Read a UTF-8 text file inside the workspace root with optional line range and line numbers.",
             vec![
                 ("path", "string", "Relative path to file"),
-                ("offset_line", "integer", "1-based starting line number (optional)"),
-                ("limit_lines", "integer", "Maximum number of lines to return (optional)"),
+                (
+                    "offset_line",
+                    "integer",
+                    "1-based starting line number (optional)",
+                ),
+                (
+                    "limit_lines",
+                    "integer",
+                    "Maximum number of lines to return (optional)",
+                ),
                 (
                     "with_line_numbers",
                     "boolean",
@@ -145,7 +152,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             "find_files",
             "Recursively find files inside the workspace root using optional glob patterns (auto-skips .git, target, node_modules).",
             vec![
-                ("path", "string", "Relative starting directory (default: '.')"),
+                (
+                    "path",
+                    "string",
+                    "Relative starting directory (default: '.')",
+                ),
                 (
                     "pattern",
                     "string",
@@ -168,8 +179,16 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             "search_text",
             "Search for text across UTF-8 files inside the workspace root (powered by ripgrep when available; auto-skips binary files and .git/target/node_modules).",
             vec![
-                ("query", "string", "Text substring (or regex if regex=true) to search for"),
-                ("path", "string", "Relative file or directory to search in (default: '.')"),
+                (
+                    "query",
+                    "string",
+                    "Text substring (or regex if regex=true) to search for",
+                ),
+                (
+                    "path",
+                    "string",
+                    "Relative file or directory to search in (default: '.')",
+                ),
                 (
                     "glob",
                     "string",
@@ -199,7 +218,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             vec![
                 ("path", "string", "Relative path to file"),
                 ("content", "string", "Full text content to write"),
-                ("create_dirs", "boolean", "Create parent directories if missing (default: true)"),
+                (
+                    "create_dirs",
+                    "boolean",
+                    "Create parent directories if missing (default: true)",
+                ),
             ],
             &["path", "content"],
         ),
@@ -411,4 +434,3 @@ pub(crate) fn handle_tools_call(
         Err(msg) => tool_err(msg),
     })
 }
-

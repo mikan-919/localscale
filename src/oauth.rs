@@ -7,15 +7,15 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use crate::config::{
-    atomic_write_private_file, now_unix, Config, ACCESS_TOKEN_TTL_SECS, AUTH_CODE_TTL_SECS,
-    AUTH_FAIL_THRESHOLD, AUTH_LOCKOUT_BASE_SECS, AUTH_LOCKOUT_MAX_SECS, CSRF_TOKEN_TTL_SECS,
-    DEFAULT_SCOPE, MAX_PENDING_AUTH_CODES, MAX_PENDING_CSRF_TOKENS, MAX_REGISTERED_CLIENTS,
-    REFRESH_TOKEN_TTL_SECS, SERVER_NAME,
+    ACCESS_TOKEN_TTL_SECS, AUTH_CODE_TTL_SECS, AUTH_FAIL_THRESHOLD, AUTH_LOCKOUT_BASE_SECS,
+    AUTH_LOCKOUT_MAX_SECS, CSRF_TOKEN_TTL_SECS, Config, DEFAULT_SCOPE, MAX_PENDING_AUTH_CODES,
+    MAX_PENDING_CSRF_TOKENS, MAX_REGISTERED_CLIENTS, REFRESH_TOKEN_TTL_SECS, SERVER_NAME,
+    atomic_write_private_file, now_unix,
 };
 use crate::crypto::{
     constant_time_eq, html_escape, parse_form_urlencoded, pkce_s256, random_hex, url_encode,
 };
-use crate::http::{parse_basic_auth, write_http_response, HttpRequest};
+use crate::http::{HttpRequest, parse_basic_auth, write_http_response};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, security_log, truncate_log_val};
 use crate::tasks::TaskManager;
@@ -73,7 +73,8 @@ impl AuthRateLimiter {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= AUTH_FAIL_THRESHOLD {
             let exp = (self.consecutive_failures - AUTH_FAIL_THRESHOLD).min(4);
-            let secs = (AUTH_LOCKOUT_BASE_SECS.saturating_mul(1u64 << exp)).min(AUTH_LOCKOUT_MAX_SECS);
+            let secs =
+                (AUTH_LOCKOUT_BASE_SECS.saturating_mul(1u64 << exp)).min(AUTH_LOCKOUT_MAX_SECS);
             self.locked_until = now.saturating_add(secs);
             Some(secs)
         } else {
@@ -238,15 +239,18 @@ impl OAuthStore {
     }
 
     pub(crate) fn save_if_configured(&self, path: Option<&Path>) {
-        if let Some(p) = path {
-            if let Err(e) = self.save_to_file(p) {
-                eprintln!("[warn] failed to persist OAuth state: {e}");
-            }
+        if let Some(p) = path
+            && let Err(e) = self.save_to_file(p)
+        {
+            eprintln!("[warn] failed to persist OAuth state: {e}");
         }
     }
 }
 
-pub(crate) fn handle_protected_resource_metadata(stream: &mut TcpStream, base_url: &str) -> io::Result<()> {
+pub(crate) fn handle_protected_resource_metadata(
+    stream: &mut TcpStream,
+    base_url: &str,
+) -> io::Result<()> {
     let meta = JsonValue::object(vec![
         ("resource", JsonValue::String(format!("{base_url}/mcp"))),
         (
@@ -273,7 +277,10 @@ pub(crate) fn handle_protected_resource_metadata(stream: &mut TcpStream, base_ur
     )
 }
 
-pub(crate) fn handle_auth_server_metadata(stream: &mut TcpStream, base_url: &str) -> io::Result<()> {
+pub(crate) fn handle_auth_server_metadata(
+    stream: &mut TcpStream,
+    base_url: &str,
+) -> io::Result<()> {
     let meta = JsonValue::object(vec![
         ("issuer", JsonValue::str(base_url)),
         (
@@ -478,10 +485,7 @@ pub(crate) fn handle_oauth_register(
             "response_types",
             JsonValue::Array(vec![JsonValue::str("code")]),
         ),
-        (
-            "token_endpoint_auth_method",
-            JsonValue::String(auth_method),
-        ),
+        ("token_endpoint_auth_method", JsonValue::String(auth_method)),
         ("client_id_issued_at", JsonValue::int(now_unix() as i64)),
     ];
     if let Some(sec) = client_secret {
@@ -506,10 +510,16 @@ pub(crate) fn handle_oauth_authorize_get(
     state: &AppState,
 ) -> io::Result<()> {
     let params = parse_form_urlencoded(&req.query);
-    let response_type = params.get("response_type").map(String::as_str).unwrap_or("");
+    let response_type = params
+        .get("response_type")
+        .map(String::as_str)
+        .unwrap_or("");
     let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
     let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
-    let code_challenge = params.get("code_challenge").map(String::as_str).unwrap_or("");
+    let code_challenge = params
+        .get("code_challenge")
+        .map(String::as_str)
+        .unwrap_or("");
     let code_challenge_method = params
         .get("code_challenge_method")
         .map(String::as_str)
@@ -569,7 +579,11 @@ pub(crate) fn handle_oauth_authorize_get(
         let mut store = state.oauth.lock().unwrap();
         store.csrf_tokens.retain(|_, exp| *exp > now);
         if store.csrf_tokens.len() >= MAX_PENDING_CSRF_TOKENS {
-            return write_html_error(stream, 429, "Too many pending authorization sessions. Please retry shortly.");
+            return write_html_error(
+                stream,
+                429,
+                "Too many pending authorization sessions. Please retry shortly.",
+            );
         }
         store
             .csrf_tokens
@@ -645,7 +659,10 @@ pub(crate) fn handle_oauth_authorize_get(
         &[
             ("Cache-Control", "no-store"),
             ("X-Frame-Options", "DENY"),
-            ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"),
+            (
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+            ),
         ],
         html.as_bytes(),
     )
@@ -729,7 +746,14 @@ pub(crate) fn handle_oauth_authorize_post(
                 ("iss", base_url),
             ],
         );
-        return write_http_response(stream, 302, "Found", "text/plain", &[("Location", &loc)], b"");
+        return write_http_response(
+            stream,
+            302,
+            "Found",
+            "text/plain",
+            &[("Location", &loc)],
+            b"",
+        );
     }
 
     // Rate-limit passphrase verification against brute-force attacks
@@ -815,7 +839,14 @@ pub(crate) fn handle_oauth_authorize_post(
         redirect_uri,
         &[("code", &code), ("state", state_param), ("iss", base_url)],
     );
-    write_http_response(stream, 302, "Found", "text/plain", &[("Location", &loc)], b"")
+    write_http_response(
+        stream,
+        302,
+        "Found",
+        "text/plain",
+        &[("Location", &loc)],
+        b"",
+    )
 }
 
 pub(crate) fn handle_oauth_token(
@@ -861,7 +892,10 @@ pub(crate) fn handle_oauth_token(
         "authorization_code" => {
             let code = params.get("code").map(String::as_str).unwrap_or("");
             let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
-            let code_verifier = params.get("code_verifier").map(String::as_str).unwrap_or("");
+            let code_verifier = params
+                .get("code_verifier")
+                .map(String::as_str)
+                .unwrap_or("");
             let req_resource = params.get("resource").map(String::as_str);
 
             if code.is_empty() || code_verifier.is_empty() {
@@ -876,17 +910,17 @@ pub(crate) fn handle_oauth_token(
             let entry = {
                 let mut store = state.oauth.lock().unwrap();
                 // Verify client secret if registered as confidential client
-                if let Some(reg) = store.clients.get(&client_id) {
-                    if let Some(ref expected_sec) = reg.client_secret {
-                        let provided = client_secret.as_deref().unwrap_or("");
-                        if !constant_time_eq(provided.as_bytes(), expected_sec.as_bytes()) {
-                            return oauth_json_error(
-                                stream,
-                                401,
-                                "invalid_client",
-                                "invalid client_secret",
-                            );
-                        }
+                if let Some(reg) = store.clients.get(&client_id)
+                    && let Some(ref expected_sec) = reg.client_secret
+                {
+                    let provided = client_secret.as_deref().unwrap_or("");
+                    if !constant_time_eq(provided.as_bytes(), expected_sec.as_bytes()) {
+                        return oauth_json_error(
+                            stream,
+                            401,
+                            "invalid_client",
+                            "invalid client_secret",
+                        );
                     }
                 }
                 store.auth_codes.remove(code)
@@ -902,7 +936,12 @@ pub(crate) fn handle_oauth_token(
             };
 
             if now > entry.expires_at {
-                return oauth_json_error(stream, 400, "invalid_grant", "authorization code expired");
+                return oauth_json_error(
+                    stream,
+                    400,
+                    "invalid_grant",
+                    "authorization code expired",
+                );
             }
             if !client_id.is_empty() && entry.client_id != client_id {
                 return oauth_json_error(stream, 400, "invalid_grant", "client_id mismatch");
@@ -927,25 +966,34 @@ pub(crate) fn handle_oauth_token(
                 .map(str::to_string)
                 .or(entry.resource)
                 .or_else(|| Some(format!("{base_url}/mcp")));
-            if let Some(ref r) = effective_resource {
-                if !is_matching_resource(r, base_url) {
-                    return oauth_json_error(
-                        stream,
-                        400,
-                        "invalid_target",
-                        "resource parameter does not match this MCP server",
-                    );
-                }
+            if let Some(ref r) = effective_resource
+                && !is_matching_resource(r, base_url)
+            {
+                return oauth_json_error(
+                    stream,
+                    400,
+                    "invalid_target",
+                    "resource parameter does not match this MCP server",
+                );
             }
 
             audit_log(&format!(
                 "oauth token issued grant=authorization_code client_id={}",
                 truncate_log_val(&entry.client_id, 64)
             ));
-            issue_token_pair(stream, state, entry.client_id, entry.scope, effective_resource)
+            issue_token_pair(
+                stream,
+                state,
+                entry.client_id,
+                entry.scope,
+                effective_resource,
+            )
         }
         "refresh_token" => {
-            let rt = params.get("refresh_token").map(String::as_str).unwrap_or("");
+            let rt = params
+                .get("refresh_token")
+                .map(String::as_str)
+                .unwrap_or("");
             if rt.is_empty() {
                 return oauth_json_error(
                     stream,
@@ -1116,15 +1164,16 @@ pub(crate) fn build_redirect_url(base: &str, params: &[(&str, &str)]) -> String 
     out
 }
 
-
 pub(crate) fn check_mcp_auth(
     headers: &HashMap<String, String>,
     base_url: &str,
     state: &AppState,
 ) -> Result<(), (u16, &'static str, &'static str)> {
-    let auth = headers
-        .get("authorization")
-        .ok_or((401, "Unauthorized", "missing Authorization header"))?;
+    let auth = headers.get("authorization").ok_or((
+        401,
+        "Unauthorized",
+        "missing Authorization header",
+    ))?;
     let provided = auth
         .strip_prefix("Bearer ")
         .or_else(|| auth.strip_prefix("bearer "))
@@ -1136,16 +1185,16 @@ pub(crate) fn check_mcp_auth(
     {
         let now = now_unix();
         let store = state.oauth.lock().unwrap();
-        if let Some(entry) = store.access_tokens.get(provided) {
-            if now <= entry.expires_at {
-                let res_ok = entry
-                    .resource
-                    .as_deref()
-                    .map(|r| is_matching_resource(r, base_url))
-                    .unwrap_or(true);
-                if res_ok {
-                    authorized = true;
-                }
+        if let Some(entry) = store.access_tokens.get(provided)
+            && now <= entry.expires_at
+        {
+            let res_ok = entry
+                .resource
+                .as_deref()
+                .map(|r| is_matching_resource(r, base_url))
+                .unwrap_or(true);
+            if res_ok {
+                authorized = true;
             }
         }
     }

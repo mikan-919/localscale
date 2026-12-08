@@ -36,7 +36,6 @@ pub(crate) const SUPPORTED_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TailscaleMode {
     Funnel,
@@ -100,7 +99,6 @@ pub(crate) struct Config {
     pub(crate) tailscale_bin: String,
 }
 
-
 pub(crate) fn default_state_dir() -> PathBuf {
     if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("localscale");
@@ -130,10 +128,7 @@ pub(crate) fn atomic_write_private_file(path: &Path, content: &[u8]) -> Result<(
         .ok_or_else(|| format!("invalid file path '{}'", path.display()))?;
     ensure_private_dir(parent)?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state");
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
 
     let mut opts = OpenOptions::new();
@@ -162,7 +157,9 @@ pub(crate) fn atomic_write_private_file(path: &Path, content: &[u8]) -> Result<(
     })
 }
 
-pub(crate) fn load_or_create_secret(state_dir: Option<&Path>) -> Result<(String, SecretSource), String> {
+pub(crate) fn load_or_create_secret(
+    state_dir: Option<&Path>,
+) -> Result<(String, SecretSource), String> {
     let Some(dir) = state_dir else {
         return Ok((random_hex(16)?, SecretSource::GeneratedEphemeral));
     };
@@ -173,7 +170,10 @@ pub(crate) fn load_or_create_secret(state_dir: Option<&Path>) -> Result<(String,
             .map_err(|e| format!("failed to read '{}': {e}", secret_path.display()))?;
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return Ok((trimmed.to_string(), SecretSource::LoadedFromFile(secret_path)));
+            return Ok((
+                trimmed.to_string(),
+                SecretSource::LoadedFromFile(secret_path),
+            ));
         }
     }
 
@@ -232,7 +232,10 @@ pub(crate) fn parse_args() -> Result<Config, String> {
     let mut max_timeout_secs = 120u64;
     let mut allow_exec = true;
     let mut allow_static_bearer = false;
-    let mut tailscale_mode = match env::var("LOCALSCALE_TAILSCALE").ok().filter(|s| !s.is_empty()) {
+    let mut tailscale_mode = match env::var("LOCALSCALE_TAILSCALE")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         Some(v) => TailscaleMode::parse(&v)?,
         None => TailscaleMode::Funnel,
     };
@@ -320,8 +323,12 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         None => load_or_create_secret(state_dir.as_deref())?,
     };
 
-    let root = fs::canonicalize(&root_raw)
-        .map_err(|e| format!("failed to canonicalize --root '{}': {e}", root_raw.display()))?;
+    let root = fs::canonicalize(&root_raw).map_err(|e| {
+        format!(
+            "failed to canonicalize --root '{}': {e}",
+            root_raw.display()
+        )
+    })?;
     if !root.is_dir() {
         return Err(format!("--root '{}' is not a directory", root.display()));
     }
@@ -350,4 +357,3 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         tailscale_bin,
     })
 }
-

@@ -31,7 +31,6 @@ impl Drop for ConnectionSlot<'_> {
     }
 }
 
-
 pub(crate) struct HttpRequest {
     pub(crate) method: String,
     pub(crate) path: String,
@@ -64,17 +63,20 @@ pub(crate) fn infer_base_url(req: &HttpRequest, config: &Config) -> String {
     format!("{scheme}://{host}")
 }
 
-
 pub(crate) enum HttpReadError {
     PayloadTooLarge,
     BadRequest(String),
     Io(io::Error),
 }
 
-pub(crate) fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, HttpReadError> {
+pub(crate) fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<Option<HttpRequest>, HttpReadError> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).map_err(HttpReadError::Io)?;
+    let n = reader
+        .read_line(&mut request_line)
+        .map_err(HttpReadError::Io)?;
     if n == 0 {
         return Ok(None);
     }
@@ -143,9 +145,13 @@ pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, H
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).map_err(HttpReadError::Io)?;
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(HttpReadError::Io)?;
         if n == 0 {
-            return Err(HttpReadError::BadRequest("unexpected EOF in chunked body".into()));
+            return Err(HttpReadError::BadRequest(
+                "unexpected EOF in chunked body".into(),
+            ));
         }
         let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(size_hex, 16)
@@ -165,7 +171,9 @@ pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, H
         }
         let start = out.len();
         out.resize(start + chunk_size, 0);
-        reader.read_exact(&mut out[start..]).map_err(HttpReadError::Io)?;
+        reader
+            .read_exact(&mut out[start..])
+            .map_err(HttpReadError::Io)?;
         let mut crlf = String::new();
         reader.read_line(&mut crlf).map_err(HttpReadError::Io)?;
     }
@@ -198,7 +206,6 @@ pub(crate) fn write_http_response(
     }
     stream.flush()
 }
-
 
 pub(crate) fn is_allowed_host(host_header: &str, public_url: Option<&str>) -> bool {
     let host = host_header.trim().to_ascii_lowercase();
@@ -238,7 +245,10 @@ pub(crate) fn parse_basic_auth(header: Option<&String>) -> (Option<String>, Opti
     let Some(h) = header else {
         return (None, None);
     };
-    let Some(encoded) = h.strip_prefix("Basic ").or_else(|| h.strip_prefix("basic ")) else {
+    let Some(encoded) = h
+        .strip_prefix("Basic ")
+        .or_else(|| h.strip_prefix("basic "))
+    else {
         return (None, None);
     };
     let Ok(bytes) = base64_decode(encoded.trim()) else {
@@ -252,4 +262,3 @@ pub(crate) fn parse_basic_auth(header: Option<&String>) -> (Option<String>, Opti
         None => (None, None),
     }
 }
-
