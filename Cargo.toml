@@ -2,5 +2,10 @@
 name = "localscale"
 version = "0.3.0"
 edition = "2024"
+description = "Zero-dependency MCP server with built-in Tailscale & OAuth 2.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mikan-919/localscale"
+keywords = ["mcp", "mcp-server", "tailscale", "oauth", "zero-dependency"]
+categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
 
 [dependencies]

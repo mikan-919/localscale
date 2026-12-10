@@ -41,6 +41,12 @@ curl -fsSL https://raw.githubusercontent.com/mikan-919/localscale/main/install.s
 
 デフォルトでは `~/.local/bin/localscale` にインストールされます（`LOCALSCALE_INSTALL_DIR` または `--dir <DIR>` で変更可）。
 
+### Cargo
+
+```bash
+cargo install localscale
+```
+
 ### 手動ビルド
 
 ```bash
