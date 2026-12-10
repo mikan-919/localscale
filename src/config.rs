@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::crypto::random_hex;
 
 pub(crate) const SERVER_NAME: &str = "localscale";
-pub(crate) const SERVER_VERSION: &str = "0.3.0";
+pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const MAX_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub(crate) const MAX_READ_BYTES: usize = 1024 * 1024; // 1 MiB
 pub(crate) const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024; // 256 KiB per stream

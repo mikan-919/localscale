@@ -67,7 +67,7 @@ nix build
 起動するとコンソールに MCP エンドポイント URL と（初回のみ）自動生成されたパスフレーズが表示されます。
 
 ```text
-[localscale v0.3.0] listening on http://127.0.0.1:8787/mcp
+[localscale v0.3.1] listening on http://127.0.0.1:8787/mcp
   mcp endpoint   : https://<machine>.<tailnet>.ts.net/mcp
   tailscale      : funnel (managed foreground; Ctrl-C stops both)
   workspace root : /path/to/workspace
