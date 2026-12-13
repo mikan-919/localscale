@@ -208,15 +208,11 @@ impl Config {
         if mounts.iter().any(|m| m.explicit_name) {
             return true;
         }
-        // Check if mount[0] (or any single mount) strictly contains all other mounts as sub-overlays
+        // Check if mount[0] strictly contains all other mounts as sub-overlays
         let primary = &mounts[0];
-        if mounts[1..]
+        !mounts[1..]
             .iter()
             .all(|m| m.path != primary.path && m.path.starts_with(&primary.path))
-        {
-            return false;
-        }
-        true
     }
 
     pub(crate) fn find_virtual_mount(&self, name: &str) -> Option<WorkspaceMount> {
