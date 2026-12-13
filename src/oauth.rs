@@ -17,6 +17,7 @@ use crate::crypto::{
 use crate::http::{HttpConn, HttpRequest, parse_basic_auth, write_http_response};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, security_log, truncate_log_val};
+use crate::mcp::McpSessionHub;
 use crate::tasks::TaskManager;
 
 #[derive(Clone, Debug)]
@@ -95,6 +96,7 @@ pub(crate) struct AppState {
     pub(crate) rate_limiter: Mutex<AuthRateLimiter>,
     pub(crate) active_conns: AtomicUsize,
     pub(crate) tasks: Arc<TaskManager>,
+    pub(crate) mcp_hub: Arc<McpSessionHub>,
 }
 
 impl OAuthStore {

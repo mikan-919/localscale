@@ -13,30 +13,6 @@
 //! - Dynamic Client Registration (RFC 7591): `POST /oauth/register`
 //! - Authorization Code + PKCE S256 (OAuth 2.1 / RFC 7636): `GET/POST /oauth/authorize`, `POST /oauth/token`
 //! - Resource Indicators (RFC 8707) & Issuer Identification (RFC 9207)
-//!
-//! ## ビルド & テスト（依存ゼロ・単一バイナリ）
-//! ```bash
-//! cargo build --release
-//! cargo test
-//! ```
-//!
-//! ## 起動方法（単一コマンドでシークレット生成〜Tailscale Funnel まで自動起動）
-//! ```bash
-//! # 引数なしで起動（ワンタイムパスフレーズ自動生成 + Tailscale Funnel 自動起動）
-//! localscale --root "$PWD"
-//!
-//! # 固定パスフレーズを使いたい場合:
-//! LOCALSCALE_SECRET="your-secret" localscale --root "$PWD"
-//!
-//! # Tailnet 内限定にしたい場合:
-//! localscale --root "$PWD" --tailscale serve
-//!
-//! # Tailscale を手動管理 / ローカルのみで使いたい場合:
-//! localscale --root "$PWD" --tailscale off
-//!
-//! # 表示された URL（https://<マシン名>.<tailnet>.ts.net/mcp）を MCP クライアントに登録し、
-//! # ブラウザの承認画面で表示されたパスフレーズを入力して Approve を押すと接続完了！
-//! ```
 
 mod config;
 mod crypto;
@@ -54,19 +30,23 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{
     DEFAULT_SCOPE, KEEPALIVE_IDLE_TIMEOUT_SECS, MAX_CONCURRENT_CONNECTIONS, MAX_KEEPALIVE_REQUESTS,
-    SERVER_NAME, SERVER_VERSION, SecretSource, TailscaleMode, parse_args, print_usage,
+    MAX_SSE_STREAMS, SERVER_NAME, SERVER_VERSION, SecretSource, TailscaleMode, parse_args,
+    print_usage,
 };
 use crate::http::{
-    ConnectionSlot, HttpConn, HttpReadError, HttpRequest, infer_base_url, is_allowed_host,
-    read_http_request_buf, write_http_close_response, write_http_response,
+    ConnectionSlot, HttpConn, HttpReadError, HttpRequest, SseWriter, infer_base_url,
+    is_allowed_host, read_http_request_buf, write_http_close_response, write_http_response,
 };
 use crate::json::{JsonValue, json_escape};
-use crate::logging::{security_log, truncate_log_val};
-use crate::mcp::{dispatch_json_rpc_payload, json_rpc_error};
+use crate::logging::{audit_log, security_log, truncate_log_val};
+use crate::mcp::{
+    McpSessionHub, dispatch_json_rpc_payload_with_hub, json_rpc_error, payload_contains_initialize,
+    payload_expects_response, payload_has_progress_token,
+};
 use crate::oauth::{
     AppState, AuthRateLimiter, OAuthStore, check_mcp_auth, handle_auth_server_metadata,
     handle_oauth_authorize_get, handle_oauth_authorize_post, handle_oauth_register,
@@ -148,6 +128,7 @@ fn main() {
             (mode, true) => format!("{} (background --bg)", mode.as_str()),
         }
     );
+
     let oauth_state_path = config
         .state_dir
         .as_ref()
@@ -166,7 +147,49 @@ fn main() {
     let restored_tokens = initial_oauth.access_tokens.len();
     let restored_refresh = initial_oauth.refresh_tokens.len();
 
-    eprintln!("  workspace root : {}", config.root.display());
+    let tasks_dir = config.state_dir.as_ref().map(|d| d.join("tasks"));
+    let (tasks, restored_tasks_total, restored_tasks_running) =
+        match TaskManager::new(tasks_dir.clone(), config.kill_tasks_on_exit) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!(
+                    "[warn] failed to initialize persistent task dir ({e}); using in-memory tasks"
+                );
+                (Arc::new(TaskManager::default()), 0, 0)
+            }
+        };
+
+    let mounts = config.effective_mounts();
+    if mounts.len() == 1 && !config.is_virtual_multi_root() {
+        let m = &mounts[0];
+        eprintln!(
+            "  workspace root : {} ({})",
+            m.path.display(),
+            if m.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            }
+        );
+    } else {
+        eprintln!(
+            "  workspace mode : {}",
+            if config.is_virtual_multi_root() {
+                "virtual multi-root"
+            } else {
+                "single-root with sub-mount overlays"
+            }
+        );
+        for m in &mounts {
+            eprintln!(
+                "    mount {:8}: {} ({})",
+                m.name,
+                m.path.display(),
+                if m.read_only { "ro" } else { "rw" }
+            );
+        }
+    }
+
     eprintln!("  oauth 2.1      : enabled (RFC 9728 / RFC 8414 / RFC 7591 / PKCE S256)");
     match &config.secret_source {
         SecretSource::CliOrEnv => {
@@ -200,6 +223,21 @@ fn main() {
     } else {
         eprintln!("  oauth state    : ephemeral (in-memory only)");
     }
+    if let Some(ref td) = tasks_dir {
+        eprintln!(
+            "  task state     : {} (restored {} task(s), {} running; {})",
+            td.display(),
+            restored_tasks_total,
+            restored_tasks_running,
+            if config.kill_tasks_on_exit {
+                "kill on exit"
+            } else {
+                "detached on exit"
+            }
+        );
+    } else {
+        eprintln!("  task state     : ephemeral (in-memory; terminated on exit)");
+    }
     if config.allow_static_bearer {
         eprintln!("  static bearer  : enabled (--allow-static-bearer)");
     }
@@ -224,7 +262,8 @@ fn main() {
         oauth_state_path,
         rate_limiter: Mutex::new(AuthRateLimiter::default()),
         active_conns: AtomicUsize::new(0),
-        tasks: Arc::new(TaskManager::default()),
+        tasks,
+        mcp_hub: Arc::new(McpSessionHub::default()),
     });
 
     while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
@@ -281,6 +320,7 @@ fn main() {
     }
 
     eprintln!("[{SERVER_NAME}] shutting down...");
+    state.mcp_hub.cv.notify_all();
     state.tasks.shutdown_all();
     if let Some(mut guard) = tailscale_guard {
         guard.shutdown();
@@ -391,13 +431,14 @@ fn handle_single_request(
             "No Content",
             "text/plain",
             &[
-                ("Allow", "GET, POST, OPTIONS"),
+                ("Allow", "GET, POST, DELETE, OPTIONS"),
                 ("Access-Control-Allow-Origin", "*"),
-                ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+                ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
                 (
                     "Access-Control-Allow-Headers",
-                    "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id",
+                    "Content-Type, Authorization, Accept, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID",
                 ),
+                ("Access-Control-Expose-Headers", "Mcp-Session-Id"),
             ],
             b"",
         );
@@ -518,17 +559,156 @@ fn handle_single_request(
         );
     }
 
-    if req.method != "POST" {
+    let req_session_id = req
+        .headers
+        .get("mcp-session-id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    match req.method.as_str() {
+        "DELETE" => handle_mcp_delete(stream, req_session_id, state),
+        "GET" => handle_mcp_sse_get(stream, req, req_session_id, state),
+        "POST" => handle_mcp_post(stream, req, req_session_id, state),
+        _ => write_http_response(
+            stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            &[("Allow", "GET, POST, DELETE, OPTIONS")],
+            br#"{"error":"method not allowed; use GET, POST, or DELETE /mcp"}"#,
+        ),
+    }
+}
+
+fn handle_mcp_delete(
+    stream: &mut HttpConn<'_>,
+    req_session_id: Option<&str>,
+    state: &AppState,
+) -> io::Result<()> {
+    let Some(sid) = req_session_id else {
+        return write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[],
+            br#"{"error":"missing Mcp-Session-Id header"}"#,
+        );
+    };
+    if state.mcp_hub.is_terminated(sid) {
+        return write_http_response(
+            stream,
+            404,
+            "Not Found",
+            "application/json",
+            &[],
+            br#"{"error":"session not found"}"#,
+        );
+    }
+    state.mcp_hub.terminate_session(sid, &state.tasks);
+    audit_log(&format!(
+        "mcp_session=terminated sid={}",
+        truncate_log_val(sid, 64)
+    ));
+    write_http_response(
+        stream,
+        200,
+        "OK",
+        "application/json",
+        &[],
+        br#"{"status":"terminated"}"#,
+    )
+}
+
+fn handle_mcp_sse_get(
+    stream: &mut HttpConn<'_>,
+    req: &HttpRequest,
+    req_session_id: Option<&str>,
+    state: &AppState,
+) -> io::Result<()> {
+    let accepts_sse = req
+        .headers
+        .get("accept")
+        .map(|a| a.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    if !accepts_sse {
         return write_http_response(
             stream,
             405,
             "Method Not Allowed",
             "application/json",
-            &[("Allow", "POST, OPTIONS")],
-            br#"{"error":"method not allowed; use POST /mcp"}"#,
+            &[("Allow", "GET, POST, DELETE, OPTIONS")],
+            br#"{"error":"GET /mcp requires Accept: text/event-stream"}"#,
         );
     }
 
+    if let Some(sid) = req_session_id {
+        if state.mcp_hub.is_terminated(sid) {
+            return write_http_response(
+                stream,
+                404,
+                "Not Found",
+                "application/json",
+                &[],
+                br#"{"error":"session terminated"}"#,
+            );
+        }
+        state.mcp_hub.touch_session(sid);
+    }
+
+    let Some(_sse_slot) =
+        ConnectionSlot::try_acquire(&state.mcp_hub.active_sse_streams, MAX_SSE_STREAMS)
+    else {
+        return write_http_response(
+            stream,
+            503,
+            "Service Unavailable",
+            "application/json",
+            &[("Retry-After", "5")],
+            br#"{"error":"too many concurrent SSE streams"}"#,
+        );
+    };
+
+    stream.keep_alive = false;
+    let extra: Vec<(&str, &str)> = match req_session_id {
+        Some(sid) => vec![("Mcp-Session-Id", sid)],
+        None => vec![],
+    };
+    let mut sse = SseWriter::start(stream, &extra)?;
+    sse.send_comment("stream opened")?;
+
+    let mut last_ping = Instant::now();
+    while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+        match state.mcp_hub.drain_session_notifications(req_session_id) {
+            None => break,
+            Some(notifs) => {
+                for notif in notifs {
+                    if sse.send_message(&notif.to_json_string()).is_err() {
+                        return Ok(());
+                    }
+                    last_ping = Instant::now();
+                }
+            }
+        }
+        if last_ping.elapsed() >= Duration::from_secs(KEEPALIVE_IDLE_TIMEOUT_SECS) {
+            if sse.send_comment("keepalive").is_err() {
+                return Ok(());
+            }
+            last_ping = Instant::now();
+        }
+        state.mcp_hub.wait_for_session_activity(1000);
+    }
+
+    let _ = sse.finish();
+    Ok(())
+}
+
+fn handle_mcp_post(
+    stream: &mut HttpConn<'_>,
+    req: &HttpRequest,
+    req_session_id: Option<&str>,
+    state: &AppState,
+) -> io::Result<()> {
     let body_str = match std::str::from_utf8(&req.body) {
         Ok(s) => s,
         Err(_) => {
@@ -558,55 +738,122 @@ fn handle_single_request(
         }
     };
 
-    let wants_sse_only = req
-        .headers
-        .get("accept")
-        .map(|a| {
-            let low = a.to_ascii_lowercase();
-            low.contains("text/event-stream")
-                && !low.contains("application/json")
-                && !low.contains("*/*")
-        })
-        .unwrap_or(false);
+    let is_init = payload_contains_initialize(&parsed);
+    if let Some(sid) = req_session_id {
+        if !is_init && state.mcp_hub.is_terminated(sid) {
+            return write_http_response(
+                stream,
+                404,
+                "Not Found",
+                "application/json",
+                &[],
+                br#"{"error":"session terminated"}"#,
+            );
+        }
+        if !state.mcp_hub.is_terminated(sid) {
+            state.mcp_hub.touch_session(sid);
+        }
+    }
 
-    match dispatch_json_rpc_payload(&parsed, &state.config, &state.tasks) {
-        None => write_http_response(stream, 202, "Accepted", "text/plain", &[], b""),
-        Some(resp_json) => {
-            if wants_sse_only {
-                let mut sse = String::new();
-                match &resp_json {
-                    JsonValue::Array(items) => {
-                        for item in items {
-                            sse.push_str("event: message\ndata: ");
-                            sse.push_str(&item.to_json_string());
-                            sse.push_str("\n\n");
-                        }
-                    }
-                    other => {
-                        sse.push_str("event: message\ndata: ");
-                        sse.push_str(&other.to_json_string());
-                        sse.push_str("\n\n");
+    let created_sid = if is_init {
+        state.mcp_hub.create_session().ok()
+    } else {
+        None
+    };
+    let active_sid = created_sid.as_deref().or(req_session_id);
+    let extra_headers: Vec<(&str, &str)> = match active_sid {
+        Some(sid) => vec![("Mcp-Session-Id", sid)],
+        None => vec![],
+    };
+
+    // Pure notifications (e.g. notifications/initialized, notifications/cancelled) return 202
+    if !payload_expects_response(&parsed) {
+        let mut noop = |_notif: JsonValue| {};
+        let _ = dispatch_json_rpc_payload_with_hub(
+            &parsed,
+            &state.config,
+            &state.tasks,
+            &state.mcp_hub,
+            active_sid,
+            &mut noop,
+        );
+        return write_http_response(stream, 202, "Accepted", "text/plain", &extra_headers, b"");
+    }
+
+    let (accept_sse, accept_json) = match req.headers.get("accept") {
+        Some(a) => {
+            let low = a.to_ascii_lowercase();
+            let sse = low.contains("text/event-stream");
+            let json = low.contains("application/json") || low.contains("*/*");
+            (sse, json)
+        }
+        None => (false, true),
+    };
+    let stream_sse =
+        (accept_sse && !accept_json) || (accept_sse && payload_has_progress_token(&parsed));
+
+    if stream_sse {
+        let mut sse = SseWriter::start(stream, &extra_headers)?;
+        let mut stream_err: Option<io::Error> = None;
+        let resp_opt = {
+            let mut emit = |notif: JsonValue| {
+                if stream_err.is_none()
+                    && let Err(e) = sse.send_message(&notif.to_json_string())
+                {
+                    stream_err = Some(e);
+                }
+            };
+            dispatch_json_rpc_payload_with_hub(
+                &parsed,
+                &state.config,
+                &state.tasks,
+                &state.mcp_hub,
+                active_sid,
+                &mut emit,
+            )
+        };
+        if let Some(e) = stream_err {
+            return Err(e);
+        }
+        if let Some(resp_json) = resp_opt {
+            match &resp_json {
+                JsonValue::Array(items) => {
+                    for item in items {
+                        sse.send_message(&item.to_json_string())?;
                     }
                 }
-                write_http_response(
-                    stream,
-                    200,
-                    "OK",
-                    "text/event-stream",
-                    &[("Cache-Control", "no-cache")],
-                    sse.as_bytes(),
-                )
-            } else {
-                let serialized = resp_json.to_json_string();
-                write_http_response(
-                    stream,
-                    200,
-                    "OK",
-                    "application/json",
-                    &[],
-                    serialized.as_bytes(),
-                )
+                other => {
+                    sse.send_message(&other.to_json_string())?;
+                }
             }
+        }
+        return sse.finish();
+    }
+
+    let mut emit_to_session = |notif: JsonValue| {
+        if let Some(sid) = active_sid {
+            state.mcp_hub.push_session_notification(sid, notif);
+        }
+    };
+    match dispatch_json_rpc_payload_with_hub(
+        &parsed,
+        &state.config,
+        &state.tasks,
+        &state.mcp_hub,
+        active_sid,
+        &mut emit_to_session,
+    ) {
+        None => write_http_response(stream, 202, "Accepted", "text/plain", &extra_headers, b""),
+        Some(resp_json) => {
+            let serialized = resp_json.to_json_string();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                &extra_headers,
+                serialized.as_bytes(),
+            )
         }
     }
 }
@@ -621,6 +868,7 @@ mod tests {
     use std::net::SocketAddr;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use crate::config::*;
@@ -628,14 +876,36 @@ mod tests {
     use crate::http::*;
     use crate::json::*;
     use crate::logging::*;
+    use crate::mcp::*;
     use crate::oauth::*;
     use crate::tailscale::*;
     use crate::tasks::*;
     use crate::tools::*;
 
+    fn test_config(root: PathBuf, allow_exec: bool) -> Config {
+        Config {
+            bind: "127.0.0.1:0".to_string(),
+            root,
+            mounts: vec![],
+            public_url: None,
+            secret: "test".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            kill_tasks_on_exit: true,
+            allow_ts_users: vec![],
+            default_timeout_secs: 5,
+            max_timeout_secs: 10,
+            allow_exec,
+            allow_static_bearer: false,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+        }
+    }
+
     #[test]
     fn sha256_and_pkce_rfc7636_vector() {
-        // FIPS 180-4 "abc"
         let digest = sha256(b"abc");
         let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
@@ -643,7 +913,6 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
-        // RFC 7636 Appendix B test vector
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         assert_eq!(
             pkce_s256(verifier),
@@ -733,7 +1002,6 @@ mod tests {
         let tmp = env::temp_dir().join(format!("localscale_state_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
 
-        // 1. First run creates secret file with 0600 permissions
         let (sec1, src1) = load_or_create_secret(Some(&tmp)).unwrap();
         assert_eq!(sec1.len(), 32);
         assert!(matches!(src1, SecretSource::GeneratedAndSaved(_)));
@@ -748,12 +1016,10 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // 2. Second run reloads the exact same secret
         let (sec2, src2) = load_or_create_secret(Some(&tmp)).unwrap();
         assert_eq!(sec1, sec2);
         assert!(matches!(src2, SecretSource::LoadedFromFile(_)));
 
-        // 3. OAuthStore save & reload roundtrip (prunes expired tokens)
         let now = now_unix();
         let mut store = OAuthStore::default();
         store.clients.insert(
@@ -825,7 +1091,6 @@ mod tests {
         assert_eq!(rl.check_locked(t + 10), Some(AUTH_LOCKOUT_BASE_SECS - 10));
         assert_eq!(rl.check_locked(t + AUTH_LOCKOUT_BASE_SECS), None);
 
-        // Next failure doubles lockout
         assert_eq!(
             rl.record_failure(t + AUTH_LOCKOUT_BASE_SECS),
             Some(AUTH_LOCKOUT_BASE_SECS * 2)
@@ -849,23 +1114,9 @@ mod tests {
         let link = root.join("alias.txt");
         symlink(&target, &link).unwrap();
 
-        let cfg = Config {
-            bind: "127.0.0.1:0".to_string(),
-            root: root.clone(),
-            public_url: None,
-            secret: "test".to_string(),
-            secret_source: SecretSource::CliOrEnv,
-            state_dir: None,
-            allow_ts_users: vec![],
-            default_timeout_secs: 1,
-            max_timeout_secs: 5,
-            allow_exec: true,
-            allow_static_bearer: false,
-            tailscale_mode: TailscaleMode::Off,
-            tailscale_https_port: 443,
-            tailscale_bg: false,
-            tailscale_bin: "tailscale".to_string(),
-        };
+        let mut cfg = test_config(root.clone(), true);
+        cfg.default_timeout_secs = 1;
+        cfg.max_timeout_secs = 5;
 
         let del_args = JsonValue::object(vec![("path", JsonValue::str("alias.txt"))]);
         assert!(tool_delete_path(&del_args, &cfg).is_ok());
@@ -875,7 +1126,6 @@ mod tests {
         );
         assert!(target.exists(), "symlink target must remain intact");
 
-        // Subprocess tree timeout test: grandchild sleep should be killed with process group
         let cmd_args = JsonValue::object(vec![
             ("command", JsonValue::str("sh -c 'sleep 30' & wait")),
             ("timeout_secs", JsonValue::int(1)),
@@ -954,23 +1204,7 @@ mod tests {
         fs::write(tmp.join(".git/config"), "Hello from git\n").unwrap();
 
         let root = fs::canonicalize(&tmp).unwrap();
-        let cfg = Config {
-            bind: "127.0.0.1:0".to_string(),
-            root,
-            public_url: None,
-            secret: "test".to_string(),
-            secret_source: SecretSource::CliOrEnv,
-            state_dir: None,
-            allow_ts_users: vec![],
-            default_timeout_secs: 5,
-            max_timeout_secs: 10,
-            allow_exec: false,
-            allow_static_bearer: false,
-            tailscale_mode: TailscaleMode::Off,
-            tailscale_https_port: 443,
-            tailscale_bg: false,
-            tailscale_bin: "tailscale".to_string(),
-        };
+        let cfg = test_config(root, false);
 
         let found = tool_find_files(
             &JsonValue::object(vec![("pattern", JsonValue::str("*.rs"))]),
@@ -1033,26 +1267,9 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let root = fs::canonicalize(&tmp).unwrap();
 
-        let cfg = Config {
-            bind: "127.0.0.1:0".to_string(),
-            root,
-            public_url: None,
-            secret: "test".to_string(),
-            secret_source: SecretSource::CliOrEnv,
-            state_dir: None,
-            allow_ts_users: vec![],
-            default_timeout_secs: 5,
-            max_timeout_secs: 10,
-            allow_exec: true,
-            allow_static_bearer: false,
-            tailscale_mode: TailscaleMode::Off,
-            tailscale_https_port: 443,
-            tailscale_bg: false,
-            tailscale_bin: "tailscale".to_string(),
-        };
+        let cfg = test_config(root, true);
         let mgr = Arc::new(TaskManager::default());
 
-        // 1. Spawn fast task and wait_secs=5 to collect
         let start_out = tool_run_command_background(
             &JsonValue::object(vec![(
                 "command",
@@ -1076,7 +1293,6 @@ mod tests {
         assert!(res1.contains("part1"));
         assert!(res1.contains("part2"));
 
-        // Incremental offset read from end should return empty stdout
         let next_off: usize = res1
             .lines()
             .find_map(|l| l.strip_prefix("next_stdout_offset: "))
@@ -1094,7 +1310,6 @@ mod tests {
         let res2_stdout_section = res2.split("--- stdout ---\n").nth(1).unwrap();
         assert!(!res2_stdout_section.contains("part1"));
 
-        // 2. Spawn long-running task and stop_task
         let start_long = tool_run_command_background(
             &JsonValue::object(vec![("command", JsonValue::str("sleep 30"))]),
             &cfg,
@@ -1132,7 +1347,6 @@ mod tests {
         let root = fs::canonicalize(&ws).unwrap();
         let outside_canon = fs::canonicalize(&outside).unwrap();
 
-        // 1. Direct dangling file symlink pointing outside workspace
         symlink(
             outside_canon.join("nonexistent_pwn.txt"),
             root.join("escape.txt"),
@@ -1140,20 +1354,16 @@ mod tests {
         .unwrap();
         assert!(resolve_workspace_path(&root, "escape.txt", false).is_err());
 
-        // 2. Dangling directory symlink pointing outside workspace + nested child path
         symlink(outside_canon.join("missing_dir"), root.join("escape_dir")).unwrap();
         assert!(resolve_workspace_path(&root, "escape_dir/sub/new.txt", false).is_err());
 
-        // 3. Relative ../.. dangling symlink escaping workspace
         symlink("../../outside_rel_pwn.txt", root.join("rel_escape.txt")).unwrap();
         assert!(resolve_workspace_path(&root, "rel_escape.txt", false).is_err());
 
-        // 4. Symlink loop terminates cleanly without stack overflow
         symlink("loop_b", root.join("loop_a")).unwrap();
         symlink("loop_a", root.join("loop_b")).unwrap();
         assert!(resolve_workspace_path(&root, "loop_a", false).is_err());
 
-        // 5. Legitimate in-workspace dangling symlink remains allowed
         symlink("inside_sub/allowed.txt", root.join("valid_dangling.txt")).unwrap();
         let ok_path = resolve_workspace_path(&root, "valid_dangling.txt", false).unwrap();
         assert_eq!(ok_path, root.join("inside_sub/allowed.txt"));
@@ -1237,7 +1447,6 @@ mod tests {
             },
         );
 
-        // Omitting client_id in body must still enforce confidential client_secret without burning code_1
         assert_eq!(
             store
                 .consume_authorization_code("code_1", "", None, now)
@@ -1252,7 +1461,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Wrong/missing secret or wrong client_id must NOT burn single-use refresh_token
         assert_eq!(
             store
                 .consume_refresh_token("rt_1", "conf_client", Some("wrong"), now)
@@ -1275,7 +1483,6 @@ mod tests {
         );
         assert!(!store.refresh_tokens.contains_key("rt_1"));
 
-        // Re-add active token for conf_client and two unused DCR clients; oldest unused should be evicted
         store.access_tokens.insert(
             "at_active".to_string(),
             TokenEntry {
@@ -1317,26 +1524,8 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let root = fs::canonicalize(&tmp).unwrap();
+        let cfg = test_config(root.clone(), false);
 
-        let cfg = Config {
-            bind: "127.0.0.1:0".to_string(),
-            root: root.clone(),
-            public_url: None,
-            secret: "test".to_string(),
-            secret_source: SecretSource::CliOrEnv,
-            state_dir: None,
-            allow_ts_users: vec![],
-            default_timeout_secs: 5,
-            max_timeout_secs: 10,
-            allow_exec: false,
-            allow_static_bearer: false,
-            tailscale_mode: TailscaleMode::Off,
-            tailscale_https_port: 443,
-            tailscale_bg: false,
-            tailscale_bin: "tailscale".to_string(),
-        };
-
-        // 1. Streaming read_file on a > MAX_READ_BYTES file (> 1 MiB)
         let mut big = String::with_capacity(MAX_READ_BYTES + 128 * 1024);
         for i in 1..=25_000 {
             big.push_str(&format!(
@@ -1346,7 +1535,6 @@ mod tests {
         assert!(big.len() > MAX_READ_BYTES);
         fs::write(root.join("huge.log"), big.as_bytes()).unwrap();
 
-        // Unbounded read still rejected
         assert!(
             tool_read_file(
                 &JsonValue::object(vec![("path", JsonValue::str("huge.log"))]),
@@ -1354,7 +1542,6 @@ mod tests {
             )
             .is_err()
         );
-        // Sliced read succeeds without loading whole file
         let sliced = tool_read_file(
             &JsonValue::object(vec![
                 ("path", JsonValue::str("huge.log")),
@@ -1369,9 +1556,7 @@ mod tests {
         assert!(sliced.contains("10000 | line_10000_padding_"));
         assert!(sliced.contains("10001 | line_10001_padding_"));
 
-        // 2. Multi-hunk atomic edit_file
         fs::write(root.join("code.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
-        // Failing second hunk must leave file completely untouched on disk
         let failed_edit = tool_edit_file(
             &JsonValue::object(vec![
                 ("path", JsonValue::str("code.rs")),
@@ -1423,7 +1608,6 @@ mod tests {
             "fn a() -> i32 { 1 }\nfn b() {}\nfn c() -> i32 { 3 }\n"
         );
 
-        // 3. move_path with overwrite protection & directory creation
         tool_move_path(
             &JsonValue::object(vec![
                 ("from", JsonValue::str("code.rs")),
@@ -1460,7 +1644,6 @@ mod tests {
             "// other\n"
         );
 
-        // 4. search_text with include_hidden and context_lines
         fs::write(
             root.join(".hidden_cfg"),
             "alpha\nSECRET_MARKER=enabled\nomega\n",
@@ -1497,7 +1680,6 @@ mod tests {
         let mut offset = 0usize;
         let mut reconstructed = String::new();
 
-        // Feed 1 byte at a time while "running" (hold_incomplete_tail = true)
         for &b in bytes {
             buf.push(&[b]);
             let (chunk, next_off, skipped) = buf.slice_from(offset, true);
@@ -1530,36 +1712,20 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let root = fs::canonicalize(&tmp).unwrap();
 
-        let cfg = Config {
-            bind: "127.0.0.1:0".to_string(),
-            root: root.clone(),
-            public_url: None,
-            secret: "ka_secret".to_string(),
-            secret_source: SecretSource::CliOrEnv,
-            state_dir: None,
-            allow_ts_users: vec![],
-            default_timeout_secs: 5,
-            max_timeout_secs: 10,
-            allow_exec: false,
-            allow_static_bearer: true,
-            tailscale_mode: TailscaleMode::Off,
-            tailscale_https_port: 443,
-            tailscale_bg: false,
-            tailscale_bin: "tailscale".to_string(),
-        };
+        let mut cfg = test_config(root, false);
+        cfg.secret = "ka_secret".to_string();
+        cfg.allow_static_bearer = true;
         let tasks = Arc::new(TaskManager::default());
 
-        // 1. Direct JSON-RPC 2.0 batch unit checks
         let empty_batch = JsonValue::parse("[]").unwrap();
-        let err_empty = crate::mcp::dispatch_json_rpc_payload(&empty_batch, &cfg, &tasks).unwrap();
+        let err_empty = dispatch_json_rpc_payload(&empty_batch, &cfg, &tasks).unwrap();
         assert!(err_empty.to_json_string().contains("-32600"));
 
         let notif_only =
             JsonValue::parse(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#)
                 .unwrap();
-        assert!(crate::mcp::dispatch_json_rpc_payload(&notif_only, &cfg, &tasks).is_none());
+        assert!(dispatch_json_rpc_payload(&notif_only, &cfg, &tasks).is_none());
 
-        // 2. End-to-end TCP Keep-Alive + pipelining + JSON-RPC batch over a single TcpStream
         let state = Arc::new(AppState {
             config: cfg,
             oauth: Mutex::new(OAuthStore::default()),
@@ -1567,6 +1733,7 @@ mod tests {
             rate_limiter: Mutex::new(AuthRateLimiter::default()),
             active_conns: AtomicUsize::new(0),
             tasks,
+            mcp_hub: Arc::new(McpSessionHub::default()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1607,6 +1774,448 @@ mod tests {
         assert!(raw_resp.contains(r#""id":2"#), "{raw_resp}");
         assert!(raw_resp.contains(r#""move_path""#), "{raw_resp}");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_persisted_tasks_survive_manager_restart() {
+        let base = env::temp_dir().join(format!(
+            "localscale_persist_tasks_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let tasks_dir = base.join("state").join("tasks");
+        fs::create_dir_all(&ws).unwrap();
+        let root = fs::canonicalize(&ws).unwrap();
+        let mut cfg = test_config(root, true);
+        cfg.kill_tasks_on_exit = false;
+
+        // 1. Start detached running task + fast task, then shut down & drop first TaskManager
+        {
+            let (mgr1, restored, running) =
+                TaskManager::new(Some(tasks_dir.clone()), false).unwrap();
+            assert_eq!((restored, running), (0, 0));
+
+            let out1 = tool_run_command_background(
+                &JsonValue::object(vec![(
+                    "command",
+                    JsonValue::str(
+                        "echo '日本語ログ前半'; sleep 0.4; echo '日本語ログ後半'; exit 7",
+                    ),
+                )]),
+                &cfg,
+                &mgr1,
+            )
+            .unwrap();
+            assert!(out1.contains("task_id: task_1"));
+
+            let out2 = tool_run_command_background(
+                &JsonValue::object(vec![("command", JsonValue::str("echo 'fast_done'"))]),
+                &cfg,
+                &mgr1,
+            )
+            .unwrap();
+            assert!(out2.contains("task_id: task_2"));
+
+            let done2 = tool_collect_task(
+                &JsonValue::object(vec![
+                    ("task_id", JsonValue::str("task_2")),
+                    ("wait_secs", JsonValue::int(5)),
+                ]),
+                &mgr1,
+            )
+            .unwrap();
+            assert!(done2.contains("status: exited(0)"));
+
+            // Detached shutdown MUST leave task_1 alive without SIGPIPE
+            mgr1.shutdown_all();
+        }
+
+        // 2. Reload new TaskManager from disk while task_1 finishes
+        {
+            let (mgr2, restored, _running) =
+                TaskManager::new(Some(tasks_dir.clone()), false).unwrap();
+            assert_eq!(restored, 2);
+
+            let res1 = tool_collect_task(
+                &JsonValue::object(vec![
+                    ("task_id", JsonValue::str("task_1")),
+                    ("wait_secs", JsonValue::int(5)),
+                ]),
+                &mgr2,
+            )
+            .unwrap();
+            assert!(res1.contains("status: exited(7)"), "{res1}");
+            assert!(res1.contains("persisted: true"), "{res1}");
+            assert!(res1.contains("日本語ログ前半"), "{res1}");
+            assert!(res1.contains("日本語ログ後半"), "{res1}");
+
+            // Sequence numbering continues monotonically -> task_3
+            let out3 = tool_run_command_background(
+                &JsonValue::object(vec![("command", JsonValue::str("sleep 30"))]),
+                &cfg,
+                &mgr2,
+            )
+            .unwrap();
+            assert!(out3.contains("task_id: task_3"), "{out3}");
+            mgr2.shutdown_all();
+        }
+
+        // 3. Reload a third TaskManager and stop the restored still-running task_3
+        {
+            let (mgr3, restored, running) =
+                TaskManager::new(Some(tasks_dir.clone()), true).unwrap();
+            assert_eq!(restored, 3);
+            assert_eq!(running, 1);
+
+            let stopped = tool_stop_task(
+                &JsonValue::object(vec![("task_id", JsonValue::str("task_3"))]),
+                &mgr3,
+            )
+            .unwrap();
+            assert!(stopped.contains("stopped task_3"), "{stopped}");
+            mgr3.shutdown_all();
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_root_and_read_only_mount_overlays() {
+        let base = env::temp_dir().join(format!("localscale_mounts_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app_dir = base.join("app");
+        let docs_dir = base.join("docs");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&docs_dir).unwrap();
+        fs::write(app_dir.join("main.rs"), "fn main() { /* NEEDLE */ }\n").unwrap();
+        fs::write(docs_dir.join("guide.md"), "# Guide\nNEEDLE in docs\n").unwrap();
+
+        // 1. Virtual multi-root mode (`app` rw + `docs` ro)
+        let m_app =
+            WorkspaceMount::parse_spec(&format!("app={}", app_dir.display()), false).unwrap();
+        let m_docs =
+            WorkspaceMount::parse_spec(&format!("docs={}", docs_dir.display()), true).unwrap();
+        let (primary, mounts) = finalize_mounts(vec![m_app, m_docs]).unwrap();
+        let mut vcfg = test_config(primary, true);
+        vcfg.mounts = mounts;
+        assert!(vcfg.is_virtual_multi_root());
+
+        let root_listing = tool_list_dir(&JsonValue::object(vec![]), &vcfg).unwrap();
+        assert!(root_listing.contains("dir(rw)"), "{root_listing}");
+        assert!(root_listing.contains("app"), "{root_listing}");
+        assert!(root_listing.contains("dir(ro)"), "{root_listing}");
+        assert!(root_listing.contains("docs"), "{root_listing}");
+
+        let found = tool_find_files(&JsonValue::object(vec![]), &vcfg).unwrap();
+        assert!(found.contains("app/main.rs"), "{found}");
+        assert!(found.contains("docs/guide.md"), "{found}");
+
+        let searched = tool_search_text(
+            &JsonValue::object(vec![("query", JsonValue::str("NEEDLE"))]),
+            &vcfg,
+        )
+        .unwrap();
+        assert!(searched.contains("app/main.rs:1:"), "{searched}");
+        assert!(searched.contains("docs/guide.md:2:"), "{searched}");
+
+        // Reads on ro mount succeed; writes/edits/deletes/moves/exec on ro mount fail
+        assert!(
+            tool_read_file(
+                &JsonValue::object(vec![("path", JsonValue::str("docs/guide.md"))]),
+                &vcfg
+            )
+            .is_ok()
+        );
+        assert!(
+            tool_write_file(
+                &JsonValue::object(vec![
+                    ("path", JsonValue::str("docs/new.md")),
+                    ("content", JsonValue::str("blocked")),
+                ]),
+                &vcfg
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        assert!(
+            tool_edit_file(
+                &JsonValue::object(vec![
+                    ("path", JsonValue::str("docs/guide.md")),
+                    ("old_text", JsonValue::str("Guide")),
+                    ("new_text", JsonValue::str("Hacked")),
+                ]),
+                &vcfg
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        assert!(
+            tool_delete_path(
+                &JsonValue::object(vec![("path", JsonValue::str("docs/guide.md"))]),
+                &vcfg
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        assert!(
+            tool_move_path(
+                &JsonValue::object(vec![
+                    ("from", JsonValue::str("app/main.rs")),
+                    ("to", JsonValue::str("docs/main.rs")),
+                ]),
+                &vcfg
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        assert!(
+            tool_run_command(
+                &JsonValue::object(vec![
+                    ("command", JsonValue::str("pwd")),
+                    ("cwd", JsonValue::str("docs")),
+                ]),
+                &vcfg
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+
+        // Writable mount operations and auto-selected unique writable cwd="." succeed
+        tool_write_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("app/added.txt")),
+                ("content", JsonValue::str("ok")),
+            ]),
+            &vcfg,
+        )
+        .unwrap();
+        let pwd_out = tool_run_command(
+            &JsonValue::object(vec![("command", JsonValue::str("ls main.rs"))]),
+            &vcfg,
+        )
+        .unwrap();
+        assert!(pwd_out.contains("exit_code: 0"), "{pwd_out}");
+
+        // 2. Single-root with nested `--ro-root` overlay (`base` rw, `base/sub/locked` ro)
+        let sub_locked = base.join("sub").join("locked");
+        fs::create_dir_all(&sub_locked).unwrap();
+        fs::write(sub_locked.join("weights.bin"), "immutable").unwrap();
+        let m_root = WorkspaceMount::parse_spec(&base.to_string_lossy(), false).unwrap();
+        let m_sub_ro = WorkspaceMount::parse_spec(&sub_locked.to_string_lossy(), true).unwrap();
+        let (o_primary, o_mounts) = finalize_mounts(vec![m_root, m_sub_ro]).unwrap();
+        let mut ocfg = test_config(o_primary, true);
+        ocfg.mounts = o_mounts;
+        assert!(!ocfg.is_virtual_multi_root());
+
+        assert!(
+            tool_write_file(
+                &JsonValue::object(vec![
+                    ("path", JsonValue::str("sub/locked/pwn.txt")),
+                    ("content", JsonValue::str("no")),
+                ]),
+                &ocfg
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        // Deleting or renaming ancestor `sub` that contains read-only sub-mount `sub/locked` is also blocked
+        assert!(
+            tool_delete_path(
+                &JsonValue::object(vec![
+                    ("path", JsonValue::str("sub")),
+                    ("recursive", JsonValue::Bool(true)),
+                ]),
+                &ocfg
+            )
+            .is_err()
+        );
+        assert!(
+            tool_move_path(
+                &JsonValue::object(vec![
+                    ("from", JsonValue::str("sub")),
+                    ("to", JsonValue::str("sub_moved")),
+                ]),
+                &ocfg
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamable_http_sse_progress_cancellation_and_sessions() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = env::temp_dir().join(format!("localscale_sse_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let mut cfg = test_config(root, true);
+        cfg.secret = "sse_secret".to_string();
+        cfg.allow_static_bearer = true;
+
+        let state = Arc::new(AppState {
+            config: cfg,
+            oauth: Mutex::new(OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks: Arc::new(TaskManager::default()),
+            mcp_hub: Arc::new(McpSessionHub::default()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Spawn small connection dispatcher for 7 requests
+        let st_srv = Arc::clone(&state);
+        let accept_thread = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..7 {
+                let (srv_stream, _) = listener.accept().unwrap();
+                let st = Arc::clone(&st_srv);
+                handles.push(std::thread::spawn(move || {
+                    let _ = super::handle_connection(srv_stream, &st);
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let send_raw = |raw: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(raw.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 1. Initialize -> extract Mcp-Session-Id header
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let init_resp = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        ));
+        assert!(init_resp.contains("HTTP/1.1 200 OK"), "{init_resp}");
+        let sid = init_resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case("mcp-session-id") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("missing Mcp-Session-Id header");
+        assert_eq!(sid.len(), 32);
+
+        // 2. Open GET /mcp SSE listener on background client thread
+        let sid_get = sid.clone();
+        let get_sse_handle = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid_get}\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let mut rdr = BufReader::new(c);
+            let mut collected = String::new();
+            loop {
+                let mut line = String::new();
+                match rdr.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => collected.push_str(&line),
+                }
+            }
+            collected
+        });
+        std::thread::sleep(Duration::from_millis(80));
+
+        // 3. POST /mcp with Accept: application/json, text/event-stream + _meta.progressToken
+        let prog_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 0.35; echo sse_done"},"_meta":{"progressToken":"tok-42"}}}"#;
+        let prog_resp = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nAccept: application/json, text/event-stream\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{prog_body}",
+            prog_body.len()
+        ));
+        assert!(
+            prog_resp.contains("Content-Type: text/event-stream"),
+            "{prog_resp}"
+        );
+        assert!(prog_resp.contains("notifications/progress"), "{prog_resp}");
+        assert!(
+            prog_resp.contains(r#""progressToken":"tok-42""#),
+            "{prog_resp}"
+        );
+        assert!(prog_resp.contains("sse_done"), "{prog_resp}");
+
+        // 4. Concurrent cancellation via notifications/cancelled
+        let sid_slow = sid.clone();
+        let slow_start = Instant::now();
+        let slow_handle = std::thread::spawn(move || {
+            let slow_body = r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 30"}}}"#;
+            let mut c = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nMcp-Session-Id: {sid_slow}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{slow_body}",
+                slow_body.len()
+            );
+            c.write_all(req.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            resp
+        });
+
+        std::thread::sleep(Duration::from_millis(120));
+        let cancel_body = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99,"reason":"user aborted"}}"#;
+        let cancel_resp = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{cancel_body}",
+            cancel_body.len()
+        ));
+        assert!(
+            cancel_resp.contains("HTTP/1.1 202 Accepted"),
+            "{cancel_resp}"
+        );
+
+        let slow_resp = slow_handle.join().unwrap();
+        assert!(
+            slow_start.elapsed() < Duration::from_secs(3),
+            "cancelled command should abort immediately"
+        );
+        assert!(slow_resp.contains("-32800"), "{slow_resp}");
+        assert!(slow_resp.contains("user aborted"), "{slow_resp}");
+
+        // 5. DELETE /mcp terminates session (closing GET /mcp SSE stream) & 6. subsequent POST gets 404
+        let del_resp = send_raw(&format!(
+            "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(del_resp.contains("HTTP/1.1 200 OK"), "{del_resp}");
+
+        let get_sse_out = get_sse_handle.join().unwrap();
+        assert!(get_sse_out.contains(": stream opened"), "{get_sse_out}");
+
+        let after_del_body = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let after_del_resp = send_raw(&format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sse_secret\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{after_del_body}",
+            after_del_body.len()
+        ));
+        assert!(
+            after_del_resp.contains("HTTP/1.1 404 Not Found"),
+            "{after_del_resp}"
+        );
+
+        accept_thread.join().unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

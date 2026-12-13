@@ -340,6 +340,83 @@ pub(crate) fn write_http_close_response<W: Write>(
     write_http_response(&mut conn, status, reason, content_type, extra_headers, body)
 }
 
+/// Chunked HTTP/1.1 Server-Sent Events (SSE) stream writer.
+///
+/// Flushes each SSE event or comment immediately as an HTTP chunk and writes
+/// the terminating `0\r\n\r\n` chunk on `finish()`, preserving Keep-Alive framing
+/// for bounded `POST /mcp` streams while also supporting long-lived `GET /mcp` streams.
+pub(crate) struct SseWriter<'a, W: Write = TcpStream> {
+    writer: &'a mut W,
+    next_event_id: u64,
+}
+
+impl<'a, W: Write> SseWriter<'a, W> {
+    pub(crate) fn start(
+        conn: &'a mut HttpConn<'_, W>,
+        extra_headers: &[(&str, &str)],
+    ) -> io::Result<Self> {
+        let mut head = String::from(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: text/event-stream\r\n\
+             Cache-Control: no-cache\r\n\
+             Transfer-Encoding: chunked\r\n\
+             X-Content-Type-Options: nosniff\r\n",
+        );
+        if conn.keep_alive {
+            head.push_str(&format!(
+                "Connection: keep-alive\r\nKeep-Alive: timeout={KEEPALIVE_IDLE_TIMEOUT_SECS}, max={MAX_KEEPALIVE_REQUESTS}\r\n"
+            ));
+        } else {
+            head.push_str("Connection: close\r\n");
+        }
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        conn.writer.write_all(head.as_bytes())?;
+        conn.writer.flush()?;
+        Ok(Self {
+            writer: conn.writer,
+            next_event_id: 1,
+        })
+    }
+
+    fn write_chunk(&mut self, payload: &[u8]) -> io::Result<()> {
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let prefix = format!("{:x}\r\n", payload.len());
+        self.writer.write_all(prefix.as_bytes())?;
+        self.writer.write_all(payload)?;
+        self.writer.write_all(b"\r\n")?;
+        self.writer.flush()
+    }
+
+    pub(crate) fn send_message(&mut self, json_payload: &str) -> io::Result<()> {
+        let id = self.next_event_id;
+        self.next_event_id = self.next_event_id.saturating_add(1);
+        let mut frame = format!("id: {id}\nevent: message\n");
+        for line in json_payload.split('\n') {
+            frame.push_str("data: ");
+            frame.push_str(line);
+            frame.push('\n');
+        }
+        frame.push('\n');
+        self.write_chunk(frame.as_bytes())
+    }
+
+    pub(crate) fn send_comment(&mut self, comment: &str) -> io::Result<()> {
+        let clean = comment.replace(['\r', '\n'], " ");
+        let frame = format!(": {clean}\n\n");
+        self.write_chunk(frame.as_bytes())
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        self.writer.write_all(b"0\r\n\r\n")?;
+        self.writer.flush()
+    }
+}
+
 pub(crate) fn is_tailscale_ip(hostname: &str) -> bool {
     if let Ok(ip) = hostname.parse::<Ipv4Addr>() {
         let octets = ip.octets();

@@ -7,12 +7,21 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, MAX_CMD_OUTPUT_BYTES, MAX_READ_BYTES};
+use crate::config::{Config, MAX_CMD_OUTPUT_BYTES, MAX_READ_BYTES, WorkspaceMount};
 use crate::json::JsonValue;
+use crate::mcp::{ExecContext, ToolError};
 #[cfg(unix)]
 use crate::tailscale::kill_process_group;
 
 const MAX_SYMLINK_HOPS: usize = 32;
+
+pub(crate) enum ResolvedTarget {
+    VirtualRoot,
+    Real {
+        mount: WorkspaceMount,
+        path: PathBuf,
+    },
+}
 
 pub(crate) fn resolve_workspace_path(
     root: &Path,
@@ -100,9 +109,213 @@ fn resolve_workspace_path_depth(
     Ok(resolved)
 }
 
+pub(crate) fn resolve_workspace_path_no_follow(
+    root: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let input = Path::new(raw_path);
+    let joined = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        root.join(input)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("path escapes workspace root".to_string());
+                }
+            }
+            Component::Normal(c) => normalized.push(c),
+        }
+    }
+
+    if normalized == root {
+        return Ok(root.to_path_buf());
+    }
+    let file_name = normalized
+        .file_name()
+        .ok_or_else(|| "invalid path".to_string())?;
+    let parent = normalized
+        .parent()
+        .ok_or_else(|| "path escapes workspace root".to_string())?;
+    let canon_parent =
+        fs::canonicalize(parent).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
+    if !canon_parent.starts_with(root) {
+        return Err("access denied: path resolves outside workspace root".to_string());
+    }
+    let resolved = canon_parent.join(file_name);
+    if !resolved.starts_with(root) {
+        return Err("access denied: path escapes workspace root".to_string());
+    }
+    fs::symlink_metadata(&resolved).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
+    Ok(resolved)
+}
+
+fn split_virtual_mount_path(
+    config: &Config,
+    raw_path: &str,
+) -> Result<Option<(WorkspaceMount, String)>, String> {
+    let input = Path::new(raw_path);
+    if input.is_absolute() {
+        let mut normalized = PathBuf::new();
+        for comp in input.components() {
+            match comp {
+                Component::Prefix(p) => normalized.push(p.as_os_str()),
+                Component::RootDir => normalized.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                Component::Normal(c) => normalized.push(c),
+            }
+        }
+        let mount = config
+            .matching_mount(&normalized)
+            .ok_or_else(|| "access denied: path resolves outside workspace mounts".to_string())?;
+        return Ok(Some((mount, raw_path.to_string())));
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in input.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err("path escapes workspace root".to_string());
+                }
+            }
+            Component::Normal(c) => parts.push(c.to_string_lossy().into_owned()),
+            _ => return Err(format!("invalid relative path: {raw_path}")),
+        }
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+
+    let mount_name = &parts[0];
+    let mount = config.find_virtual_mount(mount_name).ok_or_else(|| {
+        let available: Vec<String> = config
+            .effective_mounts()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        format!(
+            "unknown workspace mount '{mount_name}' (available mounts: {})",
+            available.join(", ")
+        )
+    })?;
+
+    let sub_rel = if parts.len() == 1 {
+        ".".to_string()
+    } else {
+        parts[1..].join("/")
+    };
+    Ok(Some((mount, sub_rel)))
+}
+
+pub(crate) fn resolve_config_target(
+    config: &Config,
+    raw_path: &str,
+    must_exist: bool,
+) -> Result<ResolvedTarget, String> {
+    if !config.is_virtual_multi_root() {
+        let path = resolve_workspace_path(&config.root, raw_path, must_exist)?;
+        let mount = config
+            .matching_mount(&path)
+            .ok_or_else(|| "access denied: path resolves outside workspace mounts".to_string())?;
+        return Ok(ResolvedTarget::Real { mount, path });
+    }
+
+    match split_virtual_mount_path(config, raw_path)? {
+        None => Ok(ResolvedTarget::VirtualRoot),
+        Some((mount, sub_rel)) => {
+            let path = resolve_workspace_path(&mount.path, &sub_rel, must_exist)?;
+            Ok(ResolvedTarget::Real { mount, path })
+        }
+    }
+}
+
+pub(crate) fn resolve_config_real_path(
+    config: &Config,
+    raw_path: &str,
+    must_exist: bool,
+) -> Result<PathBuf, String> {
+    match resolve_config_target(config, raw_path, must_exist)? {
+        ResolvedTarget::VirtualRoot => Err(format!(
+            "cannot target virtual workspace root directly ('{raw_path}'); specify '<mount>/path'"
+        )),
+        ResolvedTarget::Real { path, .. } => Ok(path),
+    }
+}
+
+pub(crate) fn resolve_config_path_no_follow(
+    config: &Config,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    if !config.is_virtual_multi_root() {
+        return resolve_workspace_path_no_follow(&config.root, raw_path);
+    }
+    match split_virtual_mount_path(config, raw_path)? {
+        None => {
+            Err("refusing to modify virtual workspace root; specify '<mount>/path'".to_string())
+        }
+        Some((mount, sub_rel)) => resolve_workspace_path_no_follow(&mount.path, &sub_rel),
+    }
+}
+
+pub(crate) fn resolve_command_cwd(config: &Config, cwd_raw: &str) -> Result<PathBuf, String> {
+    match resolve_config_target(config, cwd_raw, true)? {
+        ResolvedTarget::VirtualRoot => {
+            let writable: Vec<WorkspaceMount> = config
+                .effective_mounts()
+                .into_iter()
+                .filter(|m| !m.read_only)
+                .collect();
+            if writable.is_empty() {
+                return Err("access denied: all workspace mounts are read-only".to_string());
+            }
+            if writable.len() == 1 {
+                return Ok(writable[0].path.clone());
+            }
+            let names: Vec<String> = writable.into_iter().map(|m| m.name).collect();
+            Err(format!(
+                "cwd '{cwd_raw}' is ambiguous across multiple writable mounts; specify cwd as one of: {}",
+                names.join(", ")
+            ))
+        }
+        ResolvedTarget::Real { path, .. } => {
+            if !path.is_dir() {
+                return Err(format!("cwd is not a directory: {cwd_raw}"));
+            }
+            config.check_writable(&path)?;
+            Ok(path)
+        }
+    }
+}
+
 pub(crate) fn tool_list_dir(args: &JsonValue, config: &Config) -> Result<String, String> {
     let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-    let dir = resolve_workspace_path(&config.root, raw, true)?;
+    let dir = match resolve_config_target(config, raw, true)? {
+        ResolvedTarget::VirtualRoot => {
+            let mut mounts = config.effective_mounts();
+            mounts.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut out = String::new();
+            for m in mounts {
+                let kind = if m.read_only { "dir(ro)" } else { "dir(rw)" };
+                out.push_str(&format!("{kind:7} {:>10}  {}\n", 0, m.name));
+            }
+            return Ok(out);
+        }
+        ResolvedTarget::Real { path, .. } => path,
+    };
+
     if !dir.is_dir() {
         return Err(format!("not a directory: {raw}"));
     }
@@ -139,7 +352,7 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("missing required argument: path")?;
-    let path = resolve_workspace_path(&config.root, raw, true)?;
+    let path = resolve_config_real_path(config, raw, true)?;
     let meta = fs::metadata(&path).map_err(|e| format!("metadata failed: {e}"))?;
     if !meta.is_file() {
         return Err(format!("not a regular file: {raw}"));
@@ -172,7 +385,6 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
         return fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"));
     }
 
-    // Stream line-by-line so sliced reads on multi-megabyte files stay bounded in memory
     let file = fs::File::open(&path).map_err(|e| format!("read_file failed: {e}"))?;
     let mut reader = BufReader::new(file);
     let start_idx = offset.saturating_sub(1);
@@ -212,7 +424,6 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
             }
             selected.push(s.to_string());
         } else if file_len <= MAX_READ_BYTES {
-            // Validate UTF-8 across small files to match fs::read_to_string semantics
             std::str::from_utf8(&buf).map_err(|e| {
                 format!(
                     "read_file failed: invalid UTF-8 at line {}: {e}",
@@ -225,7 +436,6 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
             && let Some(end) = target_end
             && line_idx >= end
         {
-            // Peek one byte to see whether we also hit exact EOF
             let mut probe = [0u8; 1];
             let more = reader
                 .read(&mut probe)
@@ -277,7 +487,8 @@ pub(crate) fn tool_write_file(args: &JsonValue, config: &Config) -> Result<Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let path = resolve_workspace_path(&config.root, raw, false)?;
+    let path = resolve_config_real_path(config, raw, false)?;
+    config.check_writable(&path)?;
     if create_dirs && let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
@@ -353,7 +564,8 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
         });
     }
 
-    let path = resolve_workspace_path(&config.root, raw, true)?;
+    let path = resolve_config_real_path(config, raw, true)?;
+    config.check_writable(&path)?;
     let mut updated = fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
     let multi = hunks.len() > 1 || args.get("edits").is_some();
     let mut total_replaced = 0usize;
@@ -416,14 +628,15 @@ pub(crate) fn tool_move_path(args: &JsonValue, config: &Config) -> Result<String
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let src = resolve_workspace_path_no_follow(&config.root, from_raw)?;
-    if src == config.root {
-        return Err("refusing to move workspace root".to_string());
+    let src = resolve_config_path_no_follow(config, from_raw)?;
+    config.check_deletable_or_movable(&src)?;
+
+    let dst = resolve_config_real_path(config, to_raw, false)?;
+    if config.effective_mounts().iter().any(|m| m.path == dst) {
+        return Err("refusing to overwrite workspace mount root".to_string());
     }
-    let dst = resolve_workspace_path(&config.root, to_raw, false)?;
-    if dst == config.root {
-        return Err("refusing to overwrite workspace root".to_string());
-    }
+    config.check_writable(&dst)?;
+
     if src == dst {
         return Ok(format!(
             "no-op: {from_raw} and {to_raw} resolve to same path"
@@ -432,65 +645,19 @@ pub(crate) fn tool_move_path(args: &JsonValue, config: &Config) -> Result<String
     if src.is_dir() && dst.starts_with(&src) {
         return Err("cannot move a directory into a subdirectory of itself".to_string());
     }
-    if fs::symlink_metadata(&dst).is_ok() && !overwrite {
-        return Err(format!(
-            "destination '{to_raw}' already exists; set overwrite=true to replace"
-        ));
+    if fs::symlink_metadata(&dst).is_ok() {
+        if !overwrite {
+            return Err(format!(
+                "destination '{to_raw}' already exists; set overwrite=true to replace"
+            ));
+        }
+        config.check_deletable_or_movable(&dst)?;
     }
     if create_dirs && let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     fs::rename(&src, &dst).map_err(|e| format!("move_path failed: {e}"))?;
     Ok(format!("moved {from_raw} -> {to_raw}"))
-}
-
-pub(crate) fn resolve_workspace_path_no_follow(
-    root: &Path,
-    raw_path: &str,
-) -> Result<PathBuf, String> {
-    let input = Path::new(raw_path);
-    let joined = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        root.join(input)
-    };
-
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-            Component::RootDir => normalized.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err("path escapes workspace root".to_string());
-                }
-            }
-            Component::Normal(c) => normalized.push(c),
-        }
-    }
-
-    if normalized == root {
-        return Ok(root.to_path_buf());
-    }
-    let file_name = normalized
-        .file_name()
-        .ok_or_else(|| "invalid path".to_string())?;
-    let parent = normalized
-        .parent()
-        .ok_or_else(|| "path escapes workspace root".to_string())?;
-    let canon_parent =
-        fs::canonicalize(parent).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
-    if !canon_parent.starts_with(root) {
-        return Err("access denied: path resolves outside workspace root".to_string());
-    }
-    let resolved = canon_parent.join(file_name);
-    if !resolved.starts_with(root) {
-        return Err("access denied: path escapes workspace root".to_string());
-    }
-    // Ensure target itself exists (including dangling symlinks)
-    fs::symlink_metadata(&resolved).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
-    Ok(resolved)
 }
 
 pub(crate) fn tool_delete_path(args: &JsonValue, config: &Config) -> Result<String, String> {
@@ -503,10 +670,9 @@ pub(crate) fn tool_delete_path(args: &JsonValue, config: &Config) -> Result<Stri
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let path = resolve_workspace_path_no_follow(&config.root, raw)?;
-    if path == config.root {
-        return Err("refusing to delete workspace root".to_string());
-    }
+    let path = resolve_config_path_no_follow(config, raw)?;
+    config.check_deletable_or_movable(&path)?;
+
     let meta = fs::symlink_metadata(&path).map_err(|e| format!("metadata failed: {e}"))?;
     if meta.is_symlink() {
         fs::remove_file(&path).map_err(|e| format!("remove_file failed: {e}"))?;
@@ -522,16 +688,29 @@ pub(crate) fn tool_delete_path(args: &JsonValue, config: &Config) -> Result<Stri
     Ok(format!("deleted {raw}"))
 }
 
+#[cfg(test)]
 pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<String, String> {
+    let mut ctx = ExecContext::none();
+    match tool_run_command_ctx(args, config, &mut ctx) {
+        Ok(s) => Ok(s),
+        Err(ToolError::Message(m) | ToolError::Cancelled(m)) => Err(m),
+    }
+}
+
+pub(crate) fn tool_run_command_ctx(
+    args: &JsonValue,
+    config: &Config,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    if ctx.is_cancelled() {
+        return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
     let cmd_str = args
         .get("command")
         .and_then(|v| v.as_str())
-        .ok_or("missing required argument: command")?;
+        .ok_or_else(|| ToolError::Message("missing required argument: command".to_string()))?;
     let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
-    let cwd = resolve_workspace_path(&config.root, cwd_raw, true)?;
-    if !cwd.is_dir() {
-        return Err(format!("cwd is not a directory: {cwd_raw}"));
-    }
+    let cwd = resolve_command_cwd(config, cwd_raw).map_err(ToolError::Message)?;
 
     let timeout_secs = args
         .get("timeout_secs")
@@ -548,7 +727,6 @@ pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<Stri
         c.args(["-c", cmd_str]);
         #[cfg(unix)]
         {
-            // Place child in its own process group so timeout kills the entire subtree
             c.process_group(0);
         }
         c
@@ -560,7 +738,10 @@ pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<Stri
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn command: {e}"))?;
+        .map_err(|e| ToolError::Message(format!("failed to spawn command: {e}")))?;
+
+    let pid = child.id();
+    ctx.set_pgid(pid as i32);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -569,10 +750,26 @@ pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<Stri
     let stderr_thread = thread::spawn(move || read_capped(stderr_pipe, MAX_CMD_OUTPUT_BYTES));
 
     let start = Instant::now();
+    let mut last_progress = start;
+    let total_ms = timeout_secs.saturating_mul(1000);
+    ctx.report_progress(0, Some(total_ms), &format!("started pid {pid}"));
+
     let timeout = Duration::from_secs(timeout_secs);
     let mut timed_out = false;
 
     let exit_code = loop {
+        if ctx.is_cancelled() {
+            #[cfg(unix)]
+            {
+                kill_process_group(pid as i32);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            ctx.clear_pgid();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
             Ok(None) => {
@@ -580,20 +777,36 @@ pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<Stri
                     timed_out = true;
                     #[cfg(unix)]
                     {
-                        kill_process_group(child.id() as i32);
+                        kill_process_group(pid as i32);
                     }
                     let _ = child.kill();
                     let status = child.wait().ok();
                     break status.and_then(|s| s.code());
                 }
+                if last_progress.elapsed() >= Duration::from_millis(250) {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    ctx.report_progress(
+                        elapsed_ms.min(total_ms),
+                        Some(total_ms),
+                        &format!("running pid {pid} ({elapsed_ms}ms elapsed)"),
+                    );
+                    last_progress = Instant::now();
+                }
                 thread::sleep(Duration::from_millis(10));
             }
-            Err(e) => return Err(format!("try_wait failed: {e}")),
+            Err(e) => {
+                ctx.clear_pgid();
+                return Err(ToolError::Message(format!("try_wait failed: {e}")));
+            }
         }
     };
 
+    ctx.clear_pgid();
     let (stdout, stdout_trunc) = stdout_thread.join().unwrap_or_default();
     let (stderr, stderr_trunc) = stderr_thread.join().unwrap_or_default();
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    ctx.report_progress(elapsed_ms, Some(elapsed_ms.max(1)), "completed");
 
     let mut report = String::new();
     report.push_str(&format!(
@@ -602,7 +815,7 @@ pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<Stri
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".to_string()),
         timed_out,
-        start.elapsed().as_millis()
+        elapsed_ms
     ));
     report.push_str("--- stdout ---\n");
     report.push_str(&stdout);
@@ -659,7 +872,6 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
         return t.is_empty();
     }
     if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
-        // `**/` can match zero or more directories
         let rest = if p.len() >= 3 && p[2] == '/' {
             &p[3..]
         } else {
@@ -674,7 +886,6 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
         return false;
     }
     if p[0] == '*' {
-        // Single `*` matches anything except `/`
         if glob_match_slice(&p[1..], t) {
             return true;
         }
@@ -758,7 +969,23 @@ fn collect_workspace_files(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn tool_find_files(args: &JsonValue, config: &Config) -> Result<String, String> {
+    let mut ctx = ExecContext::none();
+    match tool_find_files_ctx(args, config, &mut ctx) {
+        Ok(s) => Ok(s),
+        Err(ToolError::Message(m) | ToolError::Cancelled(m)) => Err(m),
+    }
+}
+
+pub(crate) fn tool_find_files_ctx(
+    args: &JsonValue,
+    config: &Config,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    if ctx.is_cancelled() {
+        return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
     let raw_dir = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let pattern = args.get("pattern").and_then(|v| v.as_str());
     let include_hidden = args
@@ -771,42 +998,94 @@ pub(crate) fn tool_find_files(args: &JsonValue, config: &Config) -> Result<Strin
         .unwrap_or(200)
         .clamp(1, MAX_FIND_RESULTS_CAP as u64) as usize;
 
-    let start_dir = resolve_workspace_path(&config.root, raw_dir, true)?;
-    if !start_dir.is_dir() {
-        return Err(format!("not a directory: {raw_dir}"));
-    }
-
-    if let Some(res) = try_rg_find_files(&start_dir, pattern, include_hidden, max_results) {
-        return res;
-    }
-
-    let mut all_files = Vec::new();
-    // Collect up to a generous internal cap so pattern filtering still finds matches
-    collect_workspace_files(
-        &start_dir,
-        &start_dir,
-        include_hidden,
-        &mut all_files,
-        20_000,
-    );
+    let search_roots: Vec<(Option<String>, PathBuf)> =
+        match resolve_config_target(config, raw_dir, true).map_err(ToolError::Message)? {
+            ResolvedTarget::VirtualRoot => {
+                let mut mounts = config.effective_mounts();
+                mounts.sort_by(|a, b| a.name.cmp(&b.name));
+                mounts.into_iter().map(|m| (Some(m.name), m.path)).collect()
+            }
+            ResolvedTarget::Real { path, .. } => {
+                if !path.is_dir() {
+                    return Err(ToolError::Message(format!("not a directory: {raw_dir}")));
+                }
+                vec![(None, path)]
+            }
+        };
 
     let mut matched = Vec::new();
     let mut truncated = false;
-    for (rel, path) in all_files {
-        let fname = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let ok = match pattern {
-            Some(pat) if !pat.is_empty() => matches_file_pattern(pat, &rel, &fname),
-            _ => true,
-        };
-        if ok {
-            if matched.len() >= max_results {
+
+    for (prefix_opt, start_dir) in search_roots {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
+        let rem = max_results.saturating_sub(matched.len());
+        if rem == 0 {
+            truncated = true;
+            break;
+        }
+        let use_rg_pat =
+            if prefix_opt.is_some() && pattern.map(|p| p.contains('/')).unwrap_or(false) {
+                // Pattern with slash may include the virtual mount prefix, so filter after prefixing
+                None
+            } else {
+                pattern
+            };
+
+        if use_rg_pat == pattern
+            && let Some(res) = try_rg_find_files(&start_dir, pattern, include_hidden, rem, ctx)
+        {
+            let (items, hit_cap) = res?;
+            for item in items {
+                let full = match prefix_opt {
+                    Some(ref p) => format!("{p}/{item}"),
+                    None => item,
+                };
+                matched.push(full);
+            }
+            if hit_cap {
                 truncated = true;
                 break;
             }
-            matched.push(rel);
+            continue;
+        }
+
+        let mut all_files = Vec::new();
+        collect_workspace_files(
+            &start_dir,
+            &start_dir,
+            include_hidden,
+            &mut all_files,
+            20_000,
+        );
+
+        for (rel, path) in all_files {
+            if ctx.is_cancelled() {
+                return Err(ToolError::Cancelled(ctx.cancel_reason()));
+            }
+            let full_rel = match prefix_opt {
+                Some(ref p) => format!("{p}/{rel}"),
+                None => rel,
+            };
+            let fname = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ok = match pattern {
+                Some(pat) if !pat.is_empty() => matches_file_pattern(pat, &full_rel, &fname),
+                _ => true,
+            };
+            if ok {
+                if matched.len() >= max_results {
+                    truncated = true;
+                    break;
+                }
+                matched.push(full_rel);
+            }
+        }
+        if truncated {
+            break;
         }
     }
 
@@ -827,7 +1106,8 @@ fn try_rg_find_files(
     pattern: Option<&str>,
     include_hidden: bool,
     max_results: usize,
-) -> Option<Result<String, String>> {
+    ctx: &mut ExecContext<'_>,
+) -> Option<Result<(Vec<String>, bool), ToolError>> {
     let mut cmd = Command::new("rg");
     cmd.current_dir(start_dir)
         .args(["--files", "--color=never", "--sort=path"]);
@@ -849,13 +1129,18 @@ fn try_rg_find_files(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(Err(format!("failed to run rg: {e}"))),
+        Err(e) => return Some(Err(ToolError::Message(format!("failed to run rg: {e}")))),
     };
 
     let stdout = child.stdout.take()?;
     let mut matched = Vec::new();
     let mut truncated = false;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if ctx.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(ToolError::Cancelled(ctx.cancel_reason())));
+        }
         let clean = line.strip_prefix("./").unwrap_or(&line);
         if clean.is_empty() {
             continue;
@@ -870,7 +1155,7 @@ fn try_rg_find_files(
 
     let status = match child.wait() {
         Ok(s) => s,
-        Err(e) => return Some(Err(format!("rg wait failed: {e}"))),
+        Err(e) => return Some(Err(ToolError::Message(format!("rg wait failed: {e}")))),
     };
     if !truncated && !status.success() && matched.is_empty() {
         let stderr = child
@@ -878,19 +1163,14 @@ fn try_rg_find_files(
             .map(|s| read_capped(Some(s), 4096).0)
             .unwrap_or_default();
         if !stderr.trim().is_empty() {
-            return Some(Err(format!("rg error: {}", stderr.trim())));
+            return Some(Err(ToolError::Message(format!(
+                "rg error: {}",
+                stderr.trim()
+            ))));
         }
     }
 
-    if matched.is_empty() {
-        return Some(Ok("(no matching files)\n".to_string()));
-    }
-    let mut out = matched.join("\n");
-    out.push('\n');
-    if truncated {
-        out.push_str(&format!("... (truncated at {max_results} results)\n"));
-    }
-    Some(Ok(out))
+    Some(Ok((matched, truncated)))
 }
 
 fn is_rg_match_line(line: &str) -> bool {
@@ -928,8 +1208,10 @@ struct SearchOpts<'a> {
 fn try_rg_search_text(
     root: &Path,
     target: &Path,
+    prefix: Option<&str>,
     opts: &SearchOpts<'_>,
-) -> Option<Result<String, String>> {
+    ctx: &mut ExecContext<'_>,
+) -> Option<Result<(String, usize, bool), ToolError>> {
     let (work_dir, target_arg) = if target.is_file() {
         let rel = target
             .strip_prefix(root)
@@ -980,7 +1262,7 @@ fn try_rg_search_text(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => return Some(Err(format!("failed to run rg: {e}"))),
+        Err(e) => return Some(Err(ToolError::Message(format!("failed to run rg: {e}")))),
     };
 
     let stdout = child.stdout.take()?;
@@ -990,6 +1272,11 @@ fn try_rg_search_text(
     let mut truncated = false;
 
     for raw_line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if ctx.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(ToolError::Cancelled(ctx.cancel_reason())));
+        }
         let clean = raw_line.strip_prefix("./").unwrap_or(&raw_line);
         if clean.is_empty() {
             continue;
@@ -1014,40 +1301,40 @@ fn try_rg_search_text(
         } else if is_match {
             match_count += 1;
         }
-        if clean.chars().count() > MAX_SEARCH_LINE_CHARS + 64 {
-            let mut s: String = clean.chars().take(MAX_SEARCH_LINE_CHARS + 64).collect();
+        let formatted = if let Some(pfx) = prefix
+            && clean != "--"
+        {
+            format!("{pfx}/{clean}")
+        } else {
+            clean.to_string()
+        };
+        if formatted.chars().count() > MAX_SEARCH_LINE_CHARS + 64 {
+            let mut s: String = formatted.chars().take(MAX_SEARCH_LINE_CHARS + 64).collect();
             s.push_str("...");
             out.push_str(&s);
         } else {
-            out.push_str(clean);
+            out.push_str(&formatted);
         }
         out.push('\n');
     }
 
     let status = match child.wait() {
         Ok(s) => s,
-        Err(e) => return Some(Err(format!("rg wait failed: {e}"))),
+        Err(e) => return Some(Err(ToolError::Message(format!("rg wait failed: {e}")))),
     };
 
-    // rg exits with 0 = matches found, 1 = no matches, 2 = error
     if !truncated && status.code() == Some(2) {
         let stderr = child
             .stderr
             .map(|s| read_capped(Some(s), 4096).0)
             .unwrap_or_default();
-        return Some(Err(format!("rg error: {}", stderr.trim())));
+        return Some(Err(ToolError::Message(format!(
+            "rg error: {}",
+            stderr.trim()
+        ))));
     }
 
-    if match_count == 0 {
-        return Some(Ok("(no matches)\n".to_string()));
-    }
-    if truncated {
-        out.push_str(&format!(
-            "... (truncated at {} matches)\n",
-            opts.max_matches
-        ));
-    }
-    Some(Ok(out))
+    Some(Ok((out, match_count, truncated)))
 }
 
 fn is_probably_binary(bytes: &[u8]) -> bool {
@@ -1055,13 +1342,29 @@ fn is_probably_binary(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
+#[cfg(test)]
 pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<String, String> {
+    let mut ctx = ExecContext::none();
+    match tool_search_text_ctx(args, config, &mut ctx) {
+        Ok(s) => Ok(s),
+        Err(ToolError::Message(m) | ToolError::Cancelled(m)) => Err(m),
+    }
+}
+
+pub(crate) fn tool_search_text_ctx(
+    args: &JsonValue,
+    config: &Config,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    if ctx.is_cancelled() {
+        return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
     let query = args
         .get("query")
         .and_then(|v| v.as_str())
-        .ok_or("missing required argument: query")?;
+        .ok_or_else(|| ToolError::Message("missing required argument: query".to_string()))?;
     if query.is_empty() {
-        return Err("query must not be empty".to_string());
+        return Err(ToolError::Message("query must not be empty".to_string()));
     }
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let glob = args.get("glob").and_then(|v| v.as_str());
@@ -1085,39 +1388,115 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
         .unwrap_or(100)
         .clamp(1, MAX_SEARCH_MATCHES_CAP as u64) as usize;
 
-    let target = resolve_workspace_path(&config.root, raw_path, true)?;
-    if !target.is_file() && !target.is_dir() {
-        return Err(format!("not a file or directory: {raw_path}"));
+    let targets: Vec<(Option<String>, PathBuf, PathBuf)> =
+        match resolve_config_target(config, raw_path, true).map_err(ToolError::Message)? {
+            ResolvedTarget::VirtualRoot => {
+                let mut mounts = config.effective_mounts();
+                mounts.sort_by(|a, b| a.name.cmp(&b.name));
+                mounts
+                    .into_iter()
+                    .map(|m| (Some(m.name), m.path.clone(), m.path))
+                    .collect()
+            }
+            ResolvedTarget::Real { mount, path } => {
+                if !path.is_file() && !path.is_dir() {
+                    return Err(ToolError::Message(format!(
+                        "not a file or directory: {raw_path}"
+                    )));
+                }
+                let prefix = if config.is_virtual_multi_root() && path.is_file() {
+                    Some(mount.name)
+                } else {
+                    None
+                };
+                vec![(prefix, mount.path, path)]
+            }
+        };
+
+    let mut total_out = String::new();
+    let mut total_matches = 0usize;
+    let mut truncated = false;
+    let mut used_rg_all = true;
+
+    for (prefix_opt, mount_root, target) in &targets {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
+        let rem = max_matches.saturating_sub(total_matches);
+        if rem == 0 {
+            truncated = true;
+            break;
+        }
+        let search_opts = SearchOpts {
+            query,
+            glob,
+            case_sensitive,
+            regex,
+            include_hidden,
+            context_lines,
+            max_matches: rem,
+        };
+        if let Some(res) =
+            try_rg_search_text(mount_root, target, prefix_opt.as_deref(), &search_opts, ctx)
+        {
+            let (chunk, count, hit_cap) = res?;
+            if count > 0 {
+                if context_lines > 0 && !total_out.is_empty() {
+                    total_out.push_str("--\n");
+                }
+                total_out.push_str(&chunk);
+                total_matches += count;
+            }
+            if hit_cap {
+                truncated = true;
+                break;
+            }
+        } else {
+            used_rg_all = false;
+            break;
+        }
     }
 
-    let search_opts = SearchOpts {
-        query,
-        glob,
-        case_sensitive,
-        regex,
-        include_hidden,
-        context_lines,
-        max_matches,
-    };
-    if let Some(res) = try_rg_search_text(&config.root, &target, &search_opts) {
-        return res;
+    if used_rg_all {
+        if total_matches == 0 {
+            return Ok("(no matches)\n".to_string());
+        }
+        if truncated {
+            total_out.push_str(&format!("... (truncated at {max_matches} matches)\n"));
+        }
+        return Ok(total_out);
     }
 
     if regex {
-        return Err("regex search requires ripgrep (rg) installed in PATH".to_string());
+        return Err(ToolError::Message(
+            "regex search requires ripgrep (rg) installed in PATH".to_string(),
+        ));
     }
+
     let mut files: Vec<(String, PathBuf)> = Vec::new();
-    if target.is_file() {
-        let rel = target
-            .strip_prefix(&config.root)
-            .unwrap_or(&target)
-            .to_string_lossy()
-            .replace('\\', "/");
-        files.push((rel, target));
-    } else if target.is_dir() {
-        collect_workspace_files(&target, &target, include_hidden, &mut files, 20_000);
-    } else {
-        return Err(format!("not a file or directory: {raw_path}"));
+    for (prefix_opt, mount_root, target) in targets {
+        if target.is_file() {
+            let rel = target
+                .strip_prefix(&mount_root)
+                .unwrap_or(&target)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let full = match prefix_opt {
+                Some(ref p) => format!("{p}/{rel}"),
+                None => rel,
+            };
+            files.push((full, target));
+        } else if target.is_dir() {
+            let mut local = Vec::new();
+            collect_workspace_files(&target, &target, include_hidden, &mut local, 20_000);
+            for (rel, p) in local {
+                let full = match prefix_opt {
+                    Some(ref pfx) => format!("{pfx}/{rel}"),
+                    None => rel,
+                };
+                files.push((full, p));
+            }
+        }
     }
 
     let needle_lower = if case_sensitive {
@@ -1128,10 +1507,13 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
 
     let mut out = String::new();
     let mut match_count = 0usize;
-    let mut truncated = false;
     let mut emitted_any_group = false;
+    truncated = false;
 
     'outer: for (rel, path) in files {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
         if let Some(pat) = glob
             && !pat.is_empty()
         {
