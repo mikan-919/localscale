@@ -1261,4 +1261,206 @@ mod tests {
         assert!(store.clients.contains_key("conf_client"));
         assert!(store.clients.contains_key("unused_new"));
     }
+
+    #[test]
+    fn streaming_large_read_multi_edit_move_path_and_search_context() {
+        let tmp = env::temp_dir().join(format!("localscale_dx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let cfg = Config {
+            bind: "127.0.0.1:0".to_string(),
+            root: root.clone(),
+            public_url: None,
+            secret: "test".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            allow_ts_users: vec![],
+            default_timeout_secs: 5,
+            max_timeout_secs: 10,
+            allow_exec: false,
+            allow_static_bearer: false,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+        };
+
+        // 1. Streaming read_file on a > MAX_READ_BYTES file (> 1 MiB)
+        let mut big = String::with_capacity(MAX_READ_BYTES + 128 * 1024);
+        for i in 1..=25_000 {
+            big.push_str(&format!(
+                "line_{i:05}_padding_0123456789abcdefghijklmnopqrstuvwxyz\n"
+            ));
+        }
+        assert!(big.len() > MAX_READ_BYTES);
+        fs::write(root.join("huge.log"), big.as_bytes()).unwrap();
+
+        // Unbounded read still rejected
+        assert!(
+            tool_read_file(
+                &JsonValue::object(vec![("path", JsonValue::str("huge.log"))]),
+                &cfg,
+            )
+            .is_err()
+        );
+        // Sliced read succeeds without loading whole file
+        let sliced = tool_read_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("huge.log")),
+                ("offset_line", JsonValue::int(10_000)),
+                ("limit_lines", JsonValue::int(2)),
+                ("with_line_numbers", JsonValue::Bool(true)),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(sliced.contains("# huge.log (lines 10000-10001 of 10001+)"));
+        assert!(sliced.contains("10000 | line_10000_padding_"));
+        assert!(sliced.contains("10001 | line_10001_padding_"));
+
+        // 2. Multi-hunk atomic edit_file
+        fs::write(root.join("code.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        // Failing second hunk must leave file completely untouched on disk
+        let failed_edit = tool_edit_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("code.rs")),
+                (
+                    "edits",
+                    JsonValue::Array(vec![
+                        JsonValue::object(vec![
+                            ("old_text", JsonValue::str("fn a() {}")),
+                            ("new_text", JsonValue::str("fn a() -> i32 { 1 }")),
+                        ]),
+                        JsonValue::object(vec![
+                            ("old_text", JsonValue::str("fn missing() {}")),
+                            ("new_text", JsonValue::str("noop")),
+                        ]),
+                    ]),
+                ),
+            ]),
+            &cfg,
+        );
+        assert!(failed_edit.is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("code.rs")).unwrap(),
+            "fn a() {}\nfn b() {}\nfn c() {}\n"
+        );
+
+        let ok_edit = tool_edit_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("code.rs")),
+                (
+                    "edits",
+                    JsonValue::Array(vec![
+                        JsonValue::object(vec![
+                            ("old_text", JsonValue::str("fn a() {}")),
+                            ("new_text", JsonValue::str("fn a() -> i32 { 1 }")),
+                        ]),
+                        JsonValue::object(vec![
+                            ("old_text", JsonValue::str("fn c() {}")),
+                            ("new_text", JsonValue::str("fn c() -> i32 { 3 }")),
+                        ]),
+                    ]),
+                ),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(ok_edit.contains("applied 2 edit hunks"));
+        assert_eq!(
+            fs::read_to_string(root.join("code.rs")).unwrap(),
+            "fn a() -> i32 { 1 }\nfn b() {}\nfn c() -> i32 { 3 }\n"
+        );
+
+        // 3. move_path with overwrite protection & directory creation
+        tool_move_path(
+            &JsonValue::object(vec![
+                ("from", JsonValue::str("code.rs")),
+                ("to", JsonValue::str("nested/moved.rs")),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(!root.join("code.rs").exists());
+        assert!(root.join("nested/moved.rs").exists());
+
+        fs::write(root.join("other.rs"), "// other\n").unwrap();
+        assert!(
+            tool_move_path(
+                &JsonValue::object(vec![
+                    ("from", JsonValue::str("other.rs")),
+                    ("to", JsonValue::str("nested/moved.rs")),
+                ]),
+                &cfg,
+            )
+            .is_err()
+        );
+        tool_move_path(
+            &JsonValue::object(vec![
+                ("from", JsonValue::str("other.rs")),
+                ("to", JsonValue::str("nested/moved.rs")),
+                ("overwrite", JsonValue::Bool(true)),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("nested/moved.rs")).unwrap(),
+            "// other\n"
+        );
+
+        // 4. search_text with include_hidden and context_lines
+        fs::write(
+            root.join(".hidden_cfg"),
+            "alpha\nSECRET_MARKER=enabled\nomega\n",
+        )
+        .unwrap();
+        let hidden_off = tool_search_text(
+            &JsonValue::object(vec![("query", JsonValue::str("SECRET_MARKER"))]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(hidden_off.contains("(no matches)"));
+
+        let hidden_on = tool_search_text(
+            &JsonValue::object(vec![
+                ("query", JsonValue::str("SECRET_MARKER")),
+                ("include_hidden", JsonValue::Bool(true)),
+                ("context_lines", JsonValue::int(1)),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(hidden_on.contains(".hidden_cfg:2:"), "{hidden_on}");
+        assert!(hidden_on.contains("alpha"), "{hidden_on}");
+        assert!(hidden_on.contains("omega"), "{hidden_on}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn output_buffer_preserves_multibyte_utf8_across_chunk_splits() {
+        let sample = "日本語テスト🚀完了\n";
+        let bytes = sample.as_bytes();
+        let mut buf = OutputBuffer::default();
+        let mut offset = 0usize;
+        let mut reconstructed = String::new();
+
+        // Feed 1 byte at a time while "running" (hold_incomplete_tail = true)
+        for &b in bytes {
+            buf.push(&[b]);
+            let (chunk, next_off, skipped) = buf.slice_from(offset, true);
+            assert!(!skipped);
+            assert!(
+                !chunk.contains('\u{FFFD}'),
+                "unexpected replacement char in chunk: {chunk:?}"
+            );
+            reconstructed.push_str(&chunk);
+            offset = next_off;
+        }
+        assert_eq!(reconstructed, sample);
+        assert_eq!(offset, bytes.len());
+    }
 }

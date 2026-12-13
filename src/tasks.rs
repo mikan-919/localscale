@@ -39,30 +39,70 @@ impl TaskStatus {
 }
 
 #[derive(Default)]
-struct OutputBuffer {
+pub(crate) struct OutputBuffer {
     bytes: Vec<u8>,
     base_offset: usize,
     truncated_head: bool,
 }
 
+pub(crate) fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    let max_back = len.min(3);
+    for k in 1..=max_back {
+        let b = bytes[len - k];
+        if (b & 0x80) == 0 {
+            break;
+        }
+        if (b & 0xC0) == 0xC0 {
+            let expected = if b < 0xE0 {
+                2
+            } else if b < 0xF0 {
+                3
+            } else if b < 0xF5 {
+                4
+            } else {
+                1
+            };
+            if k < expected && bytes[len - k + 1..].iter().all(|&c| (c & 0xC0) == 0x80) {
+                return &bytes[..len - k];
+            }
+            break;
+        }
+    }
+    bytes
+}
+
 impl OutputBuffer {
-    fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend_from_slice(chunk);
         if self.bytes.len() > TASK_OUTPUT_CAP_BYTES {
-            let excess = self.bytes.len() - TASK_OUTPUT_CAP_BYTES;
+            let mut excess = self.bytes.len() - TASK_OUTPUT_CAP_BYTES;
+            while excess < self.bytes.len() && (self.bytes[excess] & 0xC0) == 0x80 {
+                excess += 1;
+            }
             self.bytes.drain(..excess);
             self.base_offset = self.base_offset.saturating_add(excess);
             self.truncated_head = true;
         }
     }
 
-    fn slice_from(&self, offset: usize) -> (String, usize, bool) {
-        let next_offset = self.base_offset.saturating_add(self.bytes.len());
+    pub(crate) fn slice_from(
+        &self,
+        offset: usize,
+        hold_incomplete_tail: bool,
+    ) -> (String, usize, bool) {
         let skipped = offset < self.base_offset;
         let start = offset
             .saturating_sub(self.base_offset)
             .min(self.bytes.len());
-        let text = String::from_utf8_lossy(&self.bytes[start..]).into_owned();
+        let raw_slice = &self.bytes[start..];
+        let ready = if hold_incomplete_tail {
+            trim_incomplete_utf8_tail(raw_slice)
+        } else {
+            raw_slice
+        };
+        let next_offset = self.base_offset.saturating_add(start + ready.len());
+        let text = String::from_utf8_lossy(ready).into_owned();
         (text, next_offset, skipped)
     }
 }
@@ -277,8 +317,9 @@ impl TaskManager {
             .duration_since(entry.started_at)
             .as_millis();
 
-        let (out_text, next_out, out_skipped) = entry.stdout.slice_from(stdout_offset);
-        let (err_text, next_err, err_skipped) = entry.stderr.slice_from(stderr_offset);
+        let is_running = entry.status == TaskStatus::Running;
+        let (out_text, next_out, out_skipped) = entry.stdout.slice_from(stdout_offset, is_running);
+        let (err_text, next_err, err_skipped) = entry.stderr.slice_from(stderr_offset, is_running);
 
         let mut report = String::new();
         report.push_str(&format!(
