@@ -35,3 +35,4 @@ jobs:
       - run: cargo test --locked
       - run: cargo build --release --locked
       - run: ./target/release/localscale --help >/dev/null
+      - run: ./target/release/localscale --version >/dev/null

@@ -49,7 +49,7 @@ mod tailscale;
 mod tasks;
 mod tools;
 
-use std::io;
+use std::io::{self, BufReader};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,16 +57,16 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{
-    DEFAULT_SCOPE, MAX_CONCURRENT_CONNECTIONS, SERVER_NAME, SERVER_VERSION, SecretSource,
-    TailscaleMode, parse_args, print_usage,
+    DEFAULT_SCOPE, KEEPALIVE_IDLE_TIMEOUT_SECS, MAX_CONCURRENT_CONNECTIONS, MAX_KEEPALIVE_REQUESTS,
+    SERVER_NAME, SERVER_VERSION, SecretSource, TailscaleMode, parse_args, print_usage,
 };
 use crate::http::{
-    ConnectionSlot, HttpReadError, infer_base_url, is_allowed_host, read_http_request,
-    write_http_response,
+    ConnectionSlot, HttpConn, HttpReadError, HttpRequest, infer_base_url, is_allowed_host,
+    read_http_request_buf, write_http_close_response, write_http_response,
 };
 use crate::json::{JsonValue, json_escape};
 use crate::logging::{security_log, truncate_log_val};
-use crate::mcp::{dispatch_json_rpc, json_rpc_error};
+use crate::mcp::{dispatch_json_rpc_payload, json_rpc_error};
 use crate::oauth::{
     AppState, AuthRateLimiter, OAuthStore, check_mcp_auth, handle_auth_server_metadata,
     handle_oauth_authorize_get, handle_oauth_authorize_post, handle_oauth_register,
@@ -239,7 +239,7 @@ fn main() {
                 let _ = stream.set_nonblocking(false);
                 if state.active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNECTIONS {
                     security_log("rejected 503: max concurrent connections reached");
-                    let _ = write_http_response(
+                    let _ = write_http_close_response(
                         &mut stream,
                         503,
                         "Service Unavailable",
@@ -254,7 +254,7 @@ fn main() {
                     let Some(_slot) =
                         ConnectionSlot::try_acquire(&st.active_conns, MAX_CONCURRENT_CONNECTIONS)
                     else {
-                        let _ = write_http_response(
+                        let _ = write_http_close_response(
                             &mut stream,
                             503,
                             "Service Unavailable",
@@ -287,48 +287,83 @@ fn main() {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+fn handle_connection(mut write_stream: TcpStream, state: &AppState) -> io::Result<()> {
+    let read_stream = write_stream.try_clone()?;
+    let _ = read_stream.set_read_timeout(Some(Duration::from_secs(30)));
     let write_timeout_secs = state.config.max_timeout_secs.saturating_add(30).max(60);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(write_timeout_secs)));
+    let _ = write_stream.set_write_timeout(Some(Duration::from_secs(write_timeout_secs)));
 
-    let req = match read_http_request(&mut stream) {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(()),
-        Err(HttpReadError::HeadersTooLarge) => {
-            return write_http_response(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                "application/json",
-                &[],
-                br#"{"error":"request header fields too large"}"#,
-            );
-        }
-        Err(HttpReadError::PayloadTooLarge) => {
-            return write_http_response(
-                &mut stream,
-                413,
-                "Payload Too Large",
-                "application/json",
-                &[],
-                br#"{"error":"payload too large"}"#,
-            );
-        }
-        Err(HttpReadError::BadRequest(msg)) => {
-            let body = format!(r#"{{"error":{}}}"#, json_escape(&msg));
-            return write_http_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                "application/json",
-                &[],
-                body.as_bytes(),
-            );
-        }
-        Err(HttpReadError::Io(e)) => return Err(e),
-    };
+    let mut reader = BufReader::new(read_stream);
+    let mut requests_served = 0usize;
 
+    loop {
+        if requests_served > 0 {
+            if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(KEEPALIVE_IDLE_TIMEOUT_SECS)));
+        }
+
+        let req = match read_http_request_buf(&mut reader) {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(HttpReadError::IdleTimeout) => return Ok(()),
+            Err(HttpReadError::HeadersTooLarge) => {
+                return write_http_close_response(
+                    &mut write_stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    "application/json",
+                    &[],
+                    br#"{"error":"request header fields too large"}"#,
+                );
+            }
+            Err(HttpReadError::PayloadTooLarge) => {
+                return write_http_close_response(
+                    &mut write_stream,
+                    413,
+                    "Payload Too Large",
+                    "application/json",
+                    &[],
+                    br#"{"error":"payload too large"}"#,
+                );
+            }
+            Err(HttpReadError::BadRequest(msg)) => {
+                let body = format!(r#"{{"error":{}}}"#, json_escape(&msg));
+                return write_http_close_response(
+                    &mut write_stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[],
+                    body.as_bytes(),
+                );
+            }
+            Err(HttpReadError::Io(e)) => return Err(e),
+        };
+
+        requests_served += 1;
+        let keep_alive = req.wants_keep_alive()
+            && requests_served < MAX_KEEPALIVE_REQUESTS
+            && !SHUTDOWN_REQUESTED.load(Ordering::Relaxed);
+
+        let mut conn = HttpConn {
+            writer: &mut write_stream,
+            keep_alive,
+        };
+        handle_single_request(&mut conn, &req, state)?;
+        if !conn.keep_alive {
+            return Ok(());
+        }
+    }
+}
+
+fn handle_single_request(
+    stream: &mut HttpConn<'_>,
+    req: &HttpRequest,
+    state: &AppState,
+) -> io::Result<()> {
     // Host header validation against DNS rebinding
     if let Some(host) = req.headers.get("host")
         && !is_allowed_host(host, state.config.public_url.as_deref())
@@ -339,7 +374,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
             truncate_log_val(&req.path, 80)
         ));
         return write_http_response(
-            &mut stream,
+            stream,
             403,
             "Forbidden",
             "application/json",
@@ -351,7 +386,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
     // CORS preflight
     if req.method == "OPTIONS" {
         return write_http_response(
-            &mut stream,
+            stream,
             204,
             "No Content",
             "text/plain",
@@ -368,12 +403,12 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
         );
     }
 
-    let base_url = infer_base_url(&req, &state.config);
+    let base_url = infer_base_url(req, &state.config);
 
     // Health check
     if req.method == "GET" && req.path == "/health" {
         return write_http_response(
-            &mut stream,
+            stream,
             200,
             "OK",
             "application/json",
@@ -389,7 +424,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
         && (req.path == "/.well-known/oauth-protected-resource"
             || req.path == "/.well-known/oauth-protected-resource/mcp")
     {
-        return handle_protected_resource_metadata(&mut stream, &base_url);
+        return handle_protected_resource_metadata(stream, &base_url);
     }
 
     if req.method == "GET"
@@ -397,13 +432,13 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
             || req.path == "/.well-known/oauth-authorization-server/mcp"
             || req.path == "/.well-known/openid-configuration")
     {
-        return handle_auth_server_metadata(&mut stream, &base_url);
+        return handle_auth_server_metadata(stream, &base_url);
     }
 
     if req.path == "/oauth/register" {
         if req.method != "POST" {
             return write_http_response(
-                &mut stream,
+                stream,
                 405,
                 "Method Not Allowed",
                 "application/json",
@@ -411,15 +446,15 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
                 br#"{"error":"method_not_allowed"}"#,
             );
         }
-        return handle_oauth_register(&mut stream, &req, state);
+        return handle_oauth_register(stream, req, state);
     }
 
     if req.path == "/oauth/authorize" {
         return match req.method.as_str() {
-            "GET" => handle_oauth_authorize_get(&mut stream, &req, state),
-            "POST" => handle_oauth_authorize_post(&mut stream, &req, &base_url, state),
+            "GET" => handle_oauth_authorize_get(stream, req, state),
+            "POST" => handle_oauth_authorize_post(stream, req, &base_url, state),
             _ => write_http_response(
-                &mut stream,
+                stream,
                 405,
                 "Method Not Allowed",
                 "application/json",
@@ -432,7 +467,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
     if req.path == "/oauth/token" {
         if req.method != "POST" {
             return write_http_response(
-                &mut stream,
+                stream,
                 405,
                 "Method Not Allowed",
                 "application/json",
@@ -440,7 +475,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
                 br#"{"error":"method_not_allowed"}"#,
             );
         }
-        return handle_oauth_token(&mut stream, &req, &base_url, state);
+        return handle_oauth_token(stream, req, &base_url, state);
     }
 
     // ------------------------------------------------------------------------
@@ -448,7 +483,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
     // ------------------------------------------------------------------------
     if req.path != "/mcp" && req.path != "/" {
         return write_http_response(
-            &mut stream,
+            stream,
             404,
             "Not Found",
             "application/json",
@@ -474,7 +509,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
             vec![]
         };
         return write_http_response(
-            &mut stream,
+            stream,
             status,
             reason,
             "application/json",
@@ -485,7 +520,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
 
     if req.method != "POST" {
         return write_http_response(
-            &mut stream,
+            stream,
             405,
             "Method Not Allowed",
             "application/json",
@@ -498,7 +533,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
         Ok(s) => s,
         Err(_) => {
             return write_http_response(
-                &mut stream,
+                stream,
                 400,
                 "Bad Request",
                 "application/json",
@@ -513,7 +548,7 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
         Err(e) => {
             let err_resp = json_rpc_error(JsonValue::Null, -32700, &format!("Parse error: {e}"));
             return write_http_response(
-                &mut stream,
+                stream,
                 400,
                 "Bad Request",
                 "application/json",
@@ -534,14 +569,27 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
         })
         .unwrap_or(false);
 
-    match dispatch_json_rpc(&parsed, &state.config, &state.tasks) {
-        None => write_http_response(&mut stream, 202, "Accepted", "text/plain", &[], b""),
+    match dispatch_json_rpc_payload(&parsed, &state.config, &state.tasks) {
+        None => write_http_response(stream, 202, "Accepted", "text/plain", &[], b""),
         Some(resp_json) => {
-            let serialized = resp_json.to_json_string();
             if wants_sse_only {
-                let sse = format!("event: message\ndata: {serialized}\n\n");
+                let mut sse = String::new();
+                match &resp_json {
+                    JsonValue::Array(items) => {
+                        for item in items {
+                            sse.push_str("event: message\ndata: ");
+                            sse.push_str(&item.to_json_string());
+                            sse.push_str("\n\n");
+                        }
+                    }
+                    other => {
+                        sse.push_str("event: message\ndata: ");
+                        sse.push_str(&other.to_json_string());
+                        sse.push_str("\n\n");
+                    }
+                }
                 write_http_response(
-                    &mut stream,
+                    stream,
                     200,
                     "OK",
                     "text/event-stream",
@@ -549,8 +597,9 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
                     sse.as_bytes(),
                 )
             } else {
+                let serialized = resp_json.to_json_string();
                 write_http_response(
-                    &mut stream,
+                    stream,
                     200,
                     "OK",
                     "application/json",
@@ -1462,5 +1511,102 @@ mod tests {
         }
         assert_eq!(reconstructed, sample);
         assert_eq!(offset, bytes.len());
+    }
+
+    #[test]
+    fn keepalive_connection_jsonrpc_batch_and_version() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        assert_eq!(
+            format_version_line(),
+            format!("localscale {}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let tmp = env::temp_dir().join(format!("localscale_ka_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let cfg = Config {
+            bind: "127.0.0.1:0".to_string(),
+            root: root.clone(),
+            public_url: None,
+            secret: "ka_secret".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            allow_ts_users: vec![],
+            default_timeout_secs: 5,
+            max_timeout_secs: 10,
+            allow_exec: false,
+            allow_static_bearer: true,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+        };
+        let tasks = Arc::new(TaskManager::default());
+
+        // 1. Direct JSON-RPC 2.0 batch unit checks
+        let empty_batch = JsonValue::parse("[]").unwrap();
+        let err_empty = crate::mcp::dispatch_json_rpc_payload(&empty_batch, &cfg, &tasks).unwrap();
+        assert!(err_empty.to_json_string().contains("-32600"));
+
+        let notif_only =
+            JsonValue::parse(r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#)
+                .unwrap();
+        assert!(crate::mcp::dispatch_json_rpc_payload(&notif_only, &cfg, &tasks).is_none());
+
+        // 2. End-to-end TCP Keep-Alive + pipelining + JSON-RPC batch over a single TcpStream
+        let state = Arc::new(AppState {
+            config: cfg,
+            oauth: Mutex::new(OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(&state);
+        let server_thread = std::thread::spawn(move || {
+            let (srv_stream, _) = listener.accept().unwrap();
+            super::handle_connection(srv_stream, &st).unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let batch_body = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]"#;
+        let pipelined = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+             POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ka_secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{batch_body}\
+             GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            batch_body.len()
+        );
+        client.write_all(pipelined.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        let mut raw_resp = String::new();
+        client.read_to_string(&mut raw_resp).unwrap();
+        server_thread.join().unwrap();
+
+        assert_eq!(raw_resp.matches("HTTP/1.1 200 OK").count(), 3, "{raw_resp}");
+        assert_eq!(
+            raw_resp.matches("Connection: keep-alive").count(),
+            2,
+            "{raw_resp}"
+        );
+        assert_eq!(
+            raw_resp.matches("Connection: close").count(),
+            1,
+            "{raw_resp}"
+        );
+        assert!(raw_resp.contains(r#""id":1"#), "{raw_resp}");
+        assert!(raw_resp.contains(r#""id":2"#), "{raw_resp}");
+        assert!(raw_resp.contains(r#""move_path""#), "{raw_resp}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

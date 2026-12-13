@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::{
-    Config, MAX_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_HEADERS, MAX_REQUEST_LINE_BYTES,
-    MAX_TOTAL_HEADER_BYTES,
+    Config, KEEPALIVE_IDLE_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_HEADERS,
+    MAX_KEEPALIVE_REQUESTS, MAX_REQUEST_LINE_BYTES, MAX_TOTAL_HEADER_BYTES,
 };
 use crate::crypto::{base64_decode, url_decode};
 
@@ -38,8 +38,36 @@ pub(crate) struct HttpRequest {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) query: String,
+    pub(crate) version: String,
     pub(crate) headers: HashMap<String, String>,
     pub(crate) body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub(crate) fn wants_keep_alive(&self) -> bool {
+        let mut saw_keep_alive = false;
+        if let Some(conn) = self.headers.get("connection") {
+            for token in conn.split(',') {
+                let t = token.trim();
+                if t.eq_ignore_ascii_case("close") {
+                    return false;
+                }
+                if t.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
+            }
+        }
+        if self.version.eq_ignore_ascii_case("HTTP/1.0") {
+            saw_keep_alive
+        } else {
+            true
+        }
+    }
+}
+
+pub(crate) struct HttpConn<'a, W: Write = TcpStream> {
+    pub(crate) writer: &'a mut W,
+    pub(crate) keep_alive: bool,
 }
 
 pub(crate) fn infer_base_url(req: &HttpRequest, config: &Config) -> String {
@@ -68,22 +96,39 @@ pub(crate) fn infer_base_url(req: &HttpRequest, config: &Config) -> String {
 
 #[derive(Debug)]
 pub(crate) enum HttpReadError {
+    IdleTimeout,
     HeadersTooLarge,
     PayloadTooLarge,
     BadRequest(String),
     Io(io::Error),
 }
 
-fn read_bounded_line<R: BufRead>(
+fn read_bounded_line_inner<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
+    is_request_line: bool,
 ) -> Result<Option<String>, HttpReadError> {
     let mut buf = Vec::new();
-    let n = reader
+    let n = match reader
         .by_ref()
         .take((max_bytes + 1) as u64)
         .read_until(b'\n', &mut buf)
-        .map_err(HttpReadError::Io)?;
+    {
+        Ok(n) => n,
+        Err(e)
+            if is_request_line
+                && buf.is_empty()
+                && matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+        {
+            return Err(HttpReadError::IdleTimeout);
+        }
+        Err(e) => return Err(HttpReadError::Io(e)),
+    };
     if n == 0 {
         return Ok(None);
     }
@@ -95,17 +140,25 @@ fn read_bounded_line<R: BufRead>(
         .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in HTTP header".into()))
 }
 
-pub(crate) fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<Option<HttpRequest>, HttpReadError> {
-    read_http_request_from(stream)
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpReadError> {
+    read_bounded_line_inner(reader, max_bytes, false)
 }
 
+#[cfg(test)]
 pub(crate) fn read_http_request_from<R: Read>(
     stream: R,
 ) -> Result<Option<HttpRequest>, HttpReadError> {
-    let mut reader = BufReader::new(stream);
-    let Some(request_line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? else {
+    let mut reader = io::BufReader::new(stream);
+    read_http_request_buf(&mut reader)
+}
+
+pub(crate) fn read_http_request_buf<R: BufRead>(
+    reader: &mut R,
+) -> Result<Option<HttpRequest>, HttpReadError> {
+    let Some(request_line) = read_bounded_line_inner(reader, MAX_REQUEST_LINE_BYTES, true)? else {
         return Ok(None);
     };
 
@@ -118,6 +171,11 @@ pub(crate) fn read_http_request_from<R: Read>(
     }
     let method = parts[0].to_string();
     let raw_target = parts[1];
+    let version = parts
+        .get(2)
+        .copied()
+        .unwrap_or("HTTP/1.1")
+        .to_ascii_uppercase();
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (raw_target.to_string(), String::new()),
@@ -126,7 +184,7 @@ pub(crate) fn read_http_request_from<R: Read>(
     let mut headers = HashMap::new();
     let mut total_header_bytes = request_line.len();
     let mut header_count = 0usize;
-    while let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+    while let Some(line) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? {
         total_header_bytes = total_header_bytes.saturating_add(line.len());
         if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
             return Err(HttpReadError::HeadersTooLarge);
@@ -150,7 +208,7 @@ pub(crate) fn read_http_request_from<R: Read>(
         .unwrap_or(false);
 
     let body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(reader)?
     } else if let Some(len_str) = headers.get("content-length") {
         let len: usize = len_str
             .parse()
@@ -169,6 +227,7 @@ pub(crate) fn read_http_request_from<R: Read>(
         method,
         path,
         query,
+        version,
         headers,
         body,
     }))
@@ -228,31 +287,57 @@ pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, H
     Ok(out)
 }
 
-pub(crate) fn write_http_response(
-    stream: &mut TcpStream,
+pub(crate) fn write_http_response<W: Write>(
+    conn: &mut HttpConn<'_, W>,
     status: u16,
     reason: &str,
     content_type: &str,
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> io::Result<()> {
+    let has_explicit_conn = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("connection"));
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Connection: close\r\n",
+         X-Content-Type-Options: nosniff\r\n",
         body.len()
     );
+    if !has_explicit_conn {
+        if conn.keep_alive {
+            head.push_str(&format!(
+                "Connection: keep-alive\r\nKeep-Alive: timeout={KEEPALIVE_IDLE_TIMEOUT_SECS}, max={MAX_KEEPALIVE_REQUESTS}\r\n"
+            ));
+        } else {
+            head.push_str("Connection: close\r\n");
+        }
+    }
     for (k, v) in extra_headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
+    conn.writer.write_all(head.as_bytes())?;
     if !body.is_empty() {
-        stream.write_all(body)?;
+        conn.writer.write_all(body)?;
     }
-    stream.flush()
+    conn.writer.flush()
+}
+
+pub(crate) fn write_http_close_response<W: Write>(
+    writer: &mut W,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut conn = HttpConn {
+        writer,
+        keep_alive: false,
+    };
+    write_http_response(&mut conn, status, reason, content_type, extra_headers, body)
 }
 
 pub(crate) fn is_tailscale_ip(hostname: &str) -> bool {

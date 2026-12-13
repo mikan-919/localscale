@@ -118,6 +118,7 @@ localscale --ephemeral
 | `--timeout <SECS>` | - | `30` | `run_command` のデフォルトタイムアウト秒数 |
 | `--max-timeout <SECS>` | - | `120` | `run_command` の最大タイムアウト秒数 |
 | `--no-exec` | - | `false` | `run_command` ツールを無効化 |
+| `-V`, `--version` | - | - | バージョン情報を表示して終了 |
 
 ## 提供する MCP ツール
 

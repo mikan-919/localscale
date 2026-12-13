@@ -10,6 +10,32 @@ use crate::tools::{
     tool_read_file, tool_run_command, tool_search_text, tool_write_file,
 };
 
+pub(crate) fn dispatch_json_rpc_payload(
+    msg: &JsonValue,
+    config: &Config,
+    tasks: &Arc<TaskManager>,
+) -> Option<JsonValue> {
+    if let JsonValue::Array(items) = msg {
+        if items.is_empty() {
+            return Some(json_rpc_error(
+                JsonValue::Null,
+                -32600,
+                "Invalid Request: empty batch",
+            ));
+        }
+        let responses: Vec<JsonValue> = items
+            .iter()
+            .filter_map(|item| dispatch_json_rpc(item, config, tasks))
+            .collect();
+        return if responses.is_empty() {
+            None
+        } else {
+            Some(JsonValue::Array(responses))
+        };
+    }
+    dispatch_json_rpc(msg, config, tasks)
+}
+
 pub(crate) fn dispatch_json_rpc(
     msg: &JsonValue,
     config: &Config,
