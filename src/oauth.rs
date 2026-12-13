@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -15,7 +14,7 @@ use crate::config::{
 use crate::crypto::{
     constant_time_eq, html_escape, parse_form_urlencoded, pkce_s256, random_hex, url_encode,
 };
-use crate::http::{HttpRequest, parse_basic_auth, write_http_response};
+use crate::http::{HttpConn, HttpRequest, parse_basic_auth, write_http_response};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, security_log, truncate_log_val};
 use crate::tasks::TaskManager;
@@ -358,7 +357,7 @@ impl OAuthStore {
 }
 
 pub(crate) fn handle_protected_resource_metadata(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     base_url: &str,
 ) -> io::Result<()> {
     let meta = JsonValue::object(vec![
@@ -388,7 +387,7 @@ pub(crate) fn handle_protected_resource_metadata(
 }
 
 pub(crate) fn handle_auth_server_metadata(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     base_url: &str,
 ) -> io::Result<()> {
     let meta = JsonValue::object(vec![
@@ -469,7 +468,7 @@ pub(crate) fn is_safe_redirect_uri(uri: &str) -> bool {
 }
 
 pub(crate) fn handle_oauth_register(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     req: &HttpRequest,
     state: &AppState,
 ) -> io::Result<()> {
@@ -619,7 +618,7 @@ pub(crate) fn handle_oauth_register(
 }
 
 pub(crate) fn handle_oauth_authorize_get(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     req: &HttpRequest,
     state: &AppState,
 ) -> io::Result<()> {
@@ -794,7 +793,7 @@ pub(crate) fn handle_oauth_authorize_get(
 }
 
 pub(crate) fn handle_oauth_authorize_post(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     req: &HttpRequest,
     base_url: &str,
     state: &AppState,
@@ -975,7 +974,7 @@ pub(crate) fn handle_oauth_authorize_post(
 }
 
 pub(crate) fn handle_oauth_token(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     req: &HttpRequest,
     base_url: &str,
     state: &AppState,
@@ -1124,7 +1123,7 @@ pub(crate) fn handle_oauth_token(
 }
 
 pub(crate) fn issue_token_pair(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     state: &AppState,
     client_id: String,
     scope: String,
@@ -1193,7 +1192,7 @@ pub(crate) fn is_matching_resource(resource: &str, base_url: &str) -> bool {
 }
 
 pub(crate) fn oauth_json_error(
-    stream: &mut TcpStream,
+    stream: &mut HttpConn<'_>,
     status: u16,
     error: &str,
     description: &str,
@@ -1219,7 +1218,11 @@ pub(crate) fn oauth_json_error(
     )
 }
 
-pub(crate) fn write_html_error(stream: &mut TcpStream, status: u16, msg: &str) -> io::Result<()> {
+pub(crate) fn write_html_error(
+    stream: &mut HttpConn<'_>,
+    status: u16,
+    msg: &str,
+) -> io::Result<()> {
     let reason = match status {
         400 => "Bad Request",
         403 => "Forbidden",

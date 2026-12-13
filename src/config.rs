@@ -19,6 +19,8 @@ pub(crate) const MAX_READ_BYTES: usize = 1024 * 1024; // 1 MiB
 pub(crate) const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024; // 256 KiB per stream
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
 pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 100;
+pub(crate) const KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 15;
 pub(crate) const MAX_REGISTERED_CLIENTS: usize = 128;
 pub(crate) const MAX_PENDING_AUTH_CODES: usize = 256;
 pub(crate) const MAX_PENDING_CSRF_TOKENS: usize = 256;
@@ -195,6 +197,10 @@ pub(crate) fn now_unix() -> u64 {
         .as_secs()
 }
 
+pub(crate) fn format_version_line() -> String {
+    format!("{SERVER_NAME} {SERVER_VERSION}")
+}
+
 pub(crate) fn print_usage() {
     eprintln!(
         "Usage: localscale [OPTIONS]\n\
@@ -215,6 +221,7 @@ pub(crate) fn print_usage() {
          \x20 --timeout <SECS>             Default command timeout in secs (default: 30)\n\
          \x20 --max-timeout <SECS>         Max command timeout in secs (default: 120)\n\
          \x20 --no-exec                    Disable run_command tool (file tools only)\n\
+         \x20 -V, --version                Show version information\n\
          \x20 -h, --help                   Show this help"
     );
 }
@@ -308,6 +315,10 @@ pub(crate) fn parse_args() -> Result<Config, String> {
                 max_timeout_secs = v.parse().map_err(|_| "invalid --max-timeout value")?;
             }
             "--no-exec" => allow_exec = false,
+            "-V" | "--version" => {
+                println!("{}", format_version_line());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 print_usage();
                 std::process::exit(0);
