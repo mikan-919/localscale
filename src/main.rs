@@ -295,6 +295,16 @@ fn handle_connection(mut stream: TcpStream, state: &AppState) -> io::Result<()> 
     let req = match read_http_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
+        Err(HttpReadError::HeadersTooLarge) => {
+            return write_http_response(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "application/json",
+                &[],
+                br#"{"error":"request header fields too large"}"#,
+            );
+        }
         Err(HttpReadError::PayloadTooLarge) => {
             return write_http_response(
                 &mut stream,
@@ -703,6 +713,7 @@ mod tests {
                 client_secret: Some("sec_xyz".to_string()),
                 client_name: "Gemini".to_string(),
                 redirect_uris: vec!["https://example.com/cb".to_string()],
+                registered_at: now,
             },
         );
         store.access_tokens.insert(
@@ -834,7 +845,17 @@ mod tests {
     #[test]
     fn host_header_policy() {
         assert!(is_allowed_host("127.0.0.1:8787", None));
+        assert!(is_allowed_host("[::1]:8787", None));
         assert!(is_allowed_host("my-box.tail12345.ts.net", None));
+        assert!(is_allowed_host("100.64.0.1:8787", None));
+        assert!(is_allowed_host("100.100.100.100", None));
+        assert!(is_allowed_host("100.127.255.255", None));
+        assert!(is_allowed_host("[fd7a:115c:a1e0::1]:8787", None));
+        assert!(!is_allowed_host("100.evil.com", None));
+        assert!(!is_allowed_host("100.64.evil.com", None));
+        assert!(!is_allowed_host("100.63.255.255", None));
+        assert!(!is_allowed_host("100.128.0.1", None));
+        assert!(!is_allowed_host("100.0.0.1", None));
         assert!(!is_allowed_host("evil.example.com", None));
         assert!(is_allowed_host(
             "custom.example.com",
@@ -1046,5 +1067,198 @@ mod tests {
         assert!(stopped.contains("stopped task_2"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_cannot_escape_workspace_root() {
+        use std::os::unix::fs::symlink;
+
+        let base = env::temp_dir().join(format!("localscale_dangling_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = fs::canonicalize(&ws).unwrap();
+        let outside_canon = fs::canonicalize(&outside).unwrap();
+
+        // 1. Direct dangling file symlink pointing outside workspace
+        symlink(
+            outside_canon.join("nonexistent_pwn.txt"),
+            root.join("escape.txt"),
+        )
+        .unwrap();
+        assert!(resolve_workspace_path(&root, "escape.txt", false).is_err());
+
+        // 2. Dangling directory symlink pointing outside workspace + nested child path
+        symlink(outside_canon.join("missing_dir"), root.join("escape_dir")).unwrap();
+        assert!(resolve_workspace_path(&root, "escape_dir/sub/new.txt", false).is_err());
+
+        // 3. Relative ../.. dangling symlink escaping workspace
+        symlink("../../outside_rel_pwn.txt", root.join("rel_escape.txt")).unwrap();
+        assert!(resolve_workspace_path(&root, "rel_escape.txt", false).is_err());
+
+        // 4. Symlink loop terminates cleanly without stack overflow
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+        assert!(resolve_workspace_path(&root, "loop_a", false).is_err());
+
+        // 5. Legitimate in-workspace dangling symlink remains allowed
+        symlink("inside_sub/allowed.txt", root.join("valid_dangling.txt")).unwrap();
+        let ok_path = resolve_workspace_path(&root, "valid_dangling.txt", false).unwrap();
+        assert_eq!(ok_path, root.join("inside_sub/allowed.txt"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn http_header_bounds_enforced() {
+        let valid = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nContent-Length: 2\r\n\r\n{}";
+        let req = read_http_request_from(&valid[..]).unwrap().unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/mcp");
+        assert_eq!(req.body, b"{}");
+
+        let chunked =
+            b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+        let req_c = read_http_request_from(&chunked[..]).unwrap().unwrap();
+        assert_eq!(req_c.body, b"{}");
+
+        let huge_req_line = format!(
+            "GET /{} HTTP/1.1\r\n\r\n",
+            "a".repeat(MAX_REQUEST_LINE_BYTES)
+        );
+        assert!(matches!(
+            read_http_request_from(huge_req_line.as_bytes()),
+            Err(HttpReadError::HeadersTooLarge)
+        ));
+
+        let huge_header = format!(
+            "GET /health HTTP/1.1\r\nX-Big: {}\r\n\r\n",
+            "b".repeat(MAX_HEADER_LINE_BYTES)
+        );
+        assert!(matches!(
+            read_http_request_from(huge_header.as_bytes()),
+            Err(HttpReadError::HeadersTooLarge)
+        ));
+
+        let mut too_many = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=MAX_HEADERS {
+            too_many.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        too_many.push_str("\r\n");
+        assert!(matches!(
+            read_http_request_from(too_many.as_bytes()),
+            Err(HttpReadError::HeadersTooLarge)
+        ));
+    }
+
+    #[test]
+    fn oauth_confidential_secret_and_unused_client_eviction() {
+        let now = 10_000;
+        let mut store = OAuthStore::default();
+        store.clients.insert(
+            "conf_client".to_string(),
+            RegisteredClient {
+                client_secret: Some("top_secret".to_string()),
+                client_name: "Confidential".to_string(),
+                redirect_uris: vec!["https://app.example/cb".to_string()],
+                registered_at: 100,
+            },
+        );
+        store.auth_codes.insert(
+            "code_1".to_string(),
+            AuthCodeEntry {
+                client_id: "conf_client".to_string(),
+                redirect_uri: "https://app.example/cb".to_string(),
+                code_challenge: "ch".to_string(),
+                scope: DEFAULT_SCOPE.to_string(),
+                resource: None,
+                expires_at: now + 300,
+            },
+        );
+        store.refresh_tokens.insert(
+            "rt_1".to_string(),
+            TokenEntry {
+                client_id: "conf_client".to_string(),
+                scope: DEFAULT_SCOPE.to_string(),
+                resource: None,
+                expires_at: now + 3600,
+            },
+        );
+
+        // Omitting client_id in body must still enforce confidential client_secret without burning code_1
+        assert_eq!(
+            store
+                .consume_authorization_code("code_1", "", None, now)
+                .unwrap_err()
+                .0,
+            401
+        );
+        assert!(store.auth_codes.contains_key("code_1"));
+        assert!(
+            store
+                .consume_authorization_code("code_1", "", Some("top_secret"), now)
+                .is_ok()
+        );
+
+        // Wrong/missing secret or wrong client_id must NOT burn single-use refresh_token
+        assert_eq!(
+            store
+                .consume_refresh_token("rt_1", "conf_client", Some("wrong"), now)
+                .unwrap_err()
+                .0,
+            401
+        );
+        assert_eq!(
+            store
+                .consume_refresh_token("rt_1", "other_client", Some("top_secret"), now)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert!(store.refresh_tokens.contains_key("rt_1"));
+        assert!(
+            store
+                .consume_refresh_token("rt_1", "conf_client", Some("top_secret"), now)
+                .is_ok()
+        );
+        assert!(!store.refresh_tokens.contains_key("rt_1"));
+
+        // Re-add active token for conf_client and two unused DCR clients; oldest unused should be evicted
+        store.access_tokens.insert(
+            "at_active".to_string(),
+            TokenEntry {
+                client_id: "conf_client".to_string(),
+                scope: DEFAULT_SCOPE.to_string(),
+                resource: None,
+                expires_at: now + 3600,
+            },
+        );
+        store.clients.insert(
+            "unused_old".to_string(),
+            RegisteredClient {
+                client_secret: None,
+                client_name: "Spam1".to_string(),
+                redirect_uris: vec!["http://127.0.0.1/cb".to_string()],
+                registered_at: 50,
+            },
+        );
+        store.clients.insert(
+            "unused_new".to_string(),
+            RegisteredClient {
+                client_secret: None,
+                client_name: "Spam2".to_string(),
+                redirect_uris: vec!["http://127.0.0.1/cb".to_string()],
+                registered_at: 200,
+            },
+        );
+        assert_eq!(
+            store.evict_oldest_unused_client(now).as_deref(),
+            Some("unused_old")
+        );
+        assert!(store.clients.contains_key("conf_client"));
+        assert!(store.clients.contains_key("unused_new"));
     }
 }

@@ -12,12 +12,25 @@ use crate::json::JsonValue;
 #[cfg(unix)]
 use crate::tailscale::kill_process_group;
 
+const MAX_SYMLINK_HOPS: usize = 32;
+
 pub(crate) fn resolve_workspace_path(
     root: &Path,
     raw_path: &str,
     must_exist: bool,
 ) -> Result<PathBuf, String> {
-    let input = Path::new(raw_path);
+    resolve_workspace_path_depth(root, Path::new(raw_path), must_exist, 0)
+}
+
+fn resolve_workspace_path_depth(
+    root: &Path,
+    input: &Path,
+    must_exist: bool,
+    depth: usize,
+) -> Result<PathBuf, String> {
+    if depth > MAX_SYMLINK_HOPS {
+        return Err("access denied: too many levels of symbolic links".to_string());
+    }
     let joined = if input.is_absolute() {
         input.to_path_buf()
     } else {
@@ -40,8 +53,8 @@ pub(crate) fn resolve_workspace_path(
     }
 
     if must_exist {
-        let canon =
-            fs::canonicalize(&normalized).map_err(|e| format!("path error ('{raw_path}'): {e}"))?;
+        let canon = fs::canonicalize(&normalized)
+            .map_err(|e| format!("path error ('{}'): {e}", input.display()))?;
         if !canon.starts_with(root) {
             return Err("access denied: path resolves outside workspace root".to_string());
         }
@@ -50,7 +63,7 @@ pub(crate) fn resolve_workspace_path(
 
     let mut ancestor = normalized.as_path();
     let mut tail = Vec::new();
-    while !ancestor.exists() {
+    while fs::symlink_metadata(ancestor).is_err() {
         let file_name = ancestor
             .file_name()
             .ok_or_else(|| "invalid path".to_string())?;
@@ -60,8 +73,21 @@ pub(crate) fn resolve_workspace_path(
             .ok_or_else(|| "path has no existing ancestor".to_string())?;
     }
 
-    let mut resolved =
-        fs::canonicalize(ancestor).map_err(|e| format!("ancestor canonicalize error: {e}"))?;
+    let meta =
+        fs::symlink_metadata(ancestor).map_err(|e| format!("ancestor metadata error: {e}"))?;
+    let mut resolved = if meta.file_type().is_symlink() && !ancestor.exists() {
+        let link_target =
+            fs::read_link(ancestor).map_err(|e| format!("symlink read_link error: {e}"))?;
+        let rebased = if link_target.is_absolute() {
+            link_target
+        } else {
+            ancestor.parent().unwrap_or(root).join(link_target)
+        };
+        resolve_workspace_path_depth(root, &rebased, false, depth + 1)?
+    } else {
+        fs::canonicalize(ancestor).map_err(|e| format!("ancestor canonicalize error: {e}"))?
+    };
+
     if !resolved.starts_with(root) {
         return Err("access denied: path escapes workspace root".to_string());
     }

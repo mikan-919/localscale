@@ -25,6 +25,7 @@ pub(crate) struct RegisteredClient {
     pub(crate) client_secret: Option<String>,
     pub(crate) client_name: String,
     pub(crate) redirect_uris: Vec<String>,
+    pub(crate) registered_at: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +118,9 @@ impl OAuthStore {
             if let Some(ref sec) = c.client_secret {
                 fields.push(("client_secret", JsonValue::String(sec.clone())));
             }
+            if c.registered_at > 0 {
+                fields.push(("registered_at", JsonValue::int(c.registered_at as i64)));
+            }
             clients_entries.push((id.as_str(), JsonValue::object(fields)));
         }
 
@@ -168,6 +172,10 @@ impl OAuthStore {
                         .collect(),
                     _ => Vec::new(),
                 };
+                let registered_at = cval
+                    .get("registered_at")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 if !redirect_uris.is_empty() {
                     store.clients.insert(
                         id.clone(),
@@ -175,6 +183,7 @@ impl OAuthStore {
                             client_secret,
                             client_name,
                             redirect_uris,
+                            registered_at,
                         },
                     );
                 }
@@ -244,6 +253,107 @@ impl OAuthStore {
         {
             eprintln!("[warn] failed to persist OAuth state: {e}");
         }
+    }
+
+    pub(crate) fn verify_client_secret(&self, client_id: &str, provided: Option<&str>) -> bool {
+        if let Some(reg) = self.clients.get(client_id)
+            && let Some(ref expected) = reg.client_secret
+        {
+            let given = provided.unwrap_or("");
+            return constant_time_eq(given.as_bytes(), expected.as_bytes());
+        }
+        true
+    }
+
+    /// Prunes expired tokens/codes and evicts the oldest dynamically registered client
+    /// that holds no active access token, refresh token, or pending authorization code.
+    pub(crate) fn evict_oldest_unused_client(&mut self, now: u64) -> Option<String> {
+        self.access_tokens.retain(|_, v| v.expires_at > now);
+        self.refresh_tokens.retain(|_, v| v.expires_at > now);
+        self.auth_codes.retain(|_, v| v.expires_at > now);
+
+        let is_in_use = |cid: &str,
+                         access: &HashMap<String, TokenEntry>,
+                         refresh: &HashMap<String, TokenEntry>,
+                         codes: &HashMap<String, AuthCodeEntry>| {
+            access.values().any(|t| t.client_id == cid)
+                || refresh.values().any(|t| t.client_id == cid)
+                || codes.values().any(|c| c.client_id == cid)
+        };
+
+        let victim = self
+            .clients
+            .iter()
+            .filter(|(cid, _)| {
+                !is_in_use(
+                    cid,
+                    &self.access_tokens,
+                    &self.refresh_tokens,
+                    &self.auth_codes,
+                )
+            })
+            .min_by(|(id_a, a), (id_b, b)| {
+                a.registered_at
+                    .cmp(&b.registered_at)
+                    .then_with(|| id_a.cmp(id_b))
+            })
+            .map(|(cid, _)| cid.clone())?;
+
+        self.clients.remove(&victim);
+        Some(victim)
+    }
+
+    pub(crate) fn consume_authorization_code(
+        &mut self,
+        code: &str,
+        req_client_id: &str,
+        client_secret: Option<&str>,
+        now: u64,
+    ) -> Result<AuthCodeEntry, (u16, &'static str, &'static str)> {
+        let Some(peek) = self.auth_codes.get(code) else {
+            return Err((
+                400,
+                "invalid_grant",
+                "unknown or already used authorization code",
+            ));
+        };
+        if now > peek.expires_at {
+            self.auth_codes.remove(code);
+            return Err((400, "invalid_grant", "authorization code expired"));
+        }
+        if !req_client_id.is_empty() && peek.client_id != req_client_id {
+            return Err((400, "invalid_grant", "client_id mismatch"));
+        }
+        if !self.verify_client_secret(&peek.client_id, client_secret) {
+            return Err((401, "invalid_client", "invalid client_secret"));
+        }
+        Ok(self.auth_codes.remove(code).expect("auth_code existed"))
+    }
+
+    pub(crate) fn consume_refresh_token(
+        &mut self,
+        rt: &str,
+        req_client_id: &str,
+        client_secret: Option<&str>,
+        now: u64,
+    ) -> Result<TokenEntry, (u16, &'static str, &'static str)> {
+        let Some(peek) = self.refresh_tokens.get(rt) else {
+            return Err((400, "invalid_grant", "invalid refresh_token"));
+        };
+        if now > peek.expires_at {
+            self.refresh_tokens.remove(rt);
+            return Err((400, "invalid_grant", "refresh_token expired"));
+        }
+        if !req_client_id.is_empty() && peek.client_id != req_client_id {
+            return Err((400, "invalid_grant", "client_id mismatch"));
+        }
+        if !self.verify_client_secret(&peek.client_id, client_secret) {
+            return Err((401, "invalid_client", "invalid client_secret"));
+        }
+        Ok(self
+            .refresh_tokens
+            .remove(rt)
+            .expect("refresh_token existed"))
     }
 }
 
@@ -443,14 +553,18 @@ pub(crate) fn handle_oauth_register(
         }
     };
 
+    let issued_at = now_unix();
     let client = RegisteredClient {
         client_secret: client_secret.clone(),
         client_name: client_name.clone(),
         redirect_uris: redirect_uris.clone(),
+        registered_at: issued_at,
     };
 
     if let Ok(mut store) = state.oauth.lock() {
-        if store.clients.len() >= MAX_REGISTERED_CLIENTS {
+        if store.clients.len() >= MAX_REGISTERED_CLIENTS
+            && store.evict_oldest_unused_client(issued_at).is_none()
+        {
             security_log("rejected /oauth/register: max registered clients reached");
             return oauth_json_error(
                 stream,
@@ -486,7 +600,7 @@ pub(crate) fn handle_oauth_register(
             JsonValue::Array(vec![JsonValue::str("code")]),
         ),
         ("token_endpoint_auth_method", JsonValue::String(auth_method)),
-        ("client_id_issued_at", JsonValue::int(now_unix() as i64)),
+        ("client_id_issued_at", JsonValue::int(issued_at as i64)),
     ];
     if let Some(sec) = client_secret {
         resp_fields.push(("client_secret", JsonValue::String(sec)));
@@ -920,43 +1034,17 @@ pub(crate) fn handle_oauth_token(
 
             let entry = {
                 let mut store = state.oauth.lock().unwrap();
-                // Verify client secret if registered as confidential client
-                if let Some(reg) = store.clients.get(&client_id)
-                    && let Some(ref expected_sec) = reg.client_secret
-                {
-                    let provided = client_secret.as_deref().unwrap_or("");
-                    if !constant_time_eq(provided.as_bytes(), expected_sec.as_bytes()) {
-                        return oauth_json_error(
-                            stream,
-                            401,
-                            "invalid_client",
-                            "invalid client_secret",
-                        );
-                    }
+                match store.consume_authorization_code(
+                    code,
+                    &client_id,
+                    client_secret.as_deref(),
+                    now,
+                ) {
+                    Ok(e) => e,
+                    Err((status, err, desc)) => return oauth_json_error(stream, status, err, desc),
                 }
-                store.auth_codes.remove(code)
             };
 
-            let Some(entry) = entry else {
-                return oauth_json_error(
-                    stream,
-                    400,
-                    "invalid_grant",
-                    "unknown or already used authorization code",
-                );
-            };
-
-            if now > entry.expires_at {
-                return oauth_json_error(
-                    stream,
-                    400,
-                    "invalid_grant",
-                    "authorization code expired",
-                );
-            }
-            if !client_id.is_empty() && entry.client_id != client_id {
-                return oauth_json_error(stream, 400, "invalid_grant", "client_id mismatch");
-            }
             if !redirect_uri.is_empty() && entry.redirect_uri != redirect_uri {
                 return oauth_json_error(stream, 400, "invalid_grant", "redirect_uri mismatch");
             }
@@ -1015,17 +1103,11 @@ pub(crate) fn handle_oauth_token(
             }
             let entry = {
                 let mut store = state.oauth.lock().unwrap();
-                store.refresh_tokens.remove(rt)
+                match store.consume_refresh_token(rt, &client_id, client_secret.as_deref(), now) {
+                    Ok(e) => e,
+                    Err((status, err, desc)) => return oauth_json_error(stream, status, err, desc),
+                }
             };
-            let Some(entry) = entry else {
-                return oauth_json_error(stream, 400, "invalid_grant", "invalid refresh_token");
-            };
-            if now > entry.expires_at {
-                return oauth_json_error(stream, 400, "invalid_grant", "refresh_token expired");
-            }
-            if !client_id.is_empty() && entry.client_id != client_id {
-                return oauth_json_error(stream, 400, "invalid_grant", "client_id mismatch");
-            }
             audit_log(&format!(
                 "oauth token issued grant=refresh_token client_id={}",
                 truncate_log_val(&entry.client_id, 64)
