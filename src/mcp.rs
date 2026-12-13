@@ -6,8 +6,8 @@ use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
 use crate::tasks::{TaskManager, tool_collect_task, tool_run_command_background, tool_stop_task};
 use crate::tools::{
-    tool_delete_path, tool_edit_file, tool_find_files, tool_list_dir, tool_read_file,
-    tool_run_command, tool_search_text, tool_write_file,
+    tool_delete_path, tool_edit_file, tool_find_files, tool_list_dir, tool_move_path,
+    tool_read_file, tool_run_command, tool_search_text, tool_write_file,
 };
 
 pub(crate) fn dispatch_json_rpc(
@@ -205,6 +205,16 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "Treat query as a regular expression (requires ripgrep; default: false)",
                 ),
                 (
+                    "include_hidden",
+                    "boolean",
+                    "Include hidden dotfiles/directories (default: false)",
+                ),
+                (
+                    "context_lines",
+                    "integer",
+                    "Number of surrounding context lines before and after each match (0-10, default: 0)",
+                ),
+                (
                     "max_matches",
                     "integer",
                     "Maximum matching lines to return (default: 100, max: 500)",
@@ -226,20 +236,25 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             ],
             &["path", "content"],
         ),
+        edit_file_tool_def(),
         tool_def(
-            "edit_file",
-            "Replace an exact substring in an existing text file inside the workspace root.",
+            "move_path",
+            "Move or rename a file or directory inside the workspace root.",
             vec![
-                ("path", "string", "Relative path to file"),
-                ("old_text", "string", "Exact text to search for"),
-                ("new_text", "string", "Replacement text"),
+                ("from", "string", "Source relative path"),
+                ("to", "string", "Destination relative path"),
                 (
-                    "replace_all",
+                    "overwrite",
                     "boolean",
-                    "Replace all occurrences instead of requiring a single unique match (default: false)",
+                    "Overwrite destination if it already exists (default: false)",
+                ),
+                (
+                    "create_dirs",
+                    "boolean",
+                    "Create missing parent directories of destination (default: true)",
                 ),
             ],
-            &["path", "old_text", "new_text"],
+            &["from", "to"],
         ),
         tool_def(
             "delete_path",
@@ -304,6 +319,123 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
     }
 
     JsonValue::object(vec![("tools", JsonValue::Array(tools))])
+}
+
+pub(crate) fn edit_file_tool_def() -> JsonValue {
+    let hunk_item = JsonValue::object(vec![
+        ("type", JsonValue::str("object")),
+        (
+            "properties",
+            JsonValue::object(vec![
+                (
+                    "old_text",
+                    JsonValue::object(vec![
+                        ("type", JsonValue::str("string")),
+                        ("description", JsonValue::str("Exact text to search for")),
+                    ]),
+                ),
+                (
+                    "new_text",
+                    JsonValue::object(vec![
+                        ("type", JsonValue::str("string")),
+                        ("description", JsonValue::str("Replacement text")),
+                    ]),
+                ),
+                (
+                    "replace_all",
+                    JsonValue::object(vec![
+                        ("type", JsonValue::str("boolean")),
+                        (
+                            "description",
+                            JsonValue::str(
+                                "Replace all occurrences instead of requiring a single unique match (default: false)",
+                            ),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "required",
+            JsonValue::Array(vec![JsonValue::str("old_text"), JsonValue::str("new_text")]),
+        ),
+        ("additionalProperties", JsonValue::Bool(false)),
+    ]);
+
+    JsonValue::object(vec![
+        ("name", JsonValue::str("edit_file")),
+        (
+            "description",
+            JsonValue::str(
+                "Replace exact substring(s) in an existing text file inside the workspace root (single old_text/new_text or atomic multi-hunk edits array).",
+            ),
+        ),
+        (
+            "inputSchema",
+            JsonValue::object(vec![
+                ("type", JsonValue::str("object")),
+                (
+                    "properties",
+                    JsonValue::object(vec![
+                        (
+                            "path",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("string")),
+                                ("description", JsonValue::str("Relative path to file")),
+                            ]),
+                        ),
+                        (
+                            "old_text",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("string")),
+                                (
+                                    "description",
+                                    JsonValue::str("Exact text to search for (single-edit mode)"),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "new_text",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("string")),
+                                (
+                                    "description",
+                                    JsonValue::str("Replacement text (single-edit mode)"),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "replace_all",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("boolean")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Replace all occurrences instead of requiring a single unique match (default: false)",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "edits",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Atomic list of sequential {old_text, new_text, replace_all?} hunks",
+                                    ),
+                                ),
+                                ("items", hunk_item),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("required", JsonValue::Array(vec![JsonValue::str("path")])),
+                ("additionalProperties", JsonValue::Bool(false)),
+            ]),
+        ),
+    ])
 }
 
 pub(crate) fn tool_def(
@@ -387,6 +519,7 @@ pub(crate) fn handle_tools_call(
         "search_text" => tool_search_text(args, config),
         "write_file" => tool_write_file(args, config),
         "edit_file" => tool_edit_file(args, config),
+        "move_path" => tool_move_path(args, config),
         "delete_path" => tool_delete_path(args, config),
         "run_command" => {
             if !config.allow_exec {

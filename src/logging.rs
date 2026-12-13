@@ -92,19 +92,32 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
         }
         "edit_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let old_len = args
-                .get("old_text")
-                .and_then(|v| v.as_str())
-                .map(|s| s.len())
-                .unwrap_or(0);
-            let new_len = args
-                .get("new_text")
-                .and_then(|v| v.as_str())
-                .map(|s| s.len())
-                .unwrap_or(0);
+            if let Some(JsonValue::Array(edits)) = args.get("edits") {
+                format!("path={} edits={}", truncate_log_val(p, 120), edits.len())
+            } else {
+                let old_len = args
+                    .get("old_text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let new_len = args
+                    .get("new_text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                format!(
+                    "path={} old=<{old_len}B> new=<{new_len}B>",
+                    truncate_log_val(p, 120)
+                )
+            }
+        }
+        "move_path" => {
+            let from = args.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
             format!(
-                "path={} old=<{old_len}B> new=<{new_len}B>",
-                truncate_log_val(p, 120)
+                "from={} to={}",
+                truncate_log_val(from, 80),
+                truncate_log_val(to, 80)
             )
         }
         "delete_path" => {

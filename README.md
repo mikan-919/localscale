@@ -124,14 +124,15 @@ localscale --ephemeral
 | ツール名 | 説明 |
 | --- | --- |
 | `list_dir` | ディレクトリ内のファイル・ディレクトリ一覧を取得 |
-| `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応） |
+| `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応、1 MiB 超ファイルのストリーミング部分読取対応） |
 | `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
-| `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / バイナリ自動スキップ） |
+| `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / `include_hidden` / `context_lines` / バイナリ自動スキップ） |
 | `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成対応） |
-| `edit_file` | 一意一致または全置換による部分編集 |
+| `edit_file` | 一意一致・全置換または `edits` 配列による複数箇所アトミック編集 |
+| `move_path` | ワークスペース内でのファイル・ディレクトリの移動・リネーム（`overwrite` / `create_dirs` 対応） |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
 | `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、`--no-exec` で無効化可） |
-| `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・増分オフセット読取・省略で一覧表示） |
+| `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・UTF-8 境界保護付き増分オフセット読取・省略で一覧表示） |
 | `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |
 
 ## 状態永続化とセキュリティ

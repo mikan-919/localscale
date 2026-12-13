@@ -144,15 +144,7 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
     if !meta.is_file() {
         return Err(format!("not a regular file: {raw}"));
     }
-    if meta.len() as usize > MAX_READ_BYTES {
-        return Err(format!(
-            "file too large ({} bytes > limit {} bytes)",
-            meta.len(),
-            MAX_READ_BYTES
-        ));
-    }
 
-    let content = fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"))?;
     let offset = args
         .get("offset_line")
         .and_then(|v| v.as_u64())
@@ -167,35 +159,106 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    if offset == 1 && limit.is_none() && !with_line_numbers {
-        return Ok(content);
+    let file_len = meta.len() as usize;
+    if file_len > MAX_READ_BYTES && limit.is_none() {
+        return Err(format!(
+            "file too large ({} bytes > limit {} bytes); pass offset_line and limit_lines to read a slice",
+            meta.len(),
+            MAX_READ_BYTES
+        ));
     }
 
-    let lines: Vec<&str> = content.lines().collect();
-    let total = lines.len();
-    let start_idx = offset.saturating_sub(1).min(total);
-    let end_idx = match limit {
-        Some(lim) => start_idx.saturating_add(lim).min(total),
-        None => total,
+    if file_len <= MAX_READ_BYTES && offset == 1 && limit.is_none() && !with_line_numbers {
+        return fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"));
+    }
+
+    // Stream line-by-line so sliced reads on multi-megabyte files stay bounded in memory
+    let file = fs::File::open(&path).map_err(|e| format!("read_file failed: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let start_idx = offset.saturating_sub(1);
+    let target_end = limit.map(|lim| start_idx.saturating_add(lim));
+
+    let mut selected: Vec<String> = Vec::new();
+    let mut selected_bytes = 0usize;
+    let mut line_idx = 0usize;
+    let mut buf = Vec::new();
+
+    let reached_eof = loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| format!("read_file failed: {e}"))?;
+        if n == 0 {
+            break true;
+        }
+        if line_idx >= start_idx && target_end.map(|e| line_idx < e).unwrap_or(true) {
+            if buf.ends_with(b"\n") {
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+            }
+            let s = std::str::from_utf8(&buf).map_err(|e| {
+                format!(
+                    "read_file failed: invalid UTF-8 at line {}: {e}",
+                    line_idx + 1
+                )
+            })?;
+            selected_bytes = selected_bytes.saturating_add(s.len() + 1);
+            if selected_bytes > MAX_READ_BYTES {
+                return Err(format!(
+                    "requested line range exceeds output limit ({MAX_READ_BYTES} bytes); reduce limit_lines"
+                ));
+            }
+            selected.push(s.to_string());
+        } else if file_len <= MAX_READ_BYTES {
+            // Validate UTF-8 across small files to match fs::read_to_string semantics
+            std::str::from_utf8(&buf).map_err(|e| {
+                format!(
+                    "read_file failed: invalid UTF-8 at line {}: {e}",
+                    line_idx + 1
+                )
+            })?;
+        }
+        line_idx += 1;
+        if file_len > MAX_READ_BYTES
+            && let Some(end) = target_end
+            && line_idx >= end
+        {
+            // Peek one byte to see whether we also hit exact EOF
+            let mut probe = [0u8; 1];
+            let more = reader
+                .read(&mut probe)
+                .map_err(|e| format!("read_file failed: {e}"))?;
+            break more == 0;
+        }
     };
 
     if !with_line_numbers {
-        return Ok(lines[start_idx..end_idx].join("\n"));
+        return Ok(selected.join("\n"));
     }
 
+    let end_idx = start_idx + selected.len();
+    let total_label = if reached_eof {
+        line_idx.to_string()
+    } else {
+        format!("{line_idx}+")
+    };
     let mut out = String::new();
-    if start_idx < end_idx {
+    if !selected.is_empty() {
         out.push_str(&format!(
-            "# {raw} (lines {}-{} of {total})\n",
+            "# {raw} (lines {}-{} of {total_label})\n",
             start_idx + 1,
             end_idx
         ));
         let width = end_idx.to_string().len().max(4);
-        for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
+        for (i, line) in selected.iter().enumerate() {
             out.push_str(&format!("{:>width$} | {line}\n", start_idx + i + 1));
         }
     } else {
-        out.push_str(&format!("# {raw} (empty range; total {total} lines)\n"));
+        out.push_str(&format!(
+            "# {raw} (empty range; total {total_label} lines)\n"
+        ));
     }
     Ok(out)
 }
@@ -222,51 +285,163 @@ pub(crate) fn tool_write_file(args: &JsonValue, config: &Config) -> Result<Strin
     Ok(format!("wrote {} bytes to {}", content.len(), raw))
 }
 
+struct EditHunk {
+    old_text: String,
+    new_text: String,
+    replace_all: bool,
+}
+
 pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String, String> {
     let raw = args
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("missing required argument: path")?;
-    let old_text = args
-        .get("old_text")
-        .and_then(|v| v.as_str())
-        .ok_or("missing required argument: old_text")?;
-    let new_text = args
-        .get("new_text")
-        .and_then(|v| v.as_str())
-        .ok_or("missing required argument: new_text")?;
-    let replace_all = args
-        .get("replace_all")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
 
-    if old_text.is_empty() {
-        return Err("old_text must not be empty".to_string());
+    let mut hunks: Vec<EditHunk> = Vec::new();
+    if let Some(edits_val) = args.get("edits") {
+        let arr = match edits_val {
+            JsonValue::Array(a) if !a.is_empty() => a,
+            JsonValue::Array(_) => return Err("edits array must not be empty".to_string()),
+            _ => {
+                return Err(
+                    "edits must be an array of {old_text, new_text, replace_all?}".to_string(),
+                );
+            }
+        };
+        for (idx, item) in arr.iter().enumerate() {
+            let old_text = item
+                .get("old_text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("edits[{idx}] missing required string: old_text"))?;
+            let new_text = item
+                .get("new_text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("edits[{idx}] missing required string: new_text"))?;
+            let replace_all = item
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if old_text.is_empty() {
+                return Err(format!("edits[{idx}].old_text must not be empty"));
+            }
+            hunks.push(EditHunk {
+                old_text: old_text.to_string(),
+                new_text: new_text.to_string(),
+                replace_all,
+            });
+        }
+    } else {
+        let old_text = args
+            .get("old_text")
+            .and_then(|v| v.as_str())
+            .ok_or("missing required argument: old_text (or edits)")?;
+        let new_text = args
+            .get("new_text")
+            .and_then(|v| v.as_str())
+            .ok_or("missing required argument: new_text")?;
+        let replace_all = args
+            .get("replace_all")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if old_text.is_empty() {
+            return Err("old_text must not be empty".to_string());
+        }
+        hunks.push(EditHunk {
+            old_text: old_text.to_string(),
+            new_text: new_text.to_string(),
+            replace_all,
+        });
     }
 
     let path = resolve_workspace_path(&config.root, raw, true)?;
-    let original = fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
-    let count = original.matches(old_text).count();
-    if count == 0 {
-        return Err("old_text not found in file".to_string());
-    }
-    if count > 1 && !replace_all {
-        return Err(format!(
-            "old_text matched {count} times; provide more context or set replace_all=true"
-        ));
+    let mut updated = fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
+    let multi = hunks.len() > 1 || args.get("edits").is_some();
+    let mut total_replaced = 0usize;
+
+    for (idx, hunk) in hunks.iter().enumerate() {
+        let count = updated.matches(&hunk.old_text).count();
+        if count == 0 {
+            return if multi {
+                Err(format!("edits[{idx}]: old_text not found in file"))
+            } else {
+                Err("old_text not found in file".to_string())
+            };
+        }
+        if count > 1 && !hunk.replace_all {
+            return if multi {
+                Err(format!(
+                    "edits[{idx}]: old_text matched {count} times; provide more context or set replace_all=true"
+                ))
+            } else {
+                Err(format!(
+                    "old_text matched {count} times; provide more context or set replace_all=true"
+                ))
+            };
+        }
+        updated = if hunk.replace_all {
+            total_replaced += count;
+            updated.replace(&hunk.old_text, &hunk.new_text)
+        } else {
+            total_replaced += 1;
+            updated.replacen(&hunk.old_text, &hunk.new_text, 1)
+        };
     }
 
-    let updated = if replace_all {
-        original.replace(old_text, new_text)
-    } else {
-        original.replacen(old_text, new_text, 1)
-    };
     fs::write(&path, updated.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
-    Ok(format!(
-        "replaced {} occurrence(s) in {}",
-        if replace_all { count } else { 1 },
-        raw
-    ))
+    if hunks.len() > 1 {
+        Ok(format!(
+            "applied {} edit hunks ({total_replaced} occurrence(s)) in {raw}",
+            hunks.len()
+        ))
+    } else {
+        Ok(format!("replaced {total_replaced} occurrence(s) in {raw}"))
+    }
+}
+
+pub(crate) fn tool_move_path(args: &JsonValue, config: &Config) -> Result<String, String> {
+    let from_raw = args
+        .get("from")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required argument: from")?;
+    let to_raw = args
+        .get("to")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required argument: to")?;
+    let overwrite = args
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let create_dirs = args
+        .get("create_dirs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let src = resolve_workspace_path_no_follow(&config.root, from_raw)?;
+    if src == config.root {
+        return Err("refusing to move workspace root".to_string());
+    }
+    let dst = resolve_workspace_path(&config.root, to_raw, false)?;
+    if dst == config.root {
+        return Err("refusing to overwrite workspace root".to_string());
+    }
+    if src == dst {
+        return Ok(format!(
+            "no-op: {from_raw} and {to_raw} resolve to same path"
+        ));
+    }
+    if src.is_dir() && dst.starts_with(&src) {
+        return Err("cannot move a directory into a subdirectory of itself".to_string());
+    }
+    if fs::symlink_metadata(&dst).is_ok() && !overwrite {
+        return Err(format!(
+            "destination '{to_raw}' already exists; set overwrite=true to replace"
+        ));
+    }
+    if create_dirs && let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    fs::rename(&src, &dst).map_err(|e| format!("move_path failed: {e}"))?;
+    Ok(format!("moved {from_raw} -> {to_raw}"))
 }
 
 pub(crate) fn resolve_workspace_path_no_follow(
@@ -718,14 +893,42 @@ fn try_rg_find_files(
     Some(Ok(out))
 }
 
+fn is_rg_match_line(line: &str) -> bool {
+    if line == "--" {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep = bytes[i];
+        if sep == b':' || sep == b'-' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == sep {
+                return sep == b':';
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+struct SearchOpts<'a> {
+    query: &'a str,
+    glob: Option<&'a str>,
+    case_sensitive: bool,
+    regex: bool,
+    include_hidden: bool,
+    context_lines: usize,
+    max_matches: usize,
+}
+
 fn try_rg_search_text(
     root: &Path,
     target: &Path,
-    query: &str,
-    glob: Option<&str>,
-    case_sensitive: bool,
-    regex: bool,
-    max_matches: usize,
+    opts: &SearchOpts<'_>,
 ) -> Option<Result<String, String>> {
     let (work_dir, target_arg) = if target.is_file() {
         let rel = target
@@ -747,23 +950,29 @@ fn try_rg_search_text(
         "--max-filesize=1M",
         "--sort=path",
     ]);
-    if !regex {
+    if !opts.regex {
         cmd.arg("-F");
     }
-    if !case_sensitive {
+    if !opts.case_sensitive {
         cmd.arg("-i");
+    }
+    if opts.include_hidden {
+        cmd.arg("--hidden");
+    }
+    if opts.context_lines > 0 {
+        cmd.args(["-C", &opts.context_lines.to_string()]);
     }
     if target.is_dir() {
         for ignored in DEFAULT_IGNORED_DIRS {
             cmd.args(["-g", &format!("!{ignored}")]);
         }
     }
-    if let Some(g) = glob
+    if let Some(g) = opts.glob
         && !g.is_empty()
     {
         cmd.args(["-g", g]);
     }
-    cmd.arg("--").arg(query).arg(&target_arg);
+    cmd.arg("--").arg(opts.query).arg(&target_arg);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -777,6 +986,7 @@ fn try_rg_search_text(
     let stdout = child.stdout.take()?;
     let mut out = String::new();
     let mut match_count = 0usize;
+    let mut trailing_after_cap = 0usize;
     let mut truncated = false;
 
     for raw_line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -784,12 +994,26 @@ fn try_rg_search_text(
         if clean.is_empty() {
             continue;
         }
-        if match_count >= max_matches {
-            truncated = true;
-            let _ = child.kill();
-            break;
+        let is_match = if opts.context_lines == 0 {
+            true
+        } else {
+            is_rg_match_line(clean)
+        };
+        if match_count >= opts.max_matches {
+            if opts.context_lines > 0
+                && !is_match
+                && clean != "--"
+                && trailing_after_cap < opts.context_lines
+            {
+                trailing_after_cap += 1;
+            } else {
+                truncated = true;
+                let _ = child.kill();
+                break;
+            }
+        } else if is_match {
+            match_count += 1;
         }
-        match_count += 1;
         if clean.chars().count() > MAX_SEARCH_LINE_CHARS + 64 {
             let mut s: String = clean.chars().take(MAX_SEARCH_LINE_CHARS + 64).collect();
             s.push_str("...");
@@ -818,7 +1042,10 @@ fn try_rg_search_text(
         return Some(Ok("(no matches)\n".to_string()));
     }
     if truncated {
-        out.push_str(&format!("... (truncated at {max_matches} matches)\n"));
+        out.push_str(&format!(
+            "... (truncated at {} matches)\n",
+            opts.max_matches
+        ));
     }
     Some(Ok(out))
 }
@@ -843,6 +1070,15 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     let regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_hidden = args
+        .get("include_hidden")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let context_lines = args
+        .get("context_lines")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(10) as usize;
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -854,15 +1090,16 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
         return Err(format!("not a file or directory: {raw_path}"));
     }
 
-    if let Some(res) = try_rg_search_text(
-        &config.root,
-        &target,
+    let search_opts = SearchOpts {
         query,
         glob,
         case_sensitive,
         regex,
+        include_hidden,
+        context_lines,
         max_matches,
-    ) {
+    };
+    if let Some(res) = try_rg_search_text(&config.root, &target, &search_opts) {
         return res;
     }
 
@@ -878,7 +1115,7 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
             .replace('\\', "/");
         files.push((rel, target));
     } else if target.is_dir() {
-        collect_workspace_files(&target, &target, false, &mut files, 20_000);
+        collect_workspace_files(&target, &target, include_hidden, &mut files, 20_000);
     } else {
         return Err(format!("not a file or directory: {raw_path}"));
     }
@@ -892,6 +1129,7 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
     let mut out = String::new();
     let mut match_count = 0usize;
     let mut truncated = false;
+    let mut emitted_any_group = false;
 
     'outer: for (rel, path) in files {
         if let Some(pat) = glob
@@ -921,18 +1159,33 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
             continue;
         };
 
-        for (idx, line) in text.lines().enumerate() {
+        let all_lines: Vec<&str> = text.lines().collect();
+        let mut hit_indices: Vec<usize> = Vec::new();
+        for (idx, line) in all_lines.iter().enumerate() {
             let hit = if case_sensitive {
                 line.contains(query)
             } else {
                 line.to_lowercase().contains(&needle_lower)
             };
             if hit {
-                if match_count >= max_matches {
+                if match_count + hit_indices.len() >= max_matches {
                     truncated = true;
-                    break 'outer;
+                    break;
                 }
-                match_count += 1;
+                hit_indices.push(idx);
+            }
+        }
+        if hit_indices.is_empty() {
+            if truncated {
+                break 'outer;
+            }
+            continue;
+        }
+        match_count += hit_indices.len();
+
+        if context_lines == 0 {
+            for idx in hit_indices {
+                let line = all_lines[idx];
                 let display_line = if line.chars().count() > MAX_SEARCH_LINE_CHARS {
                     let mut s: String = line.chars().take(MAX_SEARCH_LINE_CHARS).collect();
                     s.push_str("...");
@@ -942,6 +1195,41 @@ pub(crate) fn tool_search_text(args: &JsonValue, config: &Config) -> Result<Stri
                 };
                 out.push_str(&format!("{rel}:{}: {display_line}\n", idx + 1));
             }
+        } else {
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for &idx in &hit_indices {
+                let s = idx.saturating_sub(context_lines);
+                let e = (idx + context_lines).min(all_lines.len().saturating_sub(1));
+                if let Some(last) = ranges.last_mut()
+                    && s <= last.1 + 1
+                {
+                    last.1 = last.1.max(e);
+                } else {
+                    ranges.push((s, e));
+                }
+            }
+            for (s, e) in ranges {
+                if emitted_any_group {
+                    out.push_str("--\n");
+                }
+                emitted_any_group = true;
+                for (offset_idx, &line) in all_lines[s..=e].iter().enumerate() {
+                    let i = s + offset_idx;
+                    let is_hit = hit_indices.binary_search(&i).is_ok();
+                    let sep = if is_hit { ':' } else { '-' };
+                    let display_line = if line.chars().count() > MAX_SEARCH_LINE_CHARS {
+                        let mut tr: String = line.chars().take(MAX_SEARCH_LINE_CHARS).collect();
+                        tr.push_str("...");
+                        tr
+                    } else {
+                        line.to_string()
+                    };
+                    out.push_str(&format!("{rel}{sep}{}{sep}{display_line}\n", i + 1));
+                }
+            }
+        }
+        if truncated {
+            break 'outer;
         }
     }
 
