@@ -10,6 +10,10 @@ use crate::crypto::random_hex;
 
 pub(crate) const SERVER_NAME: &str = "localscale";
 pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 16 * 1024; // 16 KiB
+pub(crate) const MAX_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KiB per header line
+pub(crate) const MAX_TOTAL_HEADER_BYTES: usize = 64 * 1024; // 64 KiB total headers
+pub(crate) const MAX_HEADERS: usize = 128;
 pub(crate) const MAX_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub(crate) const MAX_READ_BYTES: usize = 1024 * 1024; // 1 MiB
 pub(crate) const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024; // 256 KiB per stream

@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::config::{Config, MAX_BODY_BYTES};
+use crate::config::{
+    Config, MAX_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_HEADERS, MAX_REQUEST_LINE_BYTES,
+    MAX_TOTAL_HEADER_BYTES,
+};
 use crate::crypto::{base64_decode, url_decode};
 
 pub(crate) struct ConnectionSlot<'a> {
@@ -63,23 +66,48 @@ pub(crate) fn infer_base_url(req: &HttpRequest, config: &Config) -> String {
     format!("{scheme}://{host}")
 }
 
+#[derive(Debug)]
 pub(crate) enum HttpReadError {
+    HeadersTooLarge,
     PayloadTooLarge,
     BadRequest(String),
     Io(io::Error),
 }
 
-pub(crate) fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<Option<HttpRequest>, HttpReadError> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpReadError> {
+    let mut buf = Vec::new();
     let n = reader
-        .read_line(&mut request_line)
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
         .map_err(HttpReadError::Io)?;
     if n == 0 {
         return Ok(None);
     }
+    if buf.len() > max_bytes {
+        return Err(HttpReadError::HeadersTooLarge);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| HttpReadError::BadRequest("invalid UTF-8 in HTTP header".into()))
+}
+
+pub(crate) fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<Option<HttpRequest>, HttpReadError> {
+    read_http_request_from(stream)
+}
+
+pub(crate) fn read_http_request_from<R: Read>(
+    stream: R,
+) -> Result<Option<HttpRequest>, HttpReadError> {
+    let mut reader = BufReader::new(stream);
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? else {
+        return Ok(None);
+    };
 
     let parts: Vec<&str> = request_line
         .trim_end_matches(&['\r', '\n'][..])
@@ -96,15 +124,20 @@ pub(crate) fn read_http_request(
     };
 
     let mut headers = HashMap::new();
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(HttpReadError::Io)?;
-        if read == 0 {
-            break;
+    let mut total_header_bytes = request_line.len();
+    let mut header_count = 0usize;
+    while let Some(line) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? {
+        total_header_bytes = total_header_bytes.saturating_add(line.len());
+        if total_header_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(HttpReadError::HeadersTooLarge);
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(HttpReadError::HeadersTooLarge);
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -144,24 +177,32 @@ pub(crate) fn read_http_request(
 pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpReadError> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(HttpReadError::Io)?;
-        if n == 0 {
-            return Err(HttpReadError::BadRequest(
-                "unexpected EOF in chunked body".into(),
-            ));
-        }
+        let size_line = match read_bounded_line(reader, 256) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return Err(HttpReadError::BadRequest(
+                    "unexpected EOF in chunked body".into(),
+                ));
+            }
+            Err(HttpReadError::HeadersTooLarge) => {
+                return Err(HttpReadError::BadRequest("chunk size line too long".into()));
+            }
+            Err(e) => return Err(e),
+        };
         let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| HttpReadError::BadRequest("invalid chunk size".into()))?;
         if chunk_size == 0 {
-            loop {
-                let mut trailer = String::new();
-                let m = reader.read_line(&mut trailer).map_err(HttpReadError::Io)?;
-                if m == 0 || trailer == "\r\n" || trailer == "\n" {
+            let mut trailer_bytes = 0usize;
+            let mut trailer_count = 0usize;
+            while let Some(trailer) = read_bounded_line(reader, MAX_HEADER_LINE_BYTES)? {
+                if trailer == "\r\n" || trailer == "\n" {
                     break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                trailer_count += 1;
+                if trailer_bytes > MAX_TOTAL_HEADER_BYTES || trailer_count > MAX_HEADERS {
+                    return Err(HttpReadError::HeadersTooLarge);
                 }
             }
             break;
@@ -174,8 +215,15 @@ pub(crate) fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, H
         reader
             .read_exact(&mut out[start..])
             .map_err(HttpReadError::Io)?;
-        let mut crlf = String::new();
-        reader.read_line(&mut crlf).map_err(HttpReadError::Io)?;
+        match read_bounded_line(reader, 8) {
+            Ok(Some(crlf)) if crlf == "\r\n" || crlf == "\n" => {}
+            Ok(_) | Err(HttpReadError::HeadersTooLarge) => {
+                return Err(HttpReadError::BadRequest(
+                    "missing CRLF after chunk payload".into(),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(out)
 }
@@ -207,6 +255,20 @@ pub(crate) fn write_http_response(
     stream.flush()
 }
 
+pub(crate) fn is_tailscale_ip(hostname: &str) -> bool {
+    if let Ok(ip) = hostname.parse::<Ipv4Addr>() {
+        let octets = ip.octets();
+        // Tailscale IPv4 uses RFC 6598 CGNAT space: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+        return octets[0] == 100 && (64..=127).contains(&octets[1]);
+    }
+    if let Ok(ip) = hostname.parse::<Ipv6Addr>() {
+        let segs = ip.segments();
+        // Tailscale IPv6 uses ULA prefix fd7a:115c:a1e0::/48
+        return segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+    }
+    false
+}
+
 pub(crate) fn is_allowed_host(host_header: &str, public_url: Option<&str>) -> bool {
     let host = host_header.trim().to_ascii_lowercase();
     let hostname = if host.starts_with('[') {
@@ -218,7 +280,7 @@ pub(crate) fn is_allowed_host(host_header: &str, public_url: Option<&str>) -> bo
         || hostname == "127.0.0.1"
         || hostname == "::1"
         || hostname.ends_with(".ts.net")
-        || hostname.starts_with("100.")
+        || is_tailscale_ip(hostname)
     {
         return true;
     }
