@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -19,6 +20,8 @@ pub(crate) const MAX_READ_BYTES: usize = 1024 * 1024; // 1 MiB
 pub(crate) const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024; // 256 KiB per stream
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
 pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub(crate) const MAX_SSE_STREAMS: usize = 16;
+pub(crate) const MAX_MCP_SESSIONS: usize = 128;
 pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 100;
 pub(crate) const KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 15;
 pub(crate) const MAX_REGISTERED_CLIENTS: usize = 128;
@@ -86,14 +89,79 @@ pub(crate) enum SecretSource {
     GeneratedEphemeral,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceMount {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) read_only: bool,
+    pub(crate) explicit_name: bool,
+}
+
+impl WorkspaceMount {
+    pub(crate) fn parse_spec(spec: &str, read_only: bool) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("mount path specification must not be empty".to_string());
+        }
+
+        let (explicit_name, name_opt, raw_dir) = if let Some((lhs, rhs)) = trimmed.split_once('=')
+            && is_valid_mount_name(lhs)
+            && !rhs.is_empty()
+            && !Path::new(trimmed).exists()
+        {
+            (true, Some(lhs.to_string()), rhs)
+        } else {
+            (false, None, trimmed)
+        };
+
+        let canon = fs::canonicalize(raw_dir).map_err(|e| {
+            format!(
+                "failed to canonicalize mount '{}': {e}",
+                Path::new(raw_dir).display()
+            )
+        })?;
+        if !canon.is_dir() {
+            return Err(format!("mount '{}' is not a directory", canon.display()));
+        }
+
+        let name = match name_opt {
+            Some(n) => n,
+            None => canon
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .unwrap_or("root")
+                .to_string(),
+        };
+
+        Ok(Self {
+            name,
+            path: canon,
+            read_only,
+            explicit_name,
+        })
+    }
+}
+
+pub(crate) fn is_valid_mount_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Config {
     pub(crate) bind: String,
     pub(crate) root: PathBuf,
+    pub(crate) mounts: Vec<WorkspaceMount>,
     pub(crate) public_url: Option<String>,
     pub(crate) secret: String,
     pub(crate) secret_source: SecretSource,
     pub(crate) state_dir: Option<PathBuf>,
+    pub(crate) kill_tasks_on_exit: bool,
     pub(crate) allow_ts_users: Vec<String>,
     pub(crate) default_timeout_secs: u64,
     pub(crate) max_timeout_secs: u64,
@@ -103,6 +171,146 @@ pub(crate) struct Config {
     pub(crate) tailscale_https_port: u16,
     pub(crate) tailscale_bg: bool,
     pub(crate) tailscale_bin: String,
+}
+
+impl Config {
+    /// Returns effective mounts, falling back to a single read-write mount at `self.root`
+    /// when `self.mounts` is empty (preserving compatibility with unit-test literals).
+    pub(crate) fn effective_mounts(&self) -> Vec<WorkspaceMount> {
+        if !self.mounts.is_empty() {
+            return self.mounts.clone();
+        }
+        let name = self
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root")
+            .to_string();
+        vec![WorkspaceMount {
+            name,
+            path: self.root.clone(),
+            read_only: false,
+            explicit_name: false,
+        }]
+    }
+
+    /// True when tools should present a virtual top-level directory containing `<mount.name>/`
+    /// entries rather than a single direct root directory.
+    ///
+    /// A single mount (without an explicit `name=DIR` alias) or a single primary root with
+    /// nested sub-mount overlays (e.g. `--root ../ --ro-root ../galois`) uses direct root mode.
+    pub(crate) fn is_virtual_multi_root(&self) -> bool {
+        let mounts = self.effective_mounts();
+        if mounts.len() <= 1 {
+            return mounts.first().map(|m| m.explicit_name).unwrap_or(false);
+        }
+        if mounts.iter().any(|m| m.explicit_name) {
+            return true;
+        }
+        // Check if mount[0] (or any single mount) strictly contains all other mounts as sub-overlays
+        let primary = &mounts[0];
+        if mounts[1..]
+            .iter()
+            .all(|m| m.path != primary.path && m.path.starts_with(&primary.path))
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn find_virtual_mount(&self, name: &str) -> Option<WorkspaceMount> {
+        self.effective_mounts().into_iter().find(|m| m.name == name)
+    }
+
+    /// Finds the most specific (longest canonical path prefix) mount containing `canon_path`.
+    pub(crate) fn matching_mount(&self, canon_path: &Path) -> Option<WorkspaceMount> {
+        self.effective_mounts()
+            .into_iter()
+            .filter(|m| canon_path.starts_with(&m.path))
+            .max_by_key(|m| m.path.as_os_str().len())
+    }
+
+    pub(crate) fn check_writable(&self, canon_path: &Path) -> Result<(), String> {
+        let Some(m) = self.matching_mount(canon_path) else {
+            return Err("access denied: path resolves outside workspace mounts".to_string());
+        };
+        if m.read_only {
+            return Err(format!(
+                "access denied: mount '{}' ({}) is read-only",
+                m.name,
+                m.path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_deletable_or_movable(&self, canon_path: &Path) -> Result<(), String> {
+        let mounts = self.effective_mounts();
+        if mounts.iter().any(|m| m.path == canon_path) {
+            return Err("refusing to delete or move workspace mount root".to_string());
+        }
+        self.check_writable(canon_path)?;
+        if mounts
+            .iter()
+            .any(|m| m.path != canon_path && m.path.starts_with(canon_path))
+        {
+            return Err(
+                "access denied: directory contains a mounted sub-root and cannot be moved or deleted"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn finalize_mounts(
+    mut mounts: Vec<WorkspaceMount>,
+) -> Result<(PathBuf, Vec<WorkspaceMount>), String> {
+    if mounts.is_empty() {
+        let cwd = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+        mounts.push(WorkspaceMount::parse_spec(&cwd.to_string_lossy(), false)?);
+    }
+
+    // Deduplicate identical canonical paths (last flag wins, e.g. `--root /a --ro-root /a` -> ro)
+    let mut deduped: Vec<WorkspaceMount> = Vec::with_capacity(mounts.len());
+    for m in mounts {
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|e| e.path == m.path && e.name == m.name)
+        {
+            *existing = m;
+        } else {
+            deduped.push(m);
+        }
+    }
+
+    let primary_root = deduped[0].path.clone();
+
+    // Verify virtual mount names are unique when virtual multi-root mode applies
+    let temp_cfg_is_virtual = if deduped.len() <= 1 {
+        deduped.first().map(|m| m.explicit_name).unwrap_or(false)
+    } else if deduped.iter().any(|m| m.explicit_name) {
+        true
+    } else {
+        !deduped[1..]
+            .iter()
+            .all(|m| m.path != primary_root && m.path.starts_with(&primary_root))
+    };
+
+    if temp_cfg_is_virtual {
+        let mut seen = HashSet::new();
+        for m in &deduped {
+            if !seen.insert(m.name.clone()) {
+                return Err(format!(
+                    "duplicate mount name '{}'; pass explicit aliases such as --root name1=/path1 --ro-root name2=/path2",
+                    m.name
+                ));
+            }
+        }
+    }
+
+    Ok((primary_root, deduped))
 }
 
 pub(crate) fn default_state_dir() -> PathBuf {
@@ -197,6 +405,13 @@ pub(crate) fn now_unix() -> u64 {
         .as_secs()
 }
 
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 pub(crate) fn format_version_line() -> String {
     format!("{SERVER_NAME} {SERVER_VERSION}")
 }
@@ -207,15 +422,18 @@ pub(crate) fn print_usage() {
          \n\
          Options:\n\
          \x20 --bind <ADDR>                Listen address (default: 127.0.0.1:8787)\n\
-         \x20 --root <DIR>                 Workspace root directory (default: current dir)\n\
+         \x20 --root <[NAME=]DIR>          Read-write workspace root mount (repeatable; default: current dir)\n\
+         \x20 --ro-root <[NAME=]DIR>       Read-only workspace root or sub-directory mount (repeatable)\n\
+         \x20 --read-only                  Mount workspace root(s) in read-only mode\n\
          \x20 --tailscale <MODE>           Built-in Tailscale mode: funnel | serve | off (default: funnel, env: LOCALSCALE_TAILSCALE)\n\
          \x20 --tailscale-https-port <N>   External HTTPS port for Tailscale (default: 443)\n\
          \x20 --tailscale-bg               Use `tailscale funnel/serve --bg` (keep active after exit)\n\
          \x20 --tailscale-bin <PATH>       Path to tailscale CLI binary (default: tailscale, env: LOCALSCALE_TAILSCALE_BIN)\n\
          \x20 --public-url <URL>           Public HTTPS base URL (auto-detected from Tailscale or Host header)\n\
          \x20 --secret <PASS>              OAuth approval passphrase (auto-generated & persisted if omitted; env: LOCALSCALE_SECRET)\n\
-         \x20 --state-dir <DIR>            Directory for persistent secret & OAuth tokens (default: ~/.local/state/localscale, env: LOCALSCALE_STATE_DIR)\n\
+         \x20 --state-dir <DIR>            Directory for persistent secret, OAuth & tasks (default: ~/.local/state/localscale, env: LOCALSCALE_STATE_DIR)\n\
          \x20 --ephemeral                  Do not read or write persistent state files (in-memory only)\n\
+         \x20 --kill-tasks-on-exit         Terminate running background tasks when localscale exits\n\
          \x20 --allow-static-bearer        Also accept --secret directly as Bearer token (for curl/scripts)\n\
          \x20 --allow-ts-user <LOGIN>      Require Tailscale-User-Login header on /mcp (repeatable)\n\
          \x20 --timeout <SECS>             Default command timeout in secs (default: 30)\n\
@@ -228,7 +446,8 @@ pub(crate) fn print_usage() {
 
 pub(crate) fn parse_args() -> Result<Config, String> {
     let mut bind = "127.0.0.1:8787".to_string();
-    let mut root_raw = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+    let mut mount_specs: Vec<(String, bool)> = Vec::new();
+    let mut force_read_only = false;
     let mut public_url: Option<String> = env::var("LOCALSCALE_PUBLIC_URL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -260,12 +479,21 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut ephemeral = false;
+    let mut kill_tasks_on_exit_flag = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bind" => bind = args.next().ok_or("--bind requires a value")?,
-            "--root" => root_raw = PathBuf::from(args.next().ok_or("--root requires a value")?),
+            "--root" => {
+                let spec = args.next().ok_or("--root requires a value")?;
+                mount_specs.push((spec, false));
+            }
+            "--ro-root" => {
+                let spec = args.next().ok_or("--ro-root requires a value")?;
+                mount_specs.push((spec, true));
+            }
+            "--read-only" => force_read_only = true,
             "--tailscale" => {
                 let v = args.next().ok_or("--tailscale requires a value")?;
                 tailscale_mode = TailscaleMode::parse(&v)?;
@@ -298,6 +526,7 @@ pub(crate) fn parse_args() -> Result<Config, String> {
                 ));
             }
             "--ephemeral" => ephemeral = true,
+            "--kill-tasks-on-exit" => kill_tasks_on_exit_flag = true,
             "--allow-static-bearer" => allow_static_bearer = true,
             "--allow-ts-user" => {
                 allow_ts_users.push(
@@ -332,21 +561,27 @@ pub(crate) fn parse_args() -> Result<Config, String> {
     } else {
         Some(state_dir_raw.unwrap_or_else(default_state_dir))
     };
+    let kill_tasks_on_exit = ephemeral || kill_tasks_on_exit_flag;
 
     let (secret, secret_source) = match secret {
         Some(s) => (s, SecretSource::CliOrEnv),
         None => load_or_create_secret(state_dir.as_deref())?,
     };
 
-    let root = fs::canonicalize(&root_raw).map_err(|e| {
-        format!(
-            "failed to canonicalize --root '{}': {e}",
-            root_raw.display()
-        )
-    })?;
-    if !root.is_dir() {
-        return Err(format!("--root '{}' is not a directory", root.display()));
+    let mut raw_mounts = Vec::new();
+    if mount_specs.is_empty() {
+        let cwd = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+        raw_mounts.push(WorkspaceMount::parse_spec(
+            &cwd.to_string_lossy(),
+            force_read_only,
+        )?);
+    } else {
+        for (spec, ro) in mount_specs {
+            raw_mounts.push(WorkspaceMount::parse_spec(&spec, ro || force_read_only)?);
+        }
     }
+    let (root, mounts) = finalize_mounts(raw_mounts)?;
+
     if default_timeout_secs == 0 || max_timeout_secs == 0 {
         return Err("timeout must be >= 1 second".to_string());
     }
@@ -357,10 +592,12 @@ pub(crate) fn parse_args() -> Result<Config, String> {
     Ok(Config {
         bind,
         root,
+        mounts,
         public_url: public_url.map(|u| u.trim_end_matches('/').to_string()),
         secret,
         secret_source,
         state_dir,
+        kill_tasks_on_exit,
         allow_ts_users,
         default_timeout_secs,
         max_timeout_secs,

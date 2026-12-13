@@ -27,7 +27,9 @@
 - **ゼロ依存・単一静的バイナリ**: `Cargo.toml` の外部依存はゼロ。HTTP/1.1・JSON・SHA-256・PKCE S256・OAuth 2.1 をすべて `std` のみで実装。
 - **Tailscale 内蔵ライフサイクル管理**: `tailscale status --json` から MagicDNS ホスト名を自動検出し、`tailscale funnel` / `serve` をフォアグラウンド子プロセスとして管理。終了時に公開ルートも自動で閉じます。
 - **OAuth 2.1 自己完結実装**: RFC 9728（Protected Resource Metadata）、RFC 8414（Authorization Server Metadata）、RFC 7591（Dynamic Client Registration）、PKCE S256、RFC 8707（Resource Indicators）に対応。
-- **再起動耐性**: 初回起動時に 128-bit パスフレーズを自動生成して `~/.local/state/localscale/secret`（`0600`）へ保存。登録済みクライアント・Access/Refresh Token も `oauth_state.json`（`0600`）へ原子的に永続化し、再起動してもセッションが切れません。
+- **Streamable HTTP SSE & キャンセル対応**: `Mcp-Session-Id` セッション管理、`GET /mcp` / `POST /mcp` の `Transfer-Encoding: chunked` リアルタイム SSE ストリーミング（`_meta.progressToken` による `notifications/progress` 進捗通知）、`DELETE /mcp` セッション終了、`notifications/cancelled` による実行中リクエスト・サブプロセスツリー即時キャンセルに対応。
+- **再起動耐性 & デタッチタスク永続化**: 初回起動時に 128-bit パスフレーズを自動生成して `~/.local/state/localscale/secret`（`0600`）へ保存。OAuth 状態（`oauth_state.json`）に加えて `run_command(background=true)` のタスク出力と PID/終了コードも `~/.local/state/localscale/tasks/`（`0600`）へファイルバック永続化されるため、長時間ジョブを走らせたまま Localscale を再起動しても `SIGPIPE` / `SIGHUP` で落ちずそのまま `collect_task` / `stop_task` を継続できます。
+- **複数ルート & 読み取り専用マウント**: `--root <[NAME=]DIR>` と `--ro-root <[NAME=]DIR>` を複数組み合わせて仮想マルチルート公開や、単一ルート配下の特定サブディレクトリだけの読み取り専用保護が可能。
 - **堅牢なセキュリティ & 監査ログ**: CSRF ワンタイムトークン、パスフレーズ試行の指数バックオフロックアウト、同時接続数上限、ワークスペース外へのパス脱出・symlink 誤削除防止、プロセスグループ単位のコマンドタイムアウト強制終了、UTC タイムスタンプ付き監査ログを搭載。
 - **ネイティブ検索ツール**: `find_files` / `search_text` を内蔵し、`--no-exec` 運用でも高速にコード探索が可能。
 
@@ -67,13 +69,14 @@ nix build
 起動するとコンソールに MCP エンドポイント URL と（初回のみ）自動生成されたパスフレーズが表示されます。
 
 ```text
-[localscale v0.4.0] listening on http://127.0.0.1:8787/mcp
+[localscale v0.5.0] listening on http://127.0.0.1:8787/mcp
   mcp endpoint   : https://<machine>.<tailnet>.ts.net/mcp
   tailscale      : funnel (managed foreground; Ctrl-C stops both)
-  workspace root : /path/to/workspace
+  workspace root : /path/to/workspace (read-write)
   oauth 2.1      : enabled (RFC 9728 / RFC 8414 / RFC 7591 / PKCE S256)
   passphrase     : <32-hex-chars> (generated & saved to ~/.local/state/localscale/secret)
   oauth state    : ~/.local/state/localscale/oauth_state.json (restored 0 client(s), 0 access, 0 refresh token(s))
+  task state     : ~/.local/state/localscale/tasks (restored 0 task(s), 0 running; detached on exit)
 ```
 
 1. MCP クライアント（Gemini 等）に `https://<machine>.<tailnet>.ts.net/mcp` を登録します。
@@ -92,6 +95,12 @@ localscale --root ~/projects --tailscale serve
 # シェル実行を禁止し、ファイル読み書き・検索のみ許可
 localscale --root ~/projects --no-exec
 
+# 複数リポジトリを書き込み可・読み取り専用に分けてマウント
+localscale --root app=~/projects/app --ro-root ref=~/projects/reference
+
+# 親ディレクトリを公開しつつ特定のサブディレクトリだけ読み取り専用に保護
+localscale --root ~/projects --ro-root ~/projects/production-data
+
 # Tailscale を手動管理 / ローカル検証のみ
 localscale --root ~/projects --tailscale off
 
@@ -104,15 +113,18 @@ localscale --ephemeral
 | オプション | 環境変数 | デフォルト | 説明 |
 | --- | --- | --- | --- |
 | `--bind <ADDR>` | - | `127.0.0.1:8787` | ローカル待受アドレス |
-| `--root <DIR>` | - | カレントディレクトリ | 公開するワークスペースルート |
+| `--root <[NAME=]DIR>` | - | カレントディレクトリ | 読み書き可能なワークスペースマウント（複数指定可） |
+| `--ro-root <[NAME=]DIR>` | - | なし | 読み取り専用のワークスペース／サブディレクトリマウント（複数指定可） |
+| `--read-only` | - | `false` | すべてのマウントを読み取り専用にする |
 | `--tailscale <MODE>` | `LOCALSCALE_TAILSCALE` | `funnel` | Tailscale モード（`funnel` / `serve` / `off`） |
 | `--tailscale-https-port <N>` | - | `443` | Tailscale 側の外部 HTTPS ポート |
 | `--tailscale-bg` | - | `false` | `--bg` 付きで起動し、終了後も公開を維持 |
 | `--tailscale-bin <PATH>` | `LOCALSCALE_TAILSCALE_BIN` | `tailscale` | `tailscale` CLI のパス |
 | `--public-url <URL>` | `LOCALSCALE_PUBLIC_URL` / `MCP_PUBLIC_URL` | 自動検出 | 公開ベース URL を明示指定 |
 | `--secret <PASS>` | `LOCALSCALE_SECRET` / `MCP_AUTH_SECRET` | 自動生成・保存 | OAuth 承認画面のパスフレーズ |
-| `--state-dir <DIR>` | `LOCALSCALE_STATE_DIR` | `~/.local/state/localscale` | `secret` と `oauth_state.json` の保存先 |
-| `--ephemeral` | - | `false` | 永続化を無効化（完全インメモリ） |
+| `--state-dir <DIR>` | `LOCALSCALE_STATE_DIR` | `~/.local/state/localscale` | `secret` / `oauth_state.json` / `tasks/` の保存先 |
+| `--ephemeral` | - | `false` | 永続化を無効化（完全インメモリ・終了時タスク停止） |
+| `--kill-tasks-on-exit` | - | `false` | 永続モードでもサーバー終了時に実行中バックグラウンドタスクを停止 |
 | `--allow-static-bearer` | - | `false` | `--secret` を直接 Bearer トークンとして許可 |
 | `--allow-ts-user <LOGIN>` | - | なし | `Tailscale-User-Login` ヘッダによるユーザー制限（複数指定可） |
 | `--timeout <SECS>` | - | `30` | `run_command` のデフォルトタイムアウト秒数 |

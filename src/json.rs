@@ -60,6 +60,13 @@ impl JsonValue {
         }
     }
 
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match self {
+            JsonValue::Number(n) => n.parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn parse(input: &str) -> Result<Self, String> {
         let mut parser = JsonParser {
             bytes: input.as_bytes(),
