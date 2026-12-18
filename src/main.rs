@@ -2555,4 +2555,194 @@ mod tests {
         mgr.shutdown_all();
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_ergonomics_tail_lines_multimodal_image_cas_line_edit_batch_read_and_env() {
+        let tmp = env::temp_dir().join(format!("localscale_ergo_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        let tasks_dir = tmp.join("tasks");
+        fs::create_dir_all(&ws).unwrap();
+        let root = fs::canonicalize(&ws).unwrap();
+        let cfg = test_config(root.clone(), true);
+        let (mgr, _, _) = TaskManager::new(Some(tasks_dir), true).unwrap();
+
+        // 1. collect_task with tail_lines returns only the final N lines + exact EOF offset
+        let _ = tool_run_command_background(
+            &JsonValue::object(vec![
+                (
+                    "command",
+                    JsonValue::str("for i in $(seq 1 50); do echo \"step_$i val=$MY_LR\"; done"),
+                ),
+                ("env", JsonValue::str("MY_LR=0.025\nOTHER_VAR=hello")),
+                ("shell", JsonValue::str("bash")),
+            ]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+
+        let _ = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_1")),
+                ("wait_secs", JsonValue::int(5)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+
+        let tailed = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_1")),
+                ("tail_lines", JsonValue::int(3)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+        let stdout_part = tailed
+            .split("--- stdout ---\n")
+            .nth(1)
+            .unwrap()
+            .split("--- stderr ---")
+            .next()
+            .unwrap();
+        assert!(stdout_part.contains("[older stdout truncated]"), "{tailed}");
+        assert!(!stdout_part.contains("step_47 "), "{stdout_part}");
+        assert!(stdout_part.contains("step_48 val=0.025"), "{stdout_part}");
+        assert!(stdout_part.contains("step_50 val=0.025"), "{stdout_part}");
+
+        // 2. Synchronous run_command with env + shell="bash" (supports bash arrays/[[ ]])
+        let sync_bash = dispatch_json_rpc_payload(
+            &JsonValue::parse(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"arr=(alpha beta); [[ ${arr[1]} == beta ]] && echo \"ok:$GREET\"","shell":"bash","env":"GREET=world"}}}"#,
+            )
+            .unwrap(),
+            &cfg,
+            &mgr,
+        )
+        .unwrap()
+        .to_json_string();
+        assert!(sync_bash.contains("ok:world"), "{sync_bash}");
+
+        // 3. Multimodal PNG ImageContent via read_file
+        let tiny_png: [u8; 68] = [
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08,
+            0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+            0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60,
+        ];
+        fs::write(root.join("plot.png"), tiny_png).unwrap();
+        let img_rpc = dispatch_json_rpc_payload(
+            &JsonValue::parse(
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"plot.png"}}}"#,
+            )
+            .unwrap(),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        let content_arr = img_rpc
+            .get("result")
+            .and_then(|r| r.get("content"))
+            .and_then(|c| match c {
+                JsonValue::Array(a) => Some(a),
+                _ => None,
+            })
+            .expect("MCP content array");
+        assert_eq!(content_arr.len(), 2);
+        assert_eq!(
+            content_arr[1].get("type").and_then(|v| v.as_str()),
+            Some("image")
+        );
+        assert_eq!(
+            content_arr[1].get("mimeType").and_then(|v| v.as_str()),
+            Some("image/png")
+        );
+        let decoded = base64_decode(content_arr[1].get("data").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(decoded, tiny_png);
+
+        // 4. CAS expected_sha256 + line-range edit_file + newline batch read_file
+        tool_write_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("a.rs")),
+                ("content", JsonValue::str("line1\nline2\nline3\nline4\n")),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        tool_write_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("b.rs")),
+                ("content", JsonValue::str("fn b() {}\n")),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+
+        let batch = tool_read_file(
+            &JsonValue::object(vec![("path", JsonValue::str("a.rs\nb.rs"))]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(batch.contains("# a.rs (lines 1-4 of 4) sha256:"), "{batch}");
+        assert!(batch.contains("# b.rs (lines 1-1 of 1) sha256:"), "{batch}");
+
+        let sha_a = batch
+            .lines()
+            .next()
+            .unwrap()
+            .split("sha256:")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Stale sha256 must fail with CAS conflict
+        let cas_err = tool_edit_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("a.rs")),
+                ("start_line", JsonValue::int(2)),
+                ("end_line", JsonValue::int(3)),
+                ("new_text", JsonValue::str("replaced_2_3")),
+                ("expected_sha256", JsonValue::str("000000000000")),
+            ]),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(cas_err.contains("CAS conflict"), "{cas_err}");
+
+        // Matching sha256 + line-range replacement succeeds without old_text
+        let edit_ok = tool_edit_file(
+            &JsonValue::object(vec![
+                ("path", JsonValue::str("a.rs")),
+                ("start_line", JsonValue::int(2)),
+                ("end_line", JsonValue::int(3)),
+                ("new_text", JsonValue::str("new2\nnew3")),
+                ("expected_sha256", JsonValue::String(sha_a)),
+            ]),
+            &cfg,
+        )
+        .unwrap();
+        assert!(edit_ok.contains("replaced lines 2-3"), "{edit_ok}");
+        let after_a = fs::read_to_string(root.join("a.rs")).unwrap();
+        assert_eq!(after_a, "line1\nnew2\nnew3\nline4\n");
+
+        // 5. collect_task() with no task_id includes [Workspace] mounts briefing
+        let brief = dispatch_json_rpc_payload(
+            &JsonValue::parse(
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"collect_task","arguments":{}}}"#,
+            )
+            .unwrap(),
+            &cfg,
+            &mgr,
+        )
+        .unwrap()
+        .to_json_string();
+        assert!(brief.contains("[Workspace] mounts:"), "{brief}");
+
+        mgr.shutdown_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

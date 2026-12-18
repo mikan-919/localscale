@@ -15,8 +15,9 @@ use crate::tasks::{
     TaskManager, tool_collect_task_ctx, tool_run_command_background, tool_stop_task,
 };
 use crate::tools::{
-    tool_delete_path, tool_edit_file, tool_find_files_ctx, tool_list_dir, tool_move_path,
-    tool_read_file, tool_run_command_ctx, tool_search_text_ctx, tool_write_file,
+    ToolOutcome, tool_delete_path, tool_edit_file, tool_find_files_ctx, tool_list_dir,
+    tool_move_path, tool_read_file_outcome, tool_run_command_ctx, tool_search_text_ctx,
+    tool_write_file,
 };
 
 pub(crate) const JSONRPC_ERR_CANCELLED: i64 = -32800;
@@ -650,9 +651,13 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         ),
         tool_def(
             "read_file",
-            "Read a UTF-8 text file inside the workspace root with optional line range and line numbers.",
+            "Read a UTF-8 text file (or raster image PNG/JPEG/GIF/WebP as native multimodal ImageContent; or newline-separated batch of up to 16 paths) inside the workspace root, with optional line range, line numbers, and sha256 header.",
             vec![
-                ("path", "string", "Relative path to file"),
+                (
+                    "path",
+                    "string",
+                    "Relative path to file (or newline-separated list of up to 16 relative paths for batch read)",
+                ),
                 (
                     "offset_line",
                     "integer",
@@ -666,7 +671,7 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                 (
                     "with_line_numbers",
                     "boolean",
-                    "Prefix lines with line numbers and total line count header (default: false)",
+                    "Prefix lines with line numbers, total line count, and sha256 hash header (default: false)",
                 ),
             ],
             &["path"],
@@ -747,7 +752,7 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         ),
         tool_def(
             "write_file",
-            "Create or overwrite a UTF-8 text file inside a writable workspace mount.",
+            "Create or overwrite a UTF-8 text file inside a writable workspace mount, with optional CAS sha256 guard against concurrent edits.",
             vec![
                 ("path", "string", "Relative path to file"),
                 ("content", "string", "Full text content to write"),
@@ -755,6 +760,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "create_dirs",
                     "boolean",
                     "Create parent directories if missing (default: true)",
+                ),
+                (
+                    "expected_sha256",
+                    "string",
+                    "Optional sha256 hex prefix (from read_file) to prevent overwriting concurrent edits on disk",
                 ),
             ],
             &["path", "content"],
@@ -808,6 +818,16 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "Run asynchronously in the background (persisted across restarts unless --ephemeral) and return a task_id (default: false)",
                 ),
                 (
+                    "env",
+                    "string",
+                    "Optional newline-separated 'KEY=VALUE' environment variables injected directly into the subprocess without shell-quoting issues",
+                ),
+                (
+                    "shell",
+                    "string",
+                    "Optional shell interpreter: 'sh' (default) or 'bash'",
+                ),
+                (
                     "gpu_budget_secs",
                     "integer",
                     "Expected GPU usage duration in seconds for single-GPU FIFO serialization & timeline visualization (pass >0 to reserve GPU slot, 0 to explicitly declare CPU-only; omitted = auto-detected for GPU training/benchmark commands)",
@@ -822,23 +842,28 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         ));
         tools.push(tool_def(
             "collect_task",
-            "Check status (including GPU queue position, time budget progress, and stop_reason if stopped from dashboard or stop_task) and collect stdout/stderr from a background task (or omit task_id to list all tasks and the GPU queue banner).",
+            "Check status (including GPU queue position, time budget progress, and stop_reason) and collect stdout/stderr (full slice or last tail_lines) from a background task, or omit task_id for a 1-shot workspace + GPU + tasks briefing.",
             vec![
-                ("task_id", "string", "Task ID returned by run_command(background=true); omit to list all tasks"),
+                ("task_id", "string", "Task ID returned by run_command(background=true); omit to list workspace mounts, live GPU telemetry, GPU queue, and all tasks"),
                 (
                     "wait_secs",
                     "integer",
                     "Wait up to N seconds for the task to finish before returning (0-30, default: 0)",
                 ),
                 (
+                    "tail_lines",
+                    "integer",
+                    "Optional: return only the last N lines of stdout and stderr from EOF (1-2000) instead of reading from offset 0",
+                ),
+                (
                     "stdout_offset",
                     "integer",
-                    "Byte offset for incremental stdout reading (default: 0)",
+                    "Byte offset for incremental stdout reading (default: 0; ignored if tail_lines is set)",
                 ),
                 (
                     "stderr_offset",
                     "integer",
-                    "Byte offset for incremental stderr reading (default: 0)",
+                    "Byte offset for incremental stderr reading (default: 0; ignored if tail_lines is set)",
                 ),
             ],
             &[],
@@ -957,6 +982,42 @@ pub(crate) fn edit_file_tool_def() -> JsonValue {
                             ]),
                         ),
                         (
+                            "start_line",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("integer")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional 1-based start line for line-range replacement (use with end_line + new_text instead of repeating a large old_text block)",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "end_line",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("integer")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional 1-based inclusive end line for line-range replacement (must be >= start_line)",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "expected_sha256",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("string")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional sha256 hex prefix (from read_file with_line_numbers=true) to guard against concurrent edits",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
                             "edits",
                             JsonValue::object(vec![
                                 ("type", JsonValue::str("array")),
@@ -1010,6 +1071,33 @@ pub(crate) fn tool_def(
     ])
 }
 
+pub(crate) fn tool_ok_outcome(out: ToolOutcome) -> JsonValue {
+    match out {
+        ToolOutcome::Text(text) => tool_ok(text),
+        ToolOutcome::Image {
+            text,
+            mime_type,
+            base64_data,
+        } => JsonValue::object(vec![
+            (
+                "content",
+                JsonValue::Array(vec![
+                    JsonValue::object(vec![
+                        ("type", JsonValue::str("text")),
+                        ("text", JsonValue::String(text)),
+                    ]),
+                    JsonValue::object(vec![
+                        ("type", JsonValue::str("image")),
+                        ("data", JsonValue::String(base64_data)),
+                        ("mimeType", JsonValue::str(mime_type)),
+                    ]),
+                ]),
+            ),
+            ("isError", JsonValue::Bool(false)),
+        ]),
+    }
+}
+
 pub(crate) fn tool_ok(text: String) -> JsonValue {
     JsonValue::object(vec![
         (
@@ -1056,15 +1144,25 @@ pub(crate) fn handle_tools_call(
     let start = Instant::now();
     let arg_summary = summarize_tool_args(name, args);
 
-    let outcome: Result<String, ToolError> = match name {
-        "list_dir" => tool_list_dir(args, config).map_err(ToolError::Message),
-        "read_file" => tool_read_file(args, config).map_err(ToolError::Message),
-        "find_files" => tool_find_files_ctx(args, config, ctx),
-        "search_text" => tool_search_text_ctx(args, config, ctx),
-        "write_file" => tool_write_file(args, config).map_err(ToolError::Message),
-        "edit_file" => tool_edit_file(args, config).map_err(ToolError::Message),
-        "move_path" => tool_move_path(args, config).map_err(ToolError::Message),
-        "delete_path" => tool_delete_path(args, config).map_err(ToolError::Message),
+    let outcome: Result<ToolOutcome, ToolError> = match name {
+        "list_dir" => tool_list_dir(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
+        "read_file" => tool_read_file_outcome(args, config).map_err(ToolError::Message),
+        "find_files" => tool_find_files_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "search_text" => tool_search_text_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "write_file" => tool_write_file(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
+        "edit_file" => tool_edit_file(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
+        "move_path" => tool_move_path(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
+        "delete_path" => tool_delete_path(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
         "run_command" => {
             if !config.allow_exec {
                 Err(ToolError::Message(
@@ -1075,9 +1173,11 @@ pub(crate) fn handle_tools_call(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                tool_run_command_background(args, config, tasks).map_err(ToolError::Message)
+                tool_run_command_background(args, config, tasks)
+                    .map(ToolOutcome::Text)
+                    .map_err(ToolError::Message)
             } else {
-                tool_run_command_ctx(args, config, Some(tasks), ctx)
+                tool_run_command_ctx(args, config, Some(tasks), ctx).map(ToolOutcome::Text)
             }
         }
         "collect_task" => {
@@ -1086,7 +1186,7 @@ pub(crate) fn handle_tools_call(
                     "collect_task is disabled by --no-exec".to_string(),
                 ))
             } else {
-                tool_collect_task_ctx(args, tasks, ctx)
+                tool_collect_task_ctx(args, Some(config), tasks, ctx).map(ToolOutcome::Text)
             }
         }
         "stop_task" => {
@@ -1095,7 +1195,9 @@ pub(crate) fn handle_tools_call(
                     "stop_task is disabled by --no-exec".to_string(),
                 ))
             } else {
-                tool_stop_task(args, tasks).map_err(ToolError::Message)
+                tool_stop_task(args, tasks)
+                    .map(ToolOutcome::Text)
+                    .map_err(ToolError::Message)
             }
         }
         other => return Err((-32602, format!("unknown tool: {other}"))),
@@ -1103,11 +1205,11 @@ pub(crate) fn handle_tools_call(
 
     let elapsed_ms = start.elapsed().as_millis();
     match outcome {
-        Ok(text) => {
+        Ok(out) => {
             audit_log(&format!(
                 "tool={name} status=ok elapsed={elapsed_ms}ms {arg_summary}"
             ));
-            Ok(tool_ok(text))
+            Ok(tool_ok_outcome(out))
         }
         Err(ToolError::Message(msg)) => {
             audit_log(&format!(

@@ -92,7 +92,12 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
         }
         "edit_file" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(JsonValue::Array(edits)) = args.get("edits") {
+            if let (Some(s), Some(e)) = (
+                args.get("start_line").and_then(|v| v.as_u64()),
+                args.get("end_line").and_then(|v| v.as_u64()),
+            ) {
+                format!("path={} lines={s}..={e}", truncate_log_val(p, 120))
+            } else if let Some(JsonValue::Array(edits)) = args.get("edits") {
                 format!("path={} edits={}", truncate_log_val(p, 120), edits.len())
             } else {
                 let old_len = args
@@ -154,7 +159,13 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 .and_then(|v| v.as_str())
                 .unwrap_or("(list)");
             let wait = args.get("wait_secs").and_then(|v| v.as_u64()).unwrap_or(0);
-            format!("task_id={} wait={wait}s", truncate_log_val(tid, 64))
+            match args.get("tail_lines").and_then(|v| v.as_u64()) {
+                Some(tl) => format!(
+                    "task_id={} wait={wait}s tail={tl}",
+                    truncate_log_val(tid, 64)
+                ),
+                None => format!("task_id={} wait={wait}s", truncate_log_val(tid, 64)),
+            }
         }
         "stop_task" => {
             let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");

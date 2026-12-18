@@ -18,7 +18,7 @@ use crate::logging::truncate_log_val;
 use crate::mcp::{CancelToken, ExecContext, ToolError};
 #[cfg(unix)]
 use crate::tailscale::{kill, kill_process_group, terminate_process_group};
-use crate::tools::resolve_command_cwd;
+use crate::tools::{ExecEnvOpts, parse_exec_env_opts, resolve_command_cwd};
 
 const MAX_RUNNING_TASKS: usize = 16;
 const MAX_STORED_TASKS: usize = 48;
@@ -27,6 +27,14 @@ const TASK_OUTPUT_CAP_BYTES: usize = 1024 * 1024; // 1 MiB per stream window
 const MAX_WAIT_SECS: u64 = 30;
 
 pub(crate) type SpawnedTaskInfo = (String, TaskStatus, u32, Option<(usize, u64)>);
+
+pub(crate) struct CollectQuery<'a> {
+    pub(crate) task_id: Option<&'a str>,
+    pub(crate) wait_secs: u64,
+    pub(crate) stdout_offset: usize,
+    pub(crate) stderr_offset: usize,
+    pub(crate) tail_lines: Option<usize>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskStatus {
@@ -140,6 +148,112 @@ impl OutputBuffer {
         let text = String::from_utf8_lossy(ready).into_owned();
         (text, next_offset, skipped)
     }
+
+    pub(crate) fn slice_tail_lines(
+        &self,
+        max_lines: usize,
+        hold_incomplete_tail: bool,
+    ) -> (String, usize, bool) {
+        let ready = if hold_incomplete_tail {
+            trim_incomplete_utf8_tail(&self.bytes)
+        } else {
+            &self.bytes
+        };
+        let next_offset = self.base_offset.saturating_add(ready.len());
+        let (tail_slice, skipped_local) = tail_last_n_lines_bytes(ready, max_lines);
+        let skipped = self.truncated_head || skipped_local;
+        (
+            String::from_utf8_lossy(tail_slice).into_owned(),
+            next_offset,
+            skipped,
+        )
+    }
+}
+
+fn tail_last_n_lines_bytes(buf: &[u8], max_lines: usize) -> (&[u8], bool) {
+    if buf.is_empty() || max_lines == 0 {
+        return (&[], !buf.is_empty());
+    }
+    let end = if buf.last() == Some(&b'\n') {
+        buf.len() - 1
+    } else {
+        buf.len()
+    };
+    let mut newlines_found = 0usize;
+    let mut cut = 0usize;
+    for i in (0..end).rev() {
+        if buf[i] == b'\n' {
+            newlines_found += 1;
+            if newlines_found == max_lines {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    while cut < buf.len() && (buf[cut] & 0xC0) == 0x80 {
+        cut += 1;
+    }
+    (&buf[cut..], cut > 0)
+}
+
+fn read_task_file_tail_lines(
+    path: &Path,
+    max_lines: usize,
+    hold_incomplete_tail: bool,
+) -> (String, usize, bool) {
+    let Ok(mut file) = File::open(path) else {
+        return (String::new(), 0, false);
+    };
+    let file_len = match file.metadata() {
+        Ok(m) => m.len() as usize,
+        Err(_) => return (String::new(), 0, false),
+    };
+    if file_len == 0 {
+        return (String::new(), 0, false);
+    }
+    if max_lines == 0 {
+        return (String::new(), file_len, true);
+    }
+
+    // Read at most a bounded tail window (up to 1 MiB, scaled to requested lines) from EOF
+    let window = (max_lines.saturating_mul(512))
+        .clamp(16 * 1024, TASK_OUTPUT_CAP_BYTES)
+        .min(file_len);
+    let read_start = file_len - window;
+    if file.seek(SeekFrom::Start(read_start as u64)).is_err() {
+        return (String::new(), 0, false);
+    }
+    let mut raw = vec![0u8; window];
+    let mut filled = 0usize;
+    while filled < window {
+        match file.read(&mut raw[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    raw.truncate(filled);
+
+    let mut head_trim = 0usize;
+    if read_start > 0 {
+        while head_trim < raw.len().min(3) && (raw[head_trim] & 0xC0) == 0x80 {
+            head_trim += 1;
+        }
+    }
+    let body = &raw[head_trim..];
+    let ready = if hold_incomplete_tail {
+        trim_incomplete_utf8_tail(body)
+    } else {
+        body
+    };
+    let next_offset = read_start + head_trim + ready.len();
+    let (tail_slice, skipped_local) = tail_last_n_lines_bytes(ready, max_lines);
+    let skipped = read_start > 0 || head_trim > 0 || skipped_local;
+    (
+        String::from_utf8_lossy(tail_slice).into_owned(),
+        next_offset,
+        skipped,
+    )
 }
 
 /// Reads up to `TASK_OUTPUT_CAP_BYTES` from a disk-backed task output stream starting at `offset`,
@@ -244,6 +358,8 @@ struct TaskEntry {
     command: String,
     cwd: String,
     resolved_cwd: Option<PathBuf>,
+    envs: Vec<(String, String)>,
+    use_bash: bool,
     pid: u32,
     queued_unix_ms: u64,
     started_unix_ms: u64,
@@ -300,6 +416,17 @@ impl TaskEntry {
                 JsonValue::String(rcwd.to_string_lossy().into_owned()),
             ));
         }
+        if self.use_bash {
+            fields.push(("use_bash", JsonValue::Bool(true)));
+        }
+        if !self.envs.is_empty() {
+            let env_obj: Vec<(&str, JsonValue)> = self
+                .envs
+                .iter()
+                .map(|(k, v)| (k.as_str(), JsonValue::String(v.clone())))
+                .collect();
+            fields.push(("envs", JsonValue::object(env_obj)));
+        }
         if let Some(fin) = self.finished_unix_ms {
             fields.push(("finished_unix_ms", JsonValue::int(fin as i64)));
         }
@@ -332,6 +459,15 @@ impl TaskEntry {
             .get("resolved_cwd")
             .and_then(|x| x.as_str())
             .map(PathBuf::from);
+        let use_bash = v.get("use_bash").and_then(|x| x.as_bool()).unwrap_or(false);
+        let mut envs = Vec::new();
+        if let Some(obj) = v.get("envs").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() {
+                    envs.push((k.clone(), s.to_string()));
+                }
+            }
+        }
         let pid = v.get("pid")?.as_u64()? as u32;
         let started_unix_ms = v.get("started_unix_ms")?.as_u64()?;
         let queued_unix_ms = v
@@ -376,6 +512,8 @@ impl TaskEntry {
             command,
             cwd,
             resolved_cwd,
+            envs,
+            use_bash,
             pid,
             queued_unix_ms,
             started_unix_ms,
@@ -1031,6 +1169,7 @@ impl TaskManager {
                     task_id: String,
                     cmd_str: String,
                     cwd: PathBuf,
+                    env_opts: ExecEnvOpts,
                 },
             }
 
@@ -1055,16 +1194,24 @@ impl TaskManager {
                             .get(&next_id)
                             .filter(|t| t.status == TaskStatus::Queued && !t.stop_requested)
                             .and_then(|t| {
-                                t.resolved_cwd
-                                    .as_ref()
-                                    .map(|cwd| (t.command.clone(), cwd.clone()))
+                                t.resolved_cwd.as_ref().map(|cwd| {
+                                    (
+                                        t.command.clone(),
+                                        cwd.clone(),
+                                        ExecEnvOpts {
+                                            envs: t.envs.clone(),
+                                            use_bash: t.use_bash,
+                                        },
+                                    )
+                                })
                             });
-                        if let Some((cmd_str, cwd)) = bg_candidate {
+                        if let Some((cmd_str, cwd, env_opts)) = bg_candidate {
                             store.gpu_active = Some(next_id.clone());
                             chosen = NextAction::StartBackground {
                                 task_id: next_id,
                                 cmd_str,
                                 cwd,
+                                env_opts,
                             };
                             break;
                         }
@@ -1083,11 +1230,12 @@ impl TaskManager {
                     task_id,
                     cmd_str,
                     cwd,
+                    env_opts,
                 } => {
                     let launch_res = if let Some(ref dir) = self.tasks_dir {
-                        self.launch_persisted_child(dir, &task_id, &cmd_str, &cwd)
+                        self.launch_persisted_child(dir, &task_id, &cmd_str, &cwd, &env_opts)
                     } else {
-                        self.launch_ephemeral_child(&task_id, &cmd_str, &cwd)
+                        self.launch_ephemeral_child(&task_id, &cmd_str, &cwd, &env_opts)
                     };
                     if let Err(err) = launch_res {
                         let mut store = self.inner.lock().unwrap();
@@ -1123,6 +1271,7 @@ impl TaskManager {
         cwd: &Path,
         rel_cwd: &str,
         gpu_plan: Option<GpuJobPlan>,
+        env_opts: ExecEnvOpts,
     ) -> Result<SpawnedTaskInfo, String> {
         let now_ms = now_unix_ms();
         let (task_id, queue_immediately, queue_info) = {
@@ -1182,6 +1331,8 @@ impl TaskManager {
                 command: cmd_str.to_string(),
                 cwd: rel_cwd.to_string(),
                 resolved_cwd: Some(cwd.to_path_buf()),
+                envs: env_opts.envs.clone(),
+                use_bash: env_opts.use_bash,
                 pid: 0,
                 queued_unix_ms: now_ms,
                 started_unix_ms: if should_queue { 0 } else { now_ms },
@@ -1211,9 +1362,9 @@ impl TaskManager {
         }
 
         let launch_res = if let Some(ref dir) = self.tasks_dir {
-            self.launch_persisted_child(dir, &task_id, cmd_str, cwd)
+            self.launch_persisted_child(dir, &task_id, cmd_str, cwd, &env_opts)
         } else {
-            self.launch_ephemeral_child(&task_id, cmd_str, cwd)
+            self.launch_ephemeral_child(&task_id, cmd_str, cwd, &env_opts)
         };
 
         match launch_res {
@@ -1241,6 +1392,7 @@ impl TaskManager {
         task_id: &str,
         cmd_str: &str,
         cwd: &Path,
+        env_opts: &ExecEnvOpts,
     ) -> Result<u32, String> {
         ensure_private_dir(dir)?;
         for ext in ["stdout", "stderr", "exit"] {
@@ -1260,20 +1412,21 @@ impl TaskManager {
             c
         } else {
             let exit_arg = exit_path.to_string_lossy().into_owned();
+            let inner_shell = if env_opts.use_bash { "bash" } else { "sh" };
+            let wrapper = format!(
+                "trap '' HUP; {inner_shell} -c \"$1\"; __ls_ec=$?; printf '%s\\n' \"$__ls_ec\" > \"$2\"; exit \"$__ls_ec\""
+            );
             let mut c = Command::new("sh");
-            c.args([
-                "-c",
-                r#"trap '' HUP; sh -c "$1"; __ls_ec=$?; printf '%s\n' "$__ls_ec" > "$2"; exit "$__ls_ec""#,
-                "localscale-task",
-                cmd_str,
-                &exit_arg,
-            ]);
+            c.args(["-c", &wrapper, "localscale-task", cmd_str, &exit_arg]);
             #[cfg(unix)]
             {
                 c.process_group(0);
             }
             c
         };
+        for (k, v) in &env_opts.envs {
+            command.env(k, v);
+        }
 
         let mut child = command
             .current_dir(cwd)
@@ -1349,13 +1502,15 @@ impl TaskManager {
         task_id: &str,
         cmd_str: &str,
         cwd: &Path,
+        env_opts: &ExecEnvOpts,
     ) -> Result<u32, String> {
         let mut command = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", cmd_str]);
             c
         } else {
-            let mut c = Command::new("sh");
+            let bin = if env_opts.use_bash { "bash" } else { "sh" };
+            let mut c = Command::new(bin);
             c.args(["-c", cmd_str]);
             #[cfg(unix)]
             {
@@ -1363,6 +1518,9 @@ impl TaskManager {
             }
             c
         };
+        for (k, v) in &env_opts.envs {
+            command.env(k, v);
+        }
 
         let mut child = command
             .current_dir(cwd)
@@ -1445,17 +1603,22 @@ impl TaskManager {
 
     pub(crate) fn collect_with_ctx(
         &self,
-        task_id: Option<&str>,
-        wait_secs: u64,
-        stdout_offset: usize,
-        stderr_offset: usize,
+        q: CollectQuery<'_>,
+        config: Option<&Config>,
         ctx: &mut ExecContext<'_>,
     ) -> Result<String, ToolError> {
+        let CollectQuery {
+            task_id,
+            wait_secs,
+            stdout_offset,
+            stderr_offset,
+            tail_lines,
+        } = q;
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled(ctx.cancel_reason()));
         }
         let Some(tid) = task_id.filter(|s| !s.is_empty()) else {
-            return Ok(self.format_list());
+            return Ok(self.format_list_with_briefing(config));
         };
 
         let clamped_wait = wait_secs.min(MAX_WAIT_SECS);
@@ -1528,10 +1691,22 @@ impl TaskManager {
                 let stdout_path = dir.join(format!("{id}.stdout"));
                 let stderr_path = dir.join(format!("{id}.stderr"));
                 drop(store);
-                (
-                    read_task_file_slice(&stdout_path, stdout_offset, is_running),
-                    read_task_file_slice(&stderr_path, stderr_offset, is_running),
-                )
+                if let Some(n_lines) = tail_lines {
+                    (
+                        read_task_file_tail_lines(&stdout_path, n_lines, is_running),
+                        read_task_file_tail_lines(&stderr_path, n_lines, is_running),
+                    )
+                } else {
+                    (
+                        read_task_file_slice(&stdout_path, stdout_offset, is_running),
+                        read_task_file_slice(&stderr_path, stderr_offset, is_running),
+                    )
+                }
+            } else if let Some(n_lines) = tail_lines {
+                let out = entry.stdout.slice_tail_lines(n_lines, is_running);
+                let err = entry.stderr.slice_tail_lines(n_lines, is_running);
+                drop(store);
+                (out, err)
             } else {
                 let out = entry.stdout.slice_from(stdout_offset, is_running);
                 let err = entry.stderr.slice_from(stderr_offset, is_running);
@@ -1892,10 +2067,40 @@ impl TaskManager {
         }
     }
 
-    fn format_list(&self) -> String {
+    fn format_list_with_briefing(&self, config: Option<&Config>) -> String {
         let now_ms = now_unix_ms();
-        let store = self.inner.lock().unwrap();
         let mut out = String::new();
+
+        if let Some(cfg) = config {
+            let mounts = cfg.effective_mounts();
+            let mount_desc: Vec<String> = mounts
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{}={}({})",
+                        m.name,
+                        m.path.display(),
+                        if m.read_only { "ro" } else { "rw" }
+                    )
+                })
+                .collect();
+            out.push_str(&format!("[Workspace] mounts: {}\n", mount_desc.join(", ")));
+        }
+
+        let probe = crate::gpu::probe_nvidia_smi();
+        if probe.available {
+            out.push_str(&format!(
+                "[GPU HW] {} | VRAM {} / {} MiB | Util {}% | {} W | {}°C\n",
+                probe.name,
+                probe.mem_used_mib,
+                probe.mem_total_mib,
+                probe.util_pct,
+                probe.power_w,
+                probe.temp_c
+            ));
+        }
+
+        let store = self.inner.lock().unwrap();
         out.push_str(&store.format_gpu_banner(now_ms));
         out.push('\n');
 
@@ -2262,13 +2467,14 @@ pub(crate) fn tool_run_command_background(
         .ok_or("missing required argument: command")?;
     let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
     let cwd = resolve_command_cwd(config, cwd_raw)?;
+    let env_opts = parse_exec_env_opts(args)?;
 
     let explicit_budget = args.get("gpu_budget_secs").and_then(|v| v.as_u64());
     let explicit_label = args.get("gpu_label").and_then(|v| v.as_str());
     let gpu_plan = resolve_gpu_job_plan(cmd_str, explicit_budget, explicit_label);
 
     let (task_id, status, pid, queue_info) =
-        tasks.spawn_task(cmd_str, &cwd, cwd_raw, gpu_plan.clone())?;
+        tasks.spawn_task(cmd_str, &cwd, cwd_raw, gpu_plan.clone(), env_opts)?;
     let banner = tasks.gpu_banner_line();
 
     let mut msg = String::new();
@@ -2301,7 +2507,7 @@ pub(crate) fn tool_run_command_background(
 #[cfg(test)]
 pub(crate) fn tool_collect_task(args: &JsonValue, tasks: &TaskManager) -> Result<String, String> {
     let mut ctx = ExecContext::none();
-    match tool_collect_task_ctx(args, tasks, &mut ctx) {
+    match tool_collect_task_ctx(args, None, tasks, &mut ctx) {
         Ok(s) => Ok(s),
         Err(ToolError::Message(m) | ToolError::Cancelled(m)) => Err(m),
     }
@@ -2309,6 +2515,7 @@ pub(crate) fn tool_collect_task(args: &JsonValue, tasks: &TaskManager) -> Result
 
 pub(crate) fn tool_collect_task_ctx(
     args: &JsonValue,
+    config: Option<&Config>,
     tasks: &TaskManager,
     ctx: &mut ExecContext<'_>,
 ) -> Result<String, ToolError> {
@@ -2322,7 +2529,22 @@ pub(crate) fn tool_collect_task_ctx(
         .get("stderr_offset")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
-    tasks.collect_with_ctx(task_id, wait_secs, stdout_offset, stderr_offset, ctx)
+    let tail_lines = args
+        .get("tail_lines")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| (n as usize).min(2000));
+    tasks.collect_with_ctx(
+        CollectQuery {
+            task_id,
+            wait_secs,
+            stdout_offset,
+            stderr_offset,
+            tail_lines,
+        },
+        config,
+        ctx,
+    )
 }
 
 pub(crate) fn tool_stop_task(args: &JsonValue, tasks: &Arc<TaskManager>) -> Result<String, String> {

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, MAX_CMD_OUTPUT_BYTES, MAX_READ_BYTES, WorkspaceMount};
+use crate::crypto::{base64_encode, sha256_hex_full, sha256_hex_short};
 use crate::gpu::resolve_gpu_job_plan;
 use crate::json::JsonValue;
 use crate::mcp::{ExecContext, ToolError};
@@ -17,6 +18,84 @@ use crate::tailscale::kill_process_group;
 use crate::tasks::TaskManager;
 
 const MAX_SYMLINK_HOPS: usize = 32;
+
+pub(crate) enum ToolOutcome {
+    Text(String),
+    Image {
+        text: String,
+        mime_type: &'static str,
+        base64_data: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ExecEnvOpts {
+    pub(crate) envs: Vec<(String, String)>,
+    pub(crate) use_bash: bool,
+}
+
+pub(crate) fn parse_exec_env_opts(args: &JsonValue) -> Result<ExecEnvOpts, String> {
+    let mut envs = Vec::new();
+    if let Some(env_val) = args.get("env") {
+        match env_val {
+            JsonValue::String(raw) => {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let (k, v) = trimmed.split_once('=').ok_or_else(|| {
+                        format!("invalid env entry '{trimmed}': expected KEY=VALUE")
+                    })?;
+                    let key = k.trim();
+                    validate_env_key(key)?;
+                    envs.push((key.to_string(), v.to_string()));
+                }
+            }
+            JsonValue::Object(map) => {
+                for (k, v) in map {
+                    validate_env_key(k)?;
+                    let val_str = match v {
+                        JsonValue::String(s) => s.clone(),
+                        JsonValue::Number(n) => n.clone(),
+                        JsonValue::Bool(b) => b.to_string(),
+                        _ => {
+                            return Err(format!("env.{k} must be a string, number, or boolean"));
+                        }
+                    };
+                    envs.push((k.clone(), val_str));
+                }
+            }
+            _ => return Err("env must be a 'KEY=VALUE\\n...' string or object".to_string()),
+        }
+    }
+
+    let use_bash = match args.get("shell").and_then(|v| v.as_str()) {
+        None | Some("") | Some("sh") => false,
+        Some("bash") => true,
+        Some(other) => {
+            return Err(format!(
+                "unsupported shell '{other}' (expected 'sh' or 'bash')"
+            ));
+        }
+    };
+
+    Ok(ExecEnvOpts { envs, use_bash })
+}
+
+fn validate_env_key(key: &str) -> Result<(), String> {
+    if key.is_empty()
+        || key
+            .bytes()
+            .next()
+            .map(|b| b.is_ascii_digit())
+            .unwrap_or(true)
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!("invalid environment variable name '{key}'"));
+    }
+    Ok(())
+}
 
 pub(crate) enum ResolvedTarget {
     VirtualRoot,
@@ -350,15 +429,222 @@ pub(crate) fn tool_list_dir(args: &JsonValue, config: &Config) -> Result<String,
     Ok(out)
 }
 
+const MAX_IMAGE_READ_BYTES: usize = 3 * 1024 * 1024; // 3 MiB max image size for multimodal MCP blocks
+
+pub(crate) fn detect_image_mime(path: &Path, header: &[u8]) -> Option<&'static str> {
+    if header.len() >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if header.len() >= 3 && &header[..3] == b"\xFF\xD8\xFF" {
+        return Some("image/jpeg");
+    }
+    if header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn verify_expected_sha256(
+    expected_raw: Option<&str>,
+    actual_bytes: &[u8],
+    raw_path: &str,
+) -> Result<(), String> {
+    let Some(exp) = expected_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let exp_low = exp.to_ascii_lowercase();
+    if exp_low.len() < 6 || !exp_low.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "expected_sha256 '{exp}' must be at least 6 hex characters"
+        ));
+    }
+    let full = sha256_hex_full(actual_bytes);
+    if !full.starts_with(&exp_low) {
+        let short_actual = &full[..12];
+        return Err(format!(
+            "CAS conflict on '{raw_path}': file changed on disk (expected sha256 prefix {exp_low}, actual {short_actual}); re-read the file before editing"
+        ));
+    }
+    Ok(())
+}
+
+fn replace_line_range_preserving_endings(
+    original: &str,
+    start_line: usize,
+    end_line: usize,
+    new_text: &str,
+) -> Result<String, String> {
+    if start_line == 0 || end_line < start_line {
+        return Err(format!(
+            "invalid line range {start_line}..={end_line} (lines are 1-based and end_line >= start_line)"
+        ));
+    }
+    let bytes = original.as_bytes();
+    let mut line_starts: Vec<usize> = vec![0];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && i + 1 < bytes.len() {
+            line_starts.push(i + 1);
+        }
+    }
+    let total_lines = if bytes.is_empty() {
+        0
+    } else {
+        line_starts.len()
+    };
+    if start_line > total_lines.max(1) || (total_lines > 0 && end_line > total_lines) {
+        return Err(format!(
+            "line range {start_line}..={end_line} out of bounds (file has {total_lines} lines)"
+        ));
+    }
+    if total_lines == 0 {
+        if start_line == 1 && end_line == 1 {
+            return Ok(new_text.to_string());
+        }
+        return Err("cannot replace line range > 1 in empty file".to_string());
+    }
+
+    let use_crlf = original.contains("\r\n");
+    let slice_start = line_starts[start_line - 1];
+    let (slice_end, had_trailing_newline) = if end_line < total_lines {
+        (line_starts[end_line], true)
+    } else {
+        (bytes.len(), original.ends_with('\n'))
+    };
+
+    let mut out = String::with_capacity(original.len() + new_text.len());
+    out.push_str(&original[..slice_start]);
+    if !new_text.is_empty() {
+        out.push_str(new_text);
+        if had_trailing_newline && !new_text.ends_with('\n') {
+            out.push_str(if use_crlf { "\r\n" } else { "\n" });
+        }
+    }
+    out.push_str(&original[slice_end..]);
+    Ok(out)
+}
+
+#[cfg(test)]
 pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String, String> {
+    match tool_read_file_outcome(args, config)? {
+        ToolOutcome::Text(s) => Ok(s),
+        ToolOutcome::Image {
+            text, mime_type, ..
+        } => Ok(format!("{text}\n[image content: {mime_type}]")),
+    }
+}
+
+pub(crate) fn tool_read_file_outcome(
+    args: &JsonValue,
+    config: &Config,
+) -> Result<ToolOutcome, String> {
     let raw = args
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("missing required argument: path")?;
+
+    // Multi-file batch mode when `path` contains newline-separated paths (saves multiple HTTP roundtrips)
+    if raw.contains('\n') {
+        let paths: Vec<&str> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Err("path must not be empty".to_string());
+        }
+        if paths.len() > 16 {
+            return Err(format!(
+                "batch read_file supports at most 16 newline-separated paths (got {})",
+                paths.len()
+            ));
+        }
+        let mut combined = String::new();
+        let mut total_bytes = 0usize;
+        for (i, single) in paths.iter().enumerate() {
+            if i > 0 {
+                combined.push('\n');
+            }
+            let mut sub_fields = vec![
+                ("path", JsonValue::str(single)),
+                ("with_line_numbers", JsonValue::Bool(true)),
+            ];
+            if let Some(off) = args.get("offset_line") {
+                sub_fields.push(("offset_line", off.clone()));
+            }
+            if let Some(lim) = args.get("limit_lines") {
+                sub_fields.push(("limit_lines", lim.clone()));
+            }
+            let sub_args = JsonValue::object(sub_fields);
+            match tool_read_file_outcome(&sub_args, config) {
+                Ok(ToolOutcome::Text(t)) => {
+                    total_bytes = total_bytes.saturating_add(t.len());
+                    if total_bytes > MAX_READ_BYTES {
+                        return Err(format!(
+                            "batch read_file exceeded {MAX_READ_BYTES} bytes at '{single}'; read fewer files or pass limit_lines"
+                        ));
+                    }
+                    combined.push_str(&t);
+                    if !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                }
+                Ok(ToolOutcome::Image {
+                    text, mime_type, ..
+                }) => {
+                    combined.push_str(&format!("# {single} [{mime_type}] {text} (read single path to inspect image visually)\n"));
+                }
+                Err(e) => {
+                    combined.push_str(&format!("# {single} [ERROR: {e}]\n"));
+                }
+            }
+        }
+        return Ok(ToolOutcome::Text(combined));
+    }
+
     let path = resolve_config_real_path(config, raw, true)?;
     let meta = fs::metadata(&path).map_err(|e| format!("metadata failed: {e}"))?;
     if !meta.is_file() {
         return Err(format!("not a regular file: {raw}"));
+    }
+
+    let file_len = meta.len() as usize;
+
+    // Check if the target is a supported raster image (PNG / JPEG / GIF / WebP) -> return native MCP ImageContent
+    {
+        let mut head = [0u8; 16];
+        if let Ok(mut f) = fs::File::open(&path) {
+            let n = f.read(&mut head).unwrap_or(0);
+            if let Some(mime_type) = detect_image_mime(&path, &head[..n]) {
+                if file_len > MAX_IMAGE_READ_BYTES {
+                    return Err(format!(
+                        "image '{raw}' is too large ({} bytes > {} bytes limit)",
+                        file_len, MAX_IMAGE_READ_BYTES
+                    ));
+                }
+                let bytes = fs::read(&path).map_err(|e| format!("read image failed: {e}"))?;
+                let sha = sha256_hex_short(&bytes);
+                let b64 = base64_encode(&bytes);
+                return Ok(ToolOutcome::Image {
+                    text: format!("# {raw} ({mime_type}, {file_len} bytes, sha256:{sha})"),
+                    mime_type,
+                    base64_data: b64,
+                });
+            }
+        }
     }
 
     let offset = args
@@ -375,7 +661,6 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let file_len = meta.len() as usize;
     if file_len > MAX_READ_BYTES && limit.is_none() {
         return Err(format!(
             "file too large ({} bytes > limit {} bytes); pass offset_line and limit_lines to read a slice",
@@ -384,8 +669,15 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
         ));
     }
 
+    let sha_opt = if file_len <= MAX_READ_BYTES {
+        fs::read(&path).ok().map(|b| sha256_hex_short(&b))
+    } else {
+        None
+    };
+
     if file_len <= MAX_READ_BYTES && offset == 1 && limit.is_none() && !with_line_numbers {
-        return fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"));
+        let s = fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"))?;
+        return Ok(ToolOutcome::Text(s));
     }
 
     let file = fs::File::open(&path).map_err(|e| format!("read_file failed: {e}"))?;
@@ -448,7 +740,7 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
     };
 
     if !with_line_numbers {
-        return Ok(selected.join("\n"));
+        return Ok(ToolOutcome::Text(selected.join("\n")));
     }
 
     let end_idx = start_idx + selected.len();
@@ -457,10 +749,14 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
     } else {
         format!("{line_idx}+")
     };
+    let sha_tag = match sha_opt {
+        Some(ref h) => format!(" sha256:{h}"),
+        None => String::new(),
+    };
     let mut out = String::new();
     if !selected.is_empty() {
         out.push_str(&format!(
-            "# {raw} (lines {}-{} of {total_label})\n",
+            "# {raw} (lines {}-{} of {total_label}){sha_tag}\n",
             start_idx + 1,
             end_idx
         ));
@@ -470,10 +766,10 @@ pub(crate) fn tool_read_file(args: &JsonValue, config: &Config) -> Result<String
         }
     } else {
         out.push_str(&format!(
-            "# {raw} (empty range; total {total_label} lines)\n"
+            "# {raw} (empty range; total {total_label} lines){sha_tag}\n"
         ));
     }
-    Ok(out)
+    Ok(ToolOutcome::Text(out))
 }
 
 pub(crate) fn tool_write_file(args: &JsonValue, config: &Config) -> Result<String, String> {
@@ -489,14 +785,26 @@ pub(crate) fn tool_write_file(args: &JsonValue, config: &Config) -> Result<Strin
         .get("create_dirs")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let expected_sha = args.get("expected_sha256").and_then(|v| v.as_str());
 
     let path = resolve_config_real_path(config, raw, false)?;
     config.check_writable(&path)?;
+    if let Some(exp) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let existing = fs::read(&path).map_err(|e| {
+            format!("expected_sha256 provided for '{raw}', but reading existing file failed: {e}")
+        })?;
+        verify_expected_sha256(Some(exp), &existing, raw)?;
+    }
     if create_dirs && let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
     }
     fs::write(&path, content.as_bytes()).map_err(|e| format!("write_file failed: {e}"))?;
-    Ok(format!("wrote {} bytes to {}", content.len(), raw))
+    let new_sha = sha256_hex_short(content.as_bytes());
+    Ok(format!(
+        "wrote {} bytes to {} (sha256:{new_sha})",
+        content.len(),
+        raw
+    ))
 }
 
 struct EditHunk {
@@ -510,6 +818,38 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("missing required argument: path")?;
+    let expected_sha = args.get("expected_sha256").and_then(|v| v.as_str());
+    let start_line_opt = args.get("start_line").and_then(|v| v.as_u64());
+    let end_line_opt = args.get("end_line").and_then(|v| v.as_u64());
+
+    if start_line_opt.is_some() != end_line_opt.is_some() {
+        return Err("both start_line and end_line must be provided together".to_string());
+    }
+
+    let path = resolve_config_real_path(config, raw, true)?;
+    config.check_writable(&path)?;
+    let raw_bytes = fs::read(&path).map_err(|e| format!("read failed: {e}"))?;
+    verify_expected_sha256(expected_sha, &raw_bytes, raw)?;
+    let mut updated =
+        String::from_utf8(raw_bytes).map_err(|e| format!("invalid UTF-8 file: {e}"))?;
+
+    if let (Some(s_line), Some(e_line)) = (start_line_opt, end_line_opt) {
+        let new_text = args
+            .get("new_text")
+            .and_then(|v| v.as_str())
+            .ok_or("missing required argument: new_text (for line-range edit)")?;
+        let replaced = replace_line_range_preserving_endings(
+            &updated,
+            s_line as usize,
+            e_line as usize,
+            new_text,
+        )?;
+        fs::write(&path, replaced.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+        let new_sha = sha256_hex_short(replaced.as_bytes());
+        return Ok(format!(
+            "replaced lines {s_line}-{e_line} in {raw} (sha256:{new_sha})"
+        ));
+    }
 
     let mut hunks: Vec<EditHunk> = Vec::new();
     if let Some(edits_val) = args.get("edits") {
@@ -548,7 +888,7 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
         let old_text = args
             .get("old_text")
             .and_then(|v| v.as_str())
-            .ok_or("missing required argument: old_text (or edits)")?;
+            .ok_or("missing required argument: old_text (or start_line/end_line, or edits)")?;
         let new_text = args
             .get("new_text")
             .and_then(|v| v.as_str())
@@ -567,9 +907,6 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
         });
     }
 
-    let path = resolve_config_real_path(config, raw, true)?;
-    config.check_writable(&path)?;
-    let mut updated = fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
     let multi = hunks.len() > 1 || args.get("edits").is_some();
     let mut total_replaced = 0usize;
 
@@ -603,13 +940,16 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
     }
 
     fs::write(&path, updated.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
+    let new_sha = sha256_hex_short(updated.as_bytes());
     if hunks.len() > 1 {
         Ok(format!(
-            "applied {} edit hunks ({total_replaced} occurrence(s)) in {raw}",
+            "applied {} edit hunks ({total_replaced} occurrence(s)) in {raw} (sha256:{new_sha})",
             hunks.len()
         ))
     } else {
-        Ok(format!("replaced {total_replaced} occurrence(s) in {raw}"))
+        Ok(format!(
+            "replaced {total_replaced} occurrence(s) in {raw} (sha256:{new_sha})"
+        ))
     }
 }
 
@@ -715,6 +1055,7 @@ pub(crate) fn tool_run_command_ctx(
         .ok_or_else(|| ToolError::Message("missing required argument: command".to_string()))?;
     let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
     let cwd = resolve_command_cwd(config, cwd_raw).map_err(ToolError::Message)?;
+    let env_opts = parse_exec_env_opts(args).map_err(ToolError::Message)?;
 
     let timeout_secs = args
         .get("timeout_secs")
@@ -736,7 +1077,8 @@ pub(crate) fn tool_run_command_ctx(
         c.args(["/C", cmd_str]);
         c
     } else {
-        let mut c = Command::new("sh");
+        let bin = if env_opts.use_bash { "bash" } else { "sh" };
+        let mut c = Command::new(bin);
         c.args(["-c", cmd_str]);
         #[cfg(unix)]
         {
@@ -744,6 +1086,9 @@ pub(crate) fn tool_run_command_ctx(
         }
         c
     };
+    for (k, v) in &env_opts.envs {
+        command.env(k, v);
+    }
 
     let mut child = command
         .current_dir(&cwd)
