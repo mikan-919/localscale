@@ -88,7 +88,7 @@ impl CancelToken {
 }
 
 pub(crate) struct ExecContext<'a> {
-    pub(crate) cancel: Option<&'a CancelToken>,
+    pub(crate) cancel: Option<Arc<CancelToken>>,
     progress_token: Option<JsonValue>,
     emit_notif: Option<&'a mut dyn FnMut(JsonValue)>,
 }
@@ -104,7 +104,7 @@ impl<'a> ExecContext<'a> {
     }
 
     pub(crate) fn new(
-        cancel: Option<&'a CancelToken>,
+        cancel: Option<Arc<CancelToken>>,
         progress_token: Option<JsonValue>,
         emit_notif: Option<&'a mut dyn FnMut(JsonValue)>,
     ) -> Self {
@@ -115,24 +115,32 @@ impl<'a> ExecContext<'a> {
         }
     }
 
+    pub(crate) fn cancel_arc(&self) -> Option<Arc<CancelToken>> {
+        self.cancel.clone()
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel.map(|c| c.is_cancelled()).unwrap_or(false)
+        self.cancel
+            .as_ref()
+            .map(|c| c.is_cancelled())
+            .unwrap_or(false)
     }
 
     pub(crate) fn cancel_reason(&self) -> String {
         self.cancel
+            .as_ref()
             .map(|c| c.reason_message())
             .unwrap_or_else(|| "Request cancelled".to_string())
     }
 
     pub(crate) fn set_pgid(&self, pgid: i32) {
-        if let Some(c) = self.cancel {
+        if let Some(ref c) = self.cancel {
             c.set_pgid(pgid);
         }
     }
 
     pub(crate) fn clear_pgid(&self) {
-        if let Some(c) = self.cancel {
+        if let Some(ref c) = self.cancel {
             c.clear_pgid();
         }
     }
@@ -551,13 +559,13 @@ pub(crate) fn dispatch_json_rpc_with_hub(
     };
 
     let in_flight = request_id_key(&id).map(|rk| hub.register_in_flight(session_id, rk));
-    let cancel_ref = in_flight.as_ref().map(|(tok, _)| tok.as_ref());
+    let cancel_arc = in_flight.as_ref().map(|(tok, _)| Arc::clone(tok));
     let progress_token = params
         .and_then(|p| p.get("_meta"))
         .and_then(|m| m.get("progressToken"))
         .filter(|v| matches!(v, JsonValue::String(_) | JsonValue::Number(_)))
         .cloned();
-    let mut ctx = ExecContext::new(cancel_ref, progress_token, Some(emit_notif));
+    let mut ctx = ExecContext::new(cancel_arc, progress_token, Some(emit_notif));
 
     let result = match method {
         "initialize" => Ok(handle_initialize(params)),
@@ -789,22 +797,32 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
     if config.allow_exec {
         tools.push(tool_def(
             "run_command",
-            "Run a shell command inside a writable workspace mount (synchronously with strict timeout, or detached & disk-persisted with background=true).",
+            "Run a shell command inside a writable workspace mount (synchronously with strict timeout, or detached & disk-persisted with background=true). GPU training/benchmark jobs are deterministically serialized in a single-GPU FIFO queue with time-budget tracking (visible at GET /gpu and in collect_task).",
             vec![
                 ("command", "string", "Shell command to execute"),
                 ("cwd", "string", "Working directory relative to workspace root (default: '.')"),
-                ("timeout_secs", "integer", "Timeout in seconds for synchronous runs (clamped to server max)"),
+                ("timeout_secs", "integer", "Timeout in seconds for synchronous runs (clamped to server max; starts after any GPU queue wait)"),
                 (
                     "background",
                     "boolean",
                     "Run asynchronously in the background (persisted across restarts unless --ephemeral) and return a task_id (default: false)",
+                ),
+                (
+                    "gpu_budget_secs",
+                    "integer",
+                    "Expected GPU usage duration in seconds for single-GPU FIFO serialization & timeline visualization (pass >0 to reserve GPU slot, 0 to explicitly declare CPU-only; omitted = auto-detected for GPU training/benchmark commands)",
+                ),
+                (
+                    "gpu_label",
+                    "string",
+                    "Optional short label shown on the GPU budget timeline (e.g. 'bi_uice mini-8m 25s')",
                 ),
             ],
             &["command"],
         ));
         tools.push(tool_def(
             "collect_task",
-            "Check status and collect stdout/stderr from a background task (or omit task_id to list all tasks).",
+            "Check status (including GPU queue position, time budget progress, and stop_reason if stopped from dashboard or stop_task) and collect stdout/stderr from a background task (or omit task_id to list all tasks and the GPU queue banner).",
             vec![
                 ("task_id", "string", "Task ID returned by run_command(background=true); omit to list all tasks"),
                 (
@@ -827,8 +845,15 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         ));
         tools.push(tool_def(
             "stop_task",
-            "Terminate a running background task and its subprocess tree.",
-            vec![("task_id", "string", "Task ID to stop")],
+            "Terminate a running or GPU-queued task and its subprocess tree, optionally recording a stop reason visible in collect_task.",
+            vec![
+                ("task_id", "string", "Task ID to stop"),
+                (
+                    "reason",
+                    "string",
+                    "Optional reason for stopping the task (recorded in collect_task stop_reason and GPU history)",
+                ),
+            ],
             &["task_id"],
         ));
     }
@@ -1052,7 +1077,7 @@ pub(crate) fn handle_tools_call(
             {
                 tool_run_command_background(args, config, tasks).map_err(ToolError::Message)
             } else {
-                tool_run_command_ctx(args, config, ctx)
+                tool_run_command_ctx(args, config, Some(tasks), ctx)
             }
         }
         "collect_task" => {

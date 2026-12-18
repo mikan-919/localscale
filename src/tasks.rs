@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -12,28 +12,38 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, atomic_write_private_file, ensure_private_dir, now_unix_ms};
+use crate::gpu::{GpuJobPlan, LiveGpuProbe, resolve_gpu_job_plan};
 use crate::json::JsonValue;
 use crate::logging::truncate_log_val;
-use crate::mcp::{ExecContext, ToolError};
+use crate::mcp::{CancelToken, ExecContext, ToolError};
 #[cfg(unix)]
 use crate::tailscale::{kill, kill_process_group, terminate_process_group};
 use crate::tools::resolve_command_cwd;
 
-const MAX_RUNNING_TASKS: usize = 8;
-const MAX_STORED_TASKS: usize = 32;
+const MAX_RUNNING_TASKS: usize = 16;
+const MAX_STORED_TASKS: usize = 48;
+const MAX_GPU_HISTORY_ENTRIES: usize = 64;
 const TASK_OUTPUT_CAP_BYTES: usize = 1024 * 1024; // 1 MiB per stream window
 const MAX_WAIT_SECS: u64 = 30;
 
+pub(crate) type SpawnedTaskInfo = (String, TaskStatus, u32, Option<(usize, u64)>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskStatus {
+    Queued,
     Running,
     Exited(Option<i32>),
     Stopped,
 }
 
 impl TaskStatus {
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, TaskStatus::Queued | TaskStatus::Running)
+    }
+
     pub(crate) fn label(self) -> String {
         match self {
+            TaskStatus::Queued => "queued(gpu)".to_string(),
             TaskStatus::Running => "running".to_string(),
             TaskStatus::Exited(Some(c)) => format!("exited({c})"),
             TaskStatus::Exited(None) => "exited(signal)".to_string(),
@@ -43,6 +53,7 @@ impl TaskStatus {
 
     fn to_json_fields(self) -> (&'static str, Option<i64>) {
         match self {
+            TaskStatus::Queued => ("queued", None),
             TaskStatus::Running => ("running", None),
             TaskStatus::Exited(Some(c)) => ("exited", Some(c as i64)),
             TaskStatus::Exited(None) => ("exited_signal", None),
@@ -52,6 +63,7 @@ impl TaskStatus {
 
     fn from_json_fields(kind: &str, exit_code: Option<i64>) -> Self {
         match kind {
+            "queued" => TaskStatus::Queued,
             "running" => TaskStatus::Running,
             "exited" => TaskStatus::Exited(exit_code.map(|c| c as i32)),
             "exited_signal" => TaskStatus::Exited(None),
@@ -231,11 +243,16 @@ struct TaskEntry {
     seq: u64,
     command: String,
     cwd: String,
+    resolved_cwd: Option<PathBuf>,
     pid: u32,
+    queued_unix_ms: u64,
     started_unix_ms: u64,
     finished_unix_ms: Option<u64>,
     status: TaskStatus,
     stop_requested: bool,
+    stop_reason: Option<String>,
+    stopped_by: Option<String>,
+    gpu_plan: Option<GpuJobPlan>,
     persisted: bool,
     stdout: OutputBuffer,
     stderr: OutputBuffer,
@@ -243,8 +260,22 @@ struct TaskEntry {
 
 impl TaskEntry {
     fn elapsed_ms(&self) -> u128 {
+        if self.status == TaskStatus::Queued || self.started_unix_ms == 0 {
+            return 0;
+        }
         let end = self.finished_unix_ms.unwrap_or_else(now_unix_ms);
         end.saturating_sub(self.started_unix_ms) as u128
+    }
+
+    fn waited_ms(&self) -> u64 {
+        if self.queued_unix_ms == 0 {
+            return 0;
+        }
+        if self.status == TaskStatus::Queued {
+            now_unix_ms().saturating_sub(self.queued_unix_ms)
+        } else {
+            self.started_unix_ms.saturating_sub(self.queued_unix_ms)
+        }
     }
 
     fn to_json(&self) -> JsonValue {
@@ -255,6 +286,7 @@ impl TaskEntry {
             ("command", JsonValue::String(self.command.clone())),
             ("cwd", JsonValue::String(self.cwd.clone())),
             ("pid", JsonValue::int(self.pid as i64)),
+            ("queued_unix_ms", JsonValue::int(self.queued_unix_ms as i64)),
             (
                 "started_unix_ms",
                 JsonValue::int(self.started_unix_ms as i64),
@@ -262,11 +294,28 @@ impl TaskEntry {
             ("status", JsonValue::str(status_kind)),
             ("stop_requested", JsonValue::Bool(self.stop_requested)),
         ];
+        if let Some(ref rcwd) = self.resolved_cwd {
+            fields.push((
+                "resolved_cwd",
+                JsonValue::String(rcwd.to_string_lossy().into_owned()),
+            ));
+        }
         if let Some(fin) = self.finished_unix_ms {
             fields.push(("finished_unix_ms", JsonValue::int(fin as i64)));
         }
         if let Some(code) = exit_code {
             fields.push(("exit_code", JsonValue::int(code)));
+        }
+        if let Some(ref r) = self.stop_reason {
+            fields.push(("stop_reason", JsonValue::String(r.clone())));
+        }
+        if let Some(ref by) = self.stopped_by {
+            fields.push(("stopped_by", JsonValue::String(by.clone())));
+        }
+        if let Some(ref plan) = self.gpu_plan {
+            fields.push(("gpu_budget_secs", JsonValue::int(plan.budget_secs as i64)));
+            fields.push(("gpu_label", JsonValue::String(plan.label.clone())));
+            fields.push(("gpu_auto_detected", JsonValue::Bool(plan.auto_detected)));
         }
         JsonValue::object(fields)
     }
@@ -279,8 +328,16 @@ impl TaskEntry {
         let seq = v.get("seq")?.as_u64()?;
         let command = v.get("command")?.as_str()?.to_string();
         let cwd = v.get("cwd")?.as_str()?.to_string();
+        let resolved_cwd = v
+            .get("resolved_cwd")
+            .and_then(|x| x.as_str())
+            .map(PathBuf::from);
         let pid = v.get("pid")?.as_u64()? as u32;
         let started_unix_ms = v.get("started_unix_ms")?.as_u64()?;
+        let queued_unix_ms = v
+            .get("queued_unix_ms")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(started_unix_ms);
         let finished_unix_ms = v.get("finished_unix_ms").and_then(|x| x.as_u64());
         let status_kind = v.get("status")?.as_str()?;
         let exit_code = v.get("exit_code").and_then(|x| x.as_i64());
@@ -288,17 +345,46 @@ impl TaskEntry {
             .get("stop_requested")
             .and_then(|x| x.as_bool())
             .unwrap_or(false);
+        let stop_reason = v
+            .get("stop_reason")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let stopped_by = v
+            .get("stopped_by")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let gpu_plan = v
+            .get("gpu_budget_secs")
+            .and_then(|x| x.as_u64())
+            .filter(|&b| b > 0)
+            .map(|budget_secs| GpuJobPlan {
+                budget_secs,
+                label: v
+                    .get("gpu_label")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| crate::gpu::infer_gpu_label(&command)),
+                auto_detected: v
+                    .get("gpu_auto_detected")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+            });
 
         Some(Self {
             id,
             seq,
             command,
             cwd,
+            resolved_cwd,
             pid,
+            queued_unix_ms,
             started_unix_ms,
             finished_unix_ms,
             status: TaskStatus::from_json_fields(status_kind, exit_code),
             stop_requested,
+            stop_reason,
+            stopped_by,
+            gpu_plan,
             persisted: true,
             stdout: OutputBuffer::default(),
             stderr: OutputBuffer::default(),
@@ -306,10 +392,297 @@ impl TaskEntry {
     }
 }
 
+/// An in-flight or queued synchronous `run_command` that requested the single-GPU FIFO slot.
+struct SyncGpuEntry {
+    id: String,
+    command: String,
+    cwd: String,
+    plan: GpuJobPlan,
+    queued_unix_ms: u64,
+    started_unix_ms: Option<u64>,
+    pid: u32,
+    stop_requested: bool,
+    stop_reason: Option<String>,
+    stopped_by: Option<String>,
+    cancel_token: Option<Arc<CancelToken>>,
+}
+
+#[derive(Clone, Debug)]
+struct GpuHistoryEntry {
+    id: String,
+    mode: String,
+    label: String,
+    command: String,
+    cwd: String,
+    budget_secs: u64,
+    auto_detected: bool,
+    queued_unix_ms: u64,
+    started_unix_ms: u64,
+    finished_unix_ms: u64,
+    waited_ms: u64,
+    actual_ms: u64,
+    status: String,
+    stop_reason: Option<String>,
+    stopped_by: Option<String>,
+}
+
+impl GpuHistoryEntry {
+    fn to_json(&self) -> JsonValue {
+        let mut fields = vec![
+            ("id", JsonValue::String(self.id.clone())),
+            ("mode", JsonValue::String(self.mode.clone())),
+            ("label", JsonValue::String(self.label.clone())),
+            ("command", JsonValue::String(self.command.clone())),
+            ("cwd", JsonValue::String(self.cwd.clone())),
+            ("budget_secs", JsonValue::int(self.budget_secs as i64)),
+            ("auto_detected", JsonValue::Bool(self.auto_detected)),
+            ("queued_unix_ms", JsonValue::int(self.queued_unix_ms as i64)),
+            (
+                "started_unix_ms",
+                JsonValue::int(self.started_unix_ms as i64),
+            ),
+            (
+                "finished_unix_ms",
+                JsonValue::int(self.finished_unix_ms as i64),
+            ),
+            ("waited_ms", JsonValue::int(self.waited_ms as i64)),
+            ("actual_ms", JsonValue::int(self.actual_ms as i64)),
+            (
+                "actual_secs",
+                JsonValue::int(((self.actual_ms + 500) / 1000) as i64),
+            ),
+            ("status", JsonValue::String(self.status.clone())),
+        ];
+        if let Some(ref r) = self.stop_reason {
+            fields.push(("stop_reason", JsonValue::String(r.clone())));
+        }
+        if let Some(ref by) = self.stopped_by {
+            fields.push(("stopped_by", JsonValue::String(by.clone())));
+        }
+        JsonValue::object(fields)
+    }
+
+    fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            id: v.get("id")?.as_str()?.to_string(),
+            mode: v
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .unwrap_or("background")
+                .to_string(),
+            label: v.get("label")?.as_str()?.to_string(),
+            command: v.get("command")?.as_str()?.to_string(),
+            cwd: v
+                .get("cwd")
+                .and_then(|x| x.as_str())
+                .unwrap_or(".")
+                .to_string(),
+            budget_secs: v.get("budget_secs")?.as_u64()?,
+            auto_detected: v
+                .get("auto_detected")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            queued_unix_ms: v
+                .get("queued_unix_ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            started_unix_ms: v
+                .get("started_unix_ms")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            finished_unix_ms: v.get("finished_unix_ms")?.as_u64()?,
+            waited_ms: v.get("waited_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+            actual_ms: v.get("actual_ms").and_then(|x| x.as_u64()).unwrap_or(0),
+            status: v
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("exited")
+                .to_string(),
+            stop_reason: v
+                .get("stop_reason")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+            stopped_by: v
+                .get("stopped_by")
+                .and_then(|x| x.as_str())
+                .map(str::to_string),
+        })
+    }
+}
+
 #[derive(Default)]
 struct TaskStore {
     next_seq: u64,
+    next_sync_seq: u64,
     tasks: HashMap<String, TaskEntry>,
+    sync_gpu_jobs: HashMap<String, SyncGpuEntry>,
+    gpu_active: Option<String>,
+    gpu_queue: VecDeque<String>,
+    gpu_history: VecDeque<GpuHistoryEntry>,
+}
+
+impl TaskStore {
+    fn push_gpu_history(&mut self, entry: GpuHistoryEntry, tasks_dir: Option<&Path>) {
+        if self.gpu_history.iter().any(|h| h.id == entry.id) {
+            return;
+        }
+        while self.gpu_history.len() >= MAX_GPU_HISTORY_ENTRIES {
+            self.gpu_history.pop_back();
+        }
+        self.gpu_history.push_front(entry);
+        if let Some(dir) = tasks_dir {
+            let _ = save_gpu_history(dir, &self.gpu_history);
+        }
+    }
+
+    fn estimate_wait_ahead_secs(&self, target_id: Option<&str>, now_ms: u64) -> (usize, u64) {
+        let mut total_secs = 0u64;
+        if let Some(ref act_id) = self.gpu_active {
+            if Some(act_id.as_str()) == target_id {
+                return (0, 0);
+            }
+            if let Some((budget, started_ms)) = self.job_budget_and_started(act_id) {
+                let elapsed_secs = now_ms.saturating_sub(started_ms) / 1000;
+                total_secs = total_secs.saturating_add(budget.saturating_sub(elapsed_secs));
+            }
+        }
+        let mut pos = 0usize;
+        for qid in &self.gpu_queue {
+            pos += 1;
+            if Some(qid.as_str()) == target_id {
+                return (pos, total_secs);
+            }
+            if let Some((budget, _)) = self.job_budget_and_started(qid) {
+                total_secs = total_secs.saturating_add(budget);
+            }
+        }
+        (pos + 1, total_secs)
+    }
+
+    fn job_budget_and_started(&self, id: &str) -> Option<(u64, u64)> {
+        if let Some(t) = self.tasks.get(id) {
+            let b = t.gpu_plan.as_ref()?.budget_secs;
+            return Some((b, t.started_unix_ms));
+        }
+        if let Some(s) = self.sync_gpu_jobs.get(id) {
+            return Some((
+                s.plan.budget_secs,
+                s.started_unix_ms.unwrap_or(now_unix_ms()),
+            ));
+        }
+        None
+    }
+
+    fn format_gpu_banner(&self, now_ms: u64) -> String {
+        let active_desc = match self.gpu_active.as_deref() {
+            None => "IDLE".to_string(),
+            Some(id) => {
+                if let Some(t) = self.tasks.get(id)
+                    && let Some(ref p) = t.gpu_plan
+                {
+                    let el = now_ms.saturating_sub(t.started_unix_ms) / 1000;
+                    let over = if el > p.budget_secs {
+                        format!(" (+{}s OVER)", el - p.budget_secs)
+                    } else {
+                        String::new()
+                    };
+                    format!("{id} [{}] {el}s/{}s{over}", p.label, p.budget_secs)
+                } else if let Some(s) = self.sync_gpu_jobs.get(id) {
+                    let el = s
+                        .started_unix_ms
+                        .map(|st| now_ms.saturating_sub(st) / 1000)
+                        .unwrap_or(0);
+                    let over = if el > s.plan.budget_secs {
+                        format!(" (+{}s OVER)", el - s.plan.budget_secs)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{id} [{}] {el}s/{}s{over}",
+                        s.plan.label, s.plan.budget_secs
+                    )
+                } else {
+                    id.to_string()
+                }
+            }
+        };
+
+        if self.gpu_queue.is_empty() {
+            format!("[GPU] active: {active_desc} | queue: 0")
+        } else {
+            let (_, drain_secs) = self.estimate_wait_ahead_secs(None, now_ms);
+            let q_items: Vec<String> = self
+                .gpu_queue
+                .iter()
+                .enumerate()
+                .take(4)
+                .map(|(i, qid)| {
+                    let b = self
+                        .job_budget_and_started(qid)
+                        .map(|(b, _)| b)
+                        .unwrap_or(0);
+                    format!("#{} {qid}({b}s)", i + 1)
+                })
+                .collect();
+            format!(
+                "[GPU] active: {active_desc} | queue: {} [{}] (est drain ~{drain_secs}s)",
+                self.gpu_queue.len(),
+                q_items.join(", ")
+            )
+        }
+    }
+}
+
+pub(crate) struct SyncGpuLeaseGuard {
+    mgr: Arc<TaskManager>,
+    pub(crate) job_id: String,
+    pub(crate) plan: GpuJobPlan,
+    pub(crate) waited_ms: u64,
+    finished: bool,
+}
+
+impl SyncGpuLeaseGuard {
+    pub(crate) fn register_pid(&self, pid: u32) {
+        let mut store = self.mgr.inner.lock().unwrap();
+        if let Some(s) = store.sync_gpu_jobs.get_mut(&self.job_id) {
+            s.pid = pid;
+            if s.stop_requested && pid > 0 {
+                #[cfg(unix)]
+                {
+                    kill_process_group(pid as i32);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn stop_info(&self) -> Option<(String, Option<String>)> {
+        let store = self.mgr.inner.lock().unwrap();
+        let s = store.sync_gpu_jobs.get(&self.job_id)?;
+        if s.stop_requested || s.stop_reason.is_some() {
+            Some((
+                s.stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "Stopped manually".to_string()),
+                s.stopped_by.clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn finish(mut self, status_label: String) {
+        self.finished = true;
+        self.mgr.release_sync_gpu_slot(&self.job_id, status_label);
+    }
+}
+
+impl Drop for SyncGpuLeaseGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.mgr
+                .release_sync_gpu_slot(&self.job_id, "aborted".to_string());
+        }
+    }
 }
 
 pub(crate) struct TaskManager {
@@ -340,7 +713,11 @@ impl TaskManager {
         }
 
         let mut store = TaskStore::default();
+        if let Some(ref dir) = tasks_dir {
+            store.gpu_history = load_gpu_history(dir);
+        }
         let mut still_running_ids = Vec::new();
+        let mut restored_queued_ids: Vec<(u64, String)> = Vec::new();
 
         if let Some(ref dir) = tasks_dir
             && let Ok(entries) = fs::read_dir(dir)
@@ -366,37 +743,67 @@ impl TaskManager {
                 };
                 store.next_seq = store.next_seq.max(entry.seq);
 
-                if entry.status == TaskStatus::Running {
-                    if let Some(code) = read_exit_code_file(dir, &entry.id) {
-                        entry.status = if entry.stop_requested {
-                            TaskStatus::Stopped
+                match entry.status {
+                    TaskStatus::Queued => {
+                        if entry
+                            .resolved_cwd
+                            .as_ref()
+                            .map(|p| p.is_dir())
+                            .unwrap_or(false)
+                        {
+                            restored_queued_ids.push((entry.seq, entry.id.clone()));
                         } else {
-                            TaskStatus::Exited(Some(code))
-                        };
-                        entry.finished_unix_ms = Some(now_unix_ms());
-                        let _ = save_task_metadata(dir, &entry);
-                    } else if is_pid_or_pgid_alive(entry.pid) {
-                        still_running_ids.push(entry.id.clone());
-                    } else {
-                        entry.status = if entry.stop_requested {
-                            TaskStatus::Stopped
-                        } else {
-                            TaskStatus::Exited(None)
-                        };
-                        entry.finished_unix_ms = Some(now_unix_ms());
-                        let _ = save_task_metadata(dir, &entry);
+                            entry.status = TaskStatus::Stopped;
+                            entry.stop_reason = Some(
+                                "Queued task cancelled across restart (missing resolved cwd)"
+                                    .to_string(),
+                            );
+                            entry.finished_unix_ms = Some(now_unix_ms());
+                            let _ = save_task_metadata(dir, &entry);
+                        }
                     }
+                    TaskStatus::Running => {
+                        if let Some(code) = read_exit_code_file(dir, &entry.id) {
+                            entry.status = if entry.stop_requested {
+                                TaskStatus::Stopped
+                            } else {
+                                TaskStatus::Exited(Some(code))
+                            };
+                            entry.finished_unix_ms = Some(now_unix_ms());
+                            let _ = save_task_metadata(dir, &entry);
+                            maybe_record_task_gpu_history(&mut store, &entry, Some(dir));
+                        } else if is_pid_or_pgid_alive(entry.pid) {
+                            if entry.gpu_plan.is_some() && store.gpu_active.is_none() {
+                                store.gpu_active = Some(entry.id.clone());
+                            }
+                            still_running_ids.push(entry.id.clone());
+                        } else {
+                            entry.status = if entry.stop_requested {
+                                TaskStatus::Stopped
+                            } else {
+                                TaskStatus::Exited(None)
+                            };
+                            entry.finished_unix_ms = Some(now_unix_ms());
+                            let _ = save_task_metadata(dir, &entry);
+                            maybe_record_task_gpu_history(&mut store, &entry, Some(dir));
+                        }
+                    }
+                    TaskStatus::Exited(_) | TaskStatus::Stopped => {}
                 }
                 store.tasks.insert(entry.id.clone(), entry);
             }
         }
 
-        // Prune oldest finished tasks if disk state exceeded MAX_STORED_TASKS
+        restored_queued_ids.sort_by_key(|(seq, _)| *seq);
+        for (_, qid) in restored_queued_ids {
+            store.gpu_queue.push_back(qid);
+        }
+
         while store.tasks.len() > MAX_STORED_TASKS {
             let oldest_done = store
                 .tasks
                 .values()
-                .filter(|t| t.status != TaskStatus::Running)
+                .filter(|t| !t.status.is_active())
                 .min_by_key(|t| t.seq)
                 .map(|t| t.id.clone());
             let Some(evict_id) = oldest_done else {
@@ -421,6 +828,7 @@ impl TaskManager {
         for tid in still_running_ids {
             spawn_restored_watcher(Arc::clone(&mgr), tid);
         }
+        mgr.pump_gpu_queue();
 
         Ok((mgr, total_restored, running_restored))
     }
@@ -429,22 +837,304 @@ impl TaskManager {
         self.cv.notify_all();
     }
 
+    pub(crate) fn gpu_banner_line(&self) -> String {
+        let store = self.inner.lock().unwrap();
+        store.format_gpu_banner(now_unix_ms())
+    }
+
+    /// Acquires the single-GPU FIFO slot for a synchronous `run_command`.
+    /// Blocks in FIFO order until any preceding GPU job finishes (or until `ctx` is cancelled or
+    /// the job is cancelled from the `/gpu` dashboard).
+    pub(crate) fn acquire_sync_gpu_slot(
+        self: &Arc<Self>,
+        cmd_str: &str,
+        rel_cwd: &str,
+        plan: GpuJobPlan,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<SyncGpuLeaseGuard, ToolError> {
+        let queued_ms = now_unix_ms();
+        let (job_id, immediate) = {
+            let mut store = self.inner.lock().unwrap();
+            store.next_sync_seq += 1;
+            let jid = format!("sync_{}", store.next_sync_seq);
+            let immediate = store.gpu_active.is_none() && store.gpu_queue.is_empty();
+            let started_unix_ms = if immediate { Some(queued_ms) } else { None };
+            store.sync_gpu_jobs.insert(
+                jid.clone(),
+                SyncGpuEntry {
+                    id: jid.clone(),
+                    command: cmd_str.to_string(),
+                    cwd: rel_cwd.to_string(),
+                    plan: plan.clone(),
+                    queued_unix_ms: queued_ms,
+                    started_unix_ms,
+                    pid: 0,
+                    stop_requested: false,
+                    stop_reason: None,
+                    stopped_by: None,
+                    cancel_token: ctx.cancel_arc(),
+                },
+            );
+            if immediate {
+                store.gpu_active = Some(jid.clone());
+            } else {
+                store.gpu_queue.push_back(jid.clone());
+            }
+            (jid, immediate)
+        };
+
+        if immediate {
+            return Ok(SyncGpuLeaseGuard {
+                mgr: Arc::clone(self),
+                job_id,
+                plan,
+                waited_ms: 0,
+                finished: false,
+            });
+        }
+
+        let wait_start = Instant::now();
+        let mut last_progress = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+
+        loop {
+            let mut store = self.inner.lock().unwrap();
+            let cancelled_by_dashboard = store.sync_gpu_jobs.get(&job_id).and_then(|s| {
+                if s.stop_requested {
+                    Some(
+                        s.stop_reason
+                            .clone()
+                            .unwrap_or_else(|| "Cancelled while queued on GPU".to_string()),
+                    )
+                } else {
+                    None
+                }
+            });
+
+            if let Some(reason) = cancelled_by_dashboard {
+                self.remove_sync_job_locked(&mut store, &job_id, "stopped");
+                drop(store);
+                self.pump_gpu_queue();
+                return Err(ToolError::Message(format!(
+                    "GPU job {job_id} cancelled while queued: {reason}"
+                )));
+            }
+
+            if ctx.is_cancelled() {
+                if let Some(s) = store.sync_gpu_jobs.get_mut(&job_id) {
+                    s.stop_requested = true;
+                    s.stop_reason = Some(ctx.cancel_reason());
+                    s.stopped_by = Some("mcp_cancel".to_string());
+                }
+                self.remove_sync_job_locked(&mut store, &job_id, "cancelled");
+                drop(store);
+                self.pump_gpu_queue();
+                return Err(ToolError::Cancelled(ctx.cancel_reason()));
+            }
+
+            if store.gpu_active.as_deref() == Some(job_id.as_str()) {
+                let started = store
+                    .sync_gpu_jobs
+                    .get_mut(&job_id)
+                    .map(|s| {
+                        let st = s.started_unix_ms.unwrap_or_else(now_unix_ms);
+                        s.started_unix_ms = Some(st);
+                        st.saturating_sub(s.queued_unix_ms)
+                    })
+                    .unwrap_or_else(|| wait_start.elapsed().as_millis() as u64);
+                return Ok(SyncGpuLeaseGuard {
+                    mgr: Arc::clone(self),
+                    job_id,
+                    plan,
+                    waited_ms: started,
+                    finished: false,
+                });
+            }
+
+            let (pos, eta_secs) = store.estimate_wait_ahead_secs(Some(&job_id), now_unix_ms());
+            let (guard, _) = self
+                .cv
+                .wait_timeout(store, Duration::from_millis(250))
+                .unwrap();
+            drop(guard);
+
+            if last_progress.elapsed() >= Duration::from_millis(500) {
+                let waited_ms = wait_start.elapsed().as_millis() as u64;
+                ctx.report_progress(
+                    0,
+                    Some(plan.budget_secs.saturating_mul(1000)),
+                    &format!(
+                        "waiting for single GPU (#{pos} in queue, est ~{eta_secs}s ahead, waited {}s)",
+                        waited_ms / 1000
+                    ),
+                );
+                last_progress = Instant::now();
+            }
+        }
+    }
+
+    fn remove_sync_job_locked(&self, store: &mut TaskStore, job_id: &str, status_label: &str) {
+        store.gpu_queue.retain(|q| q != job_id);
+        if store.gpu_active.as_deref() == Some(job_id) {
+            store.gpu_active = None;
+        }
+        if let Some(s) = store.sync_gpu_jobs.remove(job_id) {
+            let now_ms = now_unix_ms();
+            let started = s.started_unix_ms.unwrap_or(now_ms);
+            let waited_ms = started.saturating_sub(s.queued_unix_ms);
+            let actual_ms = if s.started_unix_ms.is_some() {
+                now_ms.saturating_sub(started)
+            } else {
+                0
+            };
+            store.push_gpu_history(
+                GpuHistoryEntry {
+                    id: s.id,
+                    mode: "sync".to_string(),
+                    label: s.plan.label,
+                    command: s.command,
+                    cwd: s.cwd,
+                    budget_secs: s.plan.budget_secs,
+                    auto_detected: s.plan.auto_detected,
+                    queued_unix_ms: s.queued_unix_ms,
+                    started_unix_ms: started,
+                    finished_unix_ms: now_ms,
+                    waited_ms,
+                    actual_ms,
+                    status: status_label.to_string(),
+                    stop_reason: s.stop_reason,
+                    stopped_by: s.stopped_by,
+                },
+                self.tasks_dir.as_deref(),
+            );
+        }
+    }
+
+    fn release_sync_gpu_slot(self: &Arc<Self>, job_id: &str, status_label: String) {
+        {
+            let mut store = self.inner.lock().unwrap();
+            self.remove_sync_job_locked(&mut store, job_id, &status_label);
+        }
+        self.pump_gpu_queue();
+        self.cv.notify_all();
+    }
+
+    /// Promotes the next FIFO-queued GPU job (background `task_*` or synchronous `sync_*`)
+    /// whenever `gpu_active` is idle.
+    fn pump_gpu_queue(self: &Arc<Self>) {
+        loop {
+            enum NextAction {
+                None,
+                WakeSync,
+                StartBackground {
+                    task_id: String,
+                    cmd_str: String,
+                    cwd: PathBuf,
+                },
+            }
+
+            let action = {
+                let mut store = self.inner.lock().unwrap();
+                if store.gpu_active.is_some() {
+                    NextAction::None
+                } else {
+                    let mut chosen = NextAction::None;
+                    while let Some(next_id) = store.gpu_queue.pop_front() {
+                        if let Some(s) = store.sync_gpu_jobs.get_mut(&next_id) {
+                            if s.stop_requested {
+                                continue;
+                            }
+                            s.started_unix_ms = Some(now_unix_ms());
+                            store.gpu_active = Some(next_id);
+                            chosen = NextAction::WakeSync;
+                            break;
+                        }
+                        let bg_candidate = store
+                            .tasks
+                            .get(&next_id)
+                            .filter(|t| t.status == TaskStatus::Queued && !t.stop_requested)
+                            .and_then(|t| {
+                                t.resolved_cwd
+                                    .as_ref()
+                                    .map(|cwd| (t.command.clone(), cwd.clone()))
+                            });
+                        if let Some((cmd_str, cwd)) = bg_candidate {
+                            store.gpu_active = Some(next_id.clone());
+                            chosen = NextAction::StartBackground {
+                                task_id: next_id,
+                                cmd_str,
+                                cwd,
+                            };
+                            break;
+                        }
+                    }
+                    chosen
+                }
+            };
+
+            match action {
+                NextAction::None => return,
+                NextAction::WakeSync => {
+                    self.cv.notify_all();
+                    return;
+                }
+                NextAction::StartBackground {
+                    task_id,
+                    cmd_str,
+                    cwd,
+                } => {
+                    let launch_res = if let Some(ref dir) = self.tasks_dir {
+                        self.launch_persisted_child(dir, &task_id, &cmd_str, &cwd)
+                    } else {
+                        self.launch_ephemeral_child(&task_id, &cmd_str, &cwd)
+                    };
+                    if let Err(err) = launch_res {
+                        let mut store = self.inner.lock().unwrap();
+                        if store.gpu_active.as_deref() == Some(task_id.as_str()) {
+                            store.gpu_active = None;
+                        }
+                        if let Some(entry) = store.tasks.get_mut(&task_id) {
+                            entry.status = TaskStatus::Exited(Some(127));
+                            entry.finished_unix_ms = Some(now_unix_ms());
+                            entry.stop_reason = Some(format!("spawn failed: {err}"));
+                            if let Some(ref dir) = self.tasks_dir {
+                                let _ = save_task_metadata(dir, entry);
+                            }
+                            let entry_snap = entry_for_history(entry);
+                            if let Some(h) = entry_snap {
+                                store.push_gpu_history(h, self.tasks_dir.as_deref());
+                            }
+                        }
+                        self.cv.notify_all();
+                        // Loop around to launch the next queued GPU job
+                        continue;
+                    }
+                    self.cv.notify_all();
+                    return;
+                }
+            }
+        }
+    }
+
     pub(crate) fn spawn_task(
         self: &Arc<Self>,
         cmd_str: &str,
         cwd: &Path,
         rel_cwd: &str,
-    ) -> Result<(String, u32), String> {
-        let task_id = {
+        gpu_plan: Option<GpuJobPlan>,
+    ) -> Result<SpawnedTaskInfo, String> {
+        let now_ms = now_unix_ms();
+        let (task_id, queue_immediately, queue_info) = {
             let mut store = self.inner.lock().unwrap();
-            let running_count = store
+            let active_count = store
                 .tasks
                 .values()
-                .filter(|t| t.status == TaskStatus::Running)
+                .filter(|t| t.status.is_active())
                 .count();
-            if running_count >= MAX_RUNNING_TASKS {
+            if active_count >= MAX_RUNNING_TASKS {
                 return Err(format!(
-                    "too many running background tasks ({running_count}/{MAX_RUNNING_TASKS}); stop or collect existing tasks first"
+                    "too many active/queued background tasks ({active_count}/{MAX_RUNNING_TASKS}); stop or collect existing tasks first"
                 ));
             }
 
@@ -452,7 +1142,7 @@ impl TaskManager {
                 let oldest_done = store
                     .tasks
                     .values()
-                    .filter(|t| t.status != TaskStatus::Running)
+                    .filter(|t| !t.status.is_active())
                     .min_by_key(|t| t.seq)
                     .map(|t| t.id.clone());
                 let Some(evict_id) = oldest_done else {
@@ -465,26 +1155,97 @@ impl TaskManager {
             }
 
             store.next_seq += 1;
-            format!("task_{}", store.next_seq)
+            let seq = store.next_seq;
+            let tid = format!("task_{seq}");
+
+            let should_queue = if gpu_plan.is_some() {
+                if store.gpu_active.is_none() && store.gpu_queue.is_empty() {
+                    store.gpu_active = Some(tid.clone());
+                    false
+                } else {
+                    store.gpu_queue.push_back(tid.clone());
+                    true
+                }
+            } else {
+                false
+            };
+
+            let q_info = if should_queue {
+                Some(store.estimate_wait_ahead_secs(Some(&tid), now_ms))
+            } else {
+                None
+            };
+
+            let entry = TaskEntry {
+                id: tid.clone(),
+                seq,
+                command: cmd_str.to_string(),
+                cwd: rel_cwd.to_string(),
+                resolved_cwd: Some(cwd.to_path_buf()),
+                pid: 0,
+                queued_unix_ms: now_ms,
+                started_unix_ms: if should_queue { 0 } else { now_ms },
+                finished_unix_ms: None,
+                status: if should_queue {
+                    TaskStatus::Queued
+                } else {
+                    TaskStatus::Running
+                },
+                stop_requested: false,
+                stop_reason: None,
+                stopped_by: None,
+                gpu_plan,
+                persisted: self.tasks_dir.is_some(),
+                stdout: OutputBuffer::default(),
+                stderr: OutputBuffer::default(),
+            };
+            if let Some(ref dir) = self.tasks_dir {
+                let _ = save_task_metadata(dir, &entry);
+            }
+            store.tasks.insert(tid.clone(), entry);
+            (tid, should_queue, q_info)
         };
 
-        if let Some(ref dir) = self.tasks_dir {
-            self.spawn_persisted_task(dir, task_id, cmd_str, cwd, rel_cwd)
+        if queue_immediately {
+            return Ok((task_id, TaskStatus::Queued, 0, queue_info));
+        }
+
+        let launch_res = if let Some(ref dir) = self.tasks_dir {
+            self.launch_persisted_child(dir, &task_id, cmd_str, cwd)
         } else {
-            self.spawn_ephemeral_task(task_id, cmd_str, cwd, rel_cwd)
+            self.launch_ephemeral_child(&task_id, cmd_str, cwd)
+        };
+
+        match launch_res {
+            Ok(pid) => Ok((task_id, TaskStatus::Running, pid, None)),
+            Err(e) => {
+                {
+                    let mut store = self.inner.lock().unwrap();
+                    if store.gpu_active.as_deref() == Some(task_id.as_str()) {
+                        store.gpu_active = None;
+                    }
+                    store.tasks.remove(&task_id);
+                    if let Some(ref dir) = self.tasks_dir {
+                        remove_task_files(dir, &task_id);
+                    }
+                }
+                self.pump_gpu_queue();
+                Err(e)
+            }
         }
     }
 
-    fn spawn_persisted_task(
+    fn launch_persisted_child(
         self: &Arc<Self>,
         dir: &Path,
-        task_id: String,
+        task_id: &str,
         cmd_str: &str,
         cwd: &Path,
-        rel_cwd: &str,
-    ) -> Result<(String, u32), String> {
+    ) -> Result<u32, String> {
         ensure_private_dir(dir)?;
-        remove_task_files(dir, &task_id);
+        for ext in ["stdout", "stderr", "exit"] {
+            let _ = fs::remove_file(dir.join(format!("{task_id}.{ext}")));
+        }
 
         let stdout_path = dir.join(format!("{task_id}.stdout"));
         let stderr_path = dir.join(format!("{task_id}.stderr"));
@@ -498,8 +1259,6 @@ impl TaskManager {
             c.args(["/C", cmd_str]);
             c
         } else {
-            // Detached file-backed wrapper: ignores SIGHUP, has no pipe readers (immune to SIGPIPE
-            // across localscale restarts), and atomically records exact integer exit status on completion.
             let exit_arg = exit_path.to_string_lossy().into_owned();
             let mut c = Command::new("sh");
             c.args([
@@ -529,64 +1288,68 @@ impl TaskManager {
 
         {
             let mut store = self.inner.lock().unwrap();
-            let seq = store.next_seq;
-            let entry = TaskEntry {
-                id: task_id.clone(),
-                seq,
-                command: cmd_str.to_string(),
-                cwd: rel_cwd.to_string(),
-                pid,
-                started_unix_ms,
-                finished_unix_ms: None,
-                status: TaskStatus::Running,
-                stop_requested: false,
-                persisted: true,
-                stdout: OutputBuffer::default(),
-                stderr: OutputBuffer::default(),
-            };
-            let _ = save_task_metadata(dir, &entry);
-            store.tasks.insert(task_id.clone(), entry);
+            if let Some(entry) = store.tasks.get_mut(task_id) {
+                entry.pid = pid;
+                entry.started_unix_ms = started_unix_ms;
+                entry.status = TaskStatus::Running;
+                let _ = save_task_metadata(dir, entry);
+            }
         }
 
         let mgr = Arc::clone(self);
-        let tid = task_id.clone();
+        let tid = task_id.to_string();
         thread::spawn(move || {
             let exit_res = child.wait();
-            let mut store = mgr.inner.lock().unwrap();
-            if let Some(entry) = store.tasks.get_mut(&tid) {
-                entry.finished_unix_ms = Some(now_unix_ms());
-                entry.status = if entry.stop_requested {
-                    TaskStatus::Stopped
-                } else {
-                    match exit_res {
-                        Ok(st) => {
-                            let code = st.code().or_else(|| {
-                                mgr.tasks_dir
-                                    .as_deref()
-                                    .and_then(|d| read_exit_code_file(d, &tid))
-                            });
-                            TaskStatus::Exited(code)
-                        }
-                        Err(_) => TaskStatus::Exited(None),
-                    }
-                };
-                if let Some(ref d) = mgr.tasks_dir {
-                    let _ = save_task_metadata(d, entry);
+            let need_pump = {
+                let mut store = mgr.inner.lock().unwrap();
+                let mut released_gpu = false;
+                if store.gpu_active.as_deref() == Some(tid.as_str()) {
+                    store.gpu_active = None;
+                    released_gpu = true;
                 }
+                let mut hist_opt = None;
+                if let Some(entry) = store.tasks.get_mut(&tid) {
+                    entry.finished_unix_ms = Some(now_unix_ms());
+                    entry.status = if entry.stop_requested {
+                        TaskStatus::Stopped
+                    } else {
+                        match exit_res {
+                            Ok(st) => {
+                                let code = st.code().or_else(|| {
+                                    mgr.tasks_dir
+                                        .as_deref()
+                                        .and_then(|d| read_exit_code_file(d, &tid))
+                                });
+                                TaskStatus::Exited(code)
+                            }
+                            Err(_) => TaskStatus::Exited(None),
+                        }
+                    };
+                    if let Some(ref d) = mgr.tasks_dir {
+                        let _ = save_task_metadata(d, entry);
+                    }
+                    hist_opt = entry_for_history(entry);
+                }
+                if let Some(h) = hist_opt {
+                    store.push_gpu_history(h, mgr.tasks_dir.as_deref());
+                }
+                released_gpu
+            };
+            if need_pump {
+                mgr.pump_gpu_queue();
             }
             mgr.cv.notify_all();
         });
 
-        Ok((task_id, pid))
+        Ok(pid)
     }
 
-    fn spawn_ephemeral_task(
+    fn launch_ephemeral_child(
         self: &Arc<Self>,
-        task_id: String,
+        task_id: &str,
         cmd_str: &str,
         cwd: &Path,
-        rel_cwd: &str,
-    ) -> Result<(String, u32), String> {
+    ) -> Result<u32, String> {
         let mut command = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", cmd_str]);
@@ -616,40 +1379,27 @@ impl TaskManager {
 
         {
             let mut store = self.inner.lock().unwrap();
-            let seq = store.next_seq;
-            store.tasks.insert(
-                task_id.clone(),
-                TaskEntry {
-                    id: task_id.clone(),
-                    seq,
-                    command: cmd_str.to_string(),
-                    cwd: rel_cwd.to_string(),
-                    pid,
-                    started_unix_ms,
-                    finished_unix_ms: None,
-                    status: TaskStatus::Running,
-                    stop_requested: false,
-                    persisted: false,
-                    stdout: OutputBuffer::default(),
-                    stderr: OutputBuffer::default(),
-                },
-            );
+            if let Some(entry) = store.tasks.get_mut(task_id) {
+                entry.pid = pid;
+                entry.started_unix_ms = started_unix_ms;
+                entry.status = TaskStatus::Running;
+            }
         }
 
         let stdout_handle = stdout_pipe.map(|pipe| {
             let mgr = Arc::clone(self);
-            let tid = task_id.clone();
+            let tid = task_id.to_string();
             thread::spawn(move || pump_output(mgr, tid, pipe, true))
         });
         let stderr_handle = stderr_pipe.map(|pipe| {
             let mgr = Arc::clone(self);
-            let tid = task_id.clone();
+            let tid = task_id.to_string();
             thread::spawn(move || pump_output(mgr, tid, pipe, false))
         });
 
         {
             let mgr = Arc::clone(self);
-            let tid = task_id.clone();
+            let tid = task_id.to_string();
             thread::spawn(move || {
                 let exit_res = child.wait();
                 if let Some(h) = stdout_handle {
@@ -658,23 +1408,39 @@ impl TaskManager {
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-                let mut store = mgr.inner.lock().unwrap();
-                if let Some(entry) = store.tasks.get_mut(&tid) {
-                    entry.finished_unix_ms = Some(now_unix_ms());
-                    entry.status = if entry.stop_requested {
-                        TaskStatus::Stopped
-                    } else {
-                        match exit_res {
-                            Ok(st) => TaskStatus::Exited(st.code()),
-                            Err(_) => TaskStatus::Exited(None),
-                        }
-                    };
+                let need_pump = {
+                    let mut store = mgr.inner.lock().unwrap();
+                    let mut released_gpu = false;
+                    if store.gpu_active.as_deref() == Some(tid.as_str()) {
+                        store.gpu_active = None;
+                        released_gpu = true;
+                    }
+                    let mut hist_opt = None;
+                    if let Some(entry) = store.tasks.get_mut(&tid) {
+                        entry.finished_unix_ms = Some(now_unix_ms());
+                        entry.status = if entry.stop_requested {
+                            TaskStatus::Stopped
+                        } else {
+                            match exit_res {
+                                Ok(st) => TaskStatus::Exited(st.code()),
+                                Err(_) => TaskStatus::Exited(None),
+                            }
+                        };
+                        hist_opt = entry_for_history(entry);
+                    }
+                    if let Some(h) = hist_opt {
+                        store.push_gpu_history(h, mgr.tasks_dir.as_deref());
+                    }
+                    released_gpu
+                };
+                if need_pump {
+                    mgr.pump_gpu_queue();
                 }
                 mgr.cv.notify_all();
             });
         }
 
-        Ok((task_id, pid))
+        Ok(pid)
     }
 
     pub(crate) fn collect_with_ctx(
@@ -702,12 +1468,12 @@ impl TaskManager {
                 if ctx.is_cancelled() {
                     return Err(ToolError::Cancelled(ctx.cancel_reason()));
                 }
-                let is_running = store
+                let status = store
                     .tasks
                     .get(tid)
-                    .map(|t| t.status == TaskStatus::Running)
+                    .map(|t| t.status)
                     .ok_or_else(|| ToolError::Message(format!("unknown task_id: {tid}")))?;
-                if !is_running {
+                if !status.is_active() {
                     break;
                 }
                 let now = Instant::now();
@@ -718,16 +1484,19 @@ impl TaskManager {
                 let (guard, _) = self.cv.wait_timeout(store, step).unwrap();
                 store = guard;
                 let waited_ms = wait_start.elapsed().as_millis() as u64;
+                let msg = if status == TaskStatus::Queued {
+                    let (pos, eta) = store.estimate_wait_ahead_secs(Some(tid), now_unix_ms());
+                    format!("queued on GPU (#{pos}, est ~{eta}s ahead)")
+                } else {
+                    format!("waiting for {tid} ({waited_ms}ms)")
+                };
                 drop(store);
-                ctx.report_progress(
-                    waited_ms.min(total_ms),
-                    Some(total_ms),
-                    &format!("waiting for {tid} ({waited_ms}ms)"),
-                );
+                ctx.report_progress(waited_ms.min(total_ms), Some(total_ms), &msg);
                 store = self.inner.lock().unwrap();
             }
         }
 
+        let now_ms = now_unix_ms();
         let entry = store
             .tasks
             .get(tid)
@@ -737,13 +1506,25 @@ impl TaskManager {
         let status = entry.status;
         let pid = entry.pid;
         let elapsed_ms = entry.elapsed_ms();
+        let waited_ms = entry.waited_ms();
         let cwd = entry.cwd.clone();
         let command = entry.command.clone();
         let persisted = entry.persisted;
+        let stop_reason = entry.stop_reason.clone();
+        let stopped_by = entry.stopped_by.clone();
+        let gpu_plan = entry.gpu_plan.clone();
+        let queue_pos_eta = if status == TaskStatus::Queued {
+            Some(store.estimate_wait_ahead_secs(Some(&id), now_ms))
+        } else {
+            None
+        };
         let is_running = status == TaskStatus::Running;
 
         let ((out_text, next_out, out_skipped), (err_text, next_err, err_skipped)) =
-            if persisted && let Some(ref dir) = self.tasks_dir {
+            if status == TaskStatus::Queued {
+                drop(store);
+                ((String::new(), 0, false), (String::new(), 0, false))
+            } else if persisted && let Some(ref dir) = self.tasks_dir {
                 let stdout_path = dir.join(format!("{id}.stdout"));
                 let stderr_path = dir.join(format!("{id}.stderr"));
                 drop(store);
@@ -760,11 +1541,57 @@ impl TaskManager {
 
         let mut report = String::new();
         report.push_str(&format!(
-            "task_id: {}\nstatus: {}\npid: {}\nelapsed_ms: {}\ncwd: {}\npersisted: {}\ncommand: {}\nnext_stdout_offset: {}\nnext_stderr_offset: {}\n",
+            "task_id: {}\nstatus: {}\npid: {}\nelapsed_ms: {}\n",
             id,
             status.label(),
             pid,
             elapsed_ms,
+        ));
+        if let Some(ref plan) = gpu_plan {
+            report.push_str(&format!(
+                "gpu_budget_secs: {} ({})\ngpu_label: {}\ngpu_waited_ms: {}\n",
+                plan.budget_secs,
+                if plan.auto_detected {
+                    "auto"
+                } else {
+                    "explicit"
+                },
+                plan.label,
+                waited_ms,
+            ));
+            if let Some((pos, eta)) = queue_pos_eta {
+                report.push_str(&format!(
+                    "gpu_queue_position: #{pos} (estimated_wait_secs: ~{eta})\n"
+                ));
+            } else if status == TaskStatus::Running {
+                let el_secs = (elapsed_ms / 1000) as u64;
+                if el_secs > plan.budget_secs {
+                    report.push_str(&format!(
+                        "gpu_budget_status: OVER_BUDGET (+{}s)\n",
+                        el_secs - plan.budget_secs
+                    ));
+                } else {
+                    report.push_str(&format!(
+                        "gpu_budget_status: {}s / {}s ({}s remaining)\n",
+                        el_secs,
+                        plan.budget_secs,
+                        plan.budget_secs - el_secs
+                    ));
+                }
+            }
+        }
+        if let Some(ref reason) = stop_reason {
+            match stopped_by.as_deref() {
+                Some(by) if !by.is_empty() => {
+                    report.push_str(&format!("stop_reason: {reason} (by {by})\n"));
+                }
+                _ => {
+                    report.push_str(&format!("stop_reason: {reason}\n"));
+                }
+            }
+        }
+        report.push_str(&format!(
+            "cwd: {}\npersisted: {}\ncommand: {}\nnext_stdout_offset: {}\nnext_stderr_offset: {}\n",
             cwd,
             persisted,
             truncate_log_val(&command, 200),
@@ -790,92 +1617,217 @@ impl TaskManager {
         Ok(report)
     }
 
-    pub(crate) fn stop_task(&self, task_id: &str) -> Result<String, String> {
-        let (pid, already_done) = {
+    /// Stops either a background `task_*` (running or queued) or an active/queued synchronous
+    /// GPU job `sync_*`, recording `reason` and `stopped_by` so `collect_task` / `run_command`
+    /// surfaces the exact stop explanation to the agent.
+    pub(crate) fn stop_any_job(
+        self: &Arc<Self>,
+        job_id: &str,
+        reason: Option<String>,
+        stopped_by: &str,
+    ) -> Result<String, String> {
+        if job_id.starts_with("sync_") {
+            return self.stop_sync_gpu_job(job_id, reason, stopped_by);
+        }
+        self.stop_task_with_reason(job_id, reason, stopped_by)
+    }
+
+    fn stop_sync_gpu_job(
+        &self,
+        job_id: &str,
+        reason: Option<String>,
+        stopped_by: &str,
+    ) -> Result<String, String> {
+        let clean_reason = reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| format!("Stopped via {stopped_by}"));
+        let (pid, _tok_opt) = {
+            let mut store = self.inner.lock().unwrap();
+            let s = store
+                .sync_gpu_jobs
+                .get_mut(job_id)
+                .ok_or_else(|| format!("unknown sync GPU job: {job_id}"))?;
+            s.stop_requested = true;
+            s.stop_reason = Some(clean_reason.clone());
+            s.stopped_by = Some(stopped_by.to_string());
+            (s.pid, s.cancel_token.clone())
+        };
+        #[cfg(unix)]
+        if pid > 0 {
+            terminate_process_group(pid as i32);
+            thread::sleep(Duration::from_millis(120));
+            kill_process_group(pid as i32);
+        }
+        self.cv.notify_all();
+        Ok(format!(
+            "stopped {job_id} (pid {pid}, reason: {clean_reason})"
+        ))
+    }
+
+    pub(crate) fn stop_task_with_reason(
+        self: &Arc<Self>,
+        task_id: &str,
+        reason: Option<String>,
+        stopped_by: &str,
+    ) -> Result<String, String> {
+        let clean_reason = reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+
+        enum StopState {
+            AlreadyDone(String),
+            CancelledQueued,
+            KillRunning(u32),
+        }
+
+        let state = {
             let mut store = self.inner.lock().unwrap();
             let entry = store
                 .tasks
                 .get_mut(task_id)
                 .ok_or_else(|| format!("unknown task_id: {task_id}"))?;
-            if entry.status != TaskStatus::Running {
-                return Ok(format!(
-                    "task {} is already finished ({})",
-                    entry.id,
-                    entry.status.label()
-                ));
+            match entry.status {
+                TaskStatus::Exited(_) | TaskStatus::Stopped => {
+                    StopState::AlreadyDone(entry.status.label())
+                }
+                TaskStatus::Queued => {
+                    entry.stop_requested = true;
+                    entry.status = TaskStatus::Stopped;
+                    entry.finished_unix_ms = Some(now_unix_ms());
+                    if let Some(ref r) = clean_reason {
+                        entry.stop_reason = Some(r.clone());
+                    } else if entry.stop_reason.is_none() {
+                        entry.stop_reason = Some(format!("Cancelled from queue ({stopped_by})"));
+                    }
+                    entry.stopped_by = Some(stopped_by.to_string());
+                    if entry.persisted
+                        && let Some(ref dir) = self.tasks_dir
+                    {
+                        let _ = save_task_metadata(dir, entry);
+                    }
+                    let hist_opt = entry_for_history(entry);
+                    store.gpu_queue.retain(|q| q != task_id);
+                    if store.gpu_active.as_deref() == Some(task_id) {
+                        store.gpu_active = None;
+                    }
+                    if let Some(h) = hist_opt {
+                        store.push_gpu_history(h, self.tasks_dir.as_deref());
+                    }
+                    StopState::CancelledQueued
+                }
+                TaskStatus::Running => {
+                    entry.stop_requested = true;
+                    if let Some(ref r) = clean_reason {
+                        entry.stop_reason = Some(r.clone());
+                    }
+                    entry.stopped_by = Some(stopped_by.to_string());
+                    if entry.persisted
+                        && let Some(ref dir) = self.tasks_dir
+                    {
+                        let _ = save_task_metadata(dir, entry);
+                    }
+                    StopState::KillRunning(entry.pid)
+                }
             }
-            entry.stop_requested = true;
-            if entry.persisted
-                && let Some(ref dir) = self.tasks_dir
-            {
-                let _ = save_task_metadata(dir, entry);
-            }
-            (entry.pid, false)
         };
 
-        if !already_done {
-            #[cfg(unix)]
-            {
-                let pgid = pid as i32;
-                terminate_process_group(pgid);
-                let mut store = self.inner.lock().unwrap();
-                let deadline = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < deadline {
-                    if store
-                        .tasks
-                        .get(task_id)
-                        .map(|t| t.status != TaskStatus::Running)
-                        .unwrap_or(true)
-                    {
-                        break;
-                    }
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
-                    store = guard;
+        match state {
+            StopState::AlreadyDone(lbl) => {
+                Ok(format!("task {task_id} is already finished ({lbl})"))
+            }
+            StopState::CancelledQueued => {
+                self.pump_gpu_queue();
+                self.cv.notify_all();
+                match clean_reason {
+                    Some(r) => Ok(format!(
+                        "cancelled queued {task_id} (status: stopped, reason: {r})"
+                    )),
+                    None => Ok(format!("cancelled queued {task_id} (status: stopped)")),
                 }
-                if store
-                    .tasks
-                    .get(task_id)
-                    .map(|t| t.status == TaskStatus::Running)
-                    .unwrap_or(false)
-                {
-                    drop(store);
-                    kill_process_group(pgid);
-                    // Wait briefly for waiter/watcher thread to observe termination
+            }
+            StopState::KillRunning(pid) => {
+                #[cfg(unix)]
+                if pid > 0 {
+                    let pgid = pid as i32;
+                    terminate_process_group(pgid);
                     let mut store = self.inner.lock().unwrap();
-                    let kill_deadline = Instant::now() + Duration::from_millis(300);
-                    while Instant::now() < kill_deadline {
-                        if !is_pid_or_pgid_alive(pid) {
-                            if let Some(entry) = store.tasks.get_mut(task_id)
-                                && entry.status == TaskStatus::Running
-                            {
-                                entry.status = TaskStatus::Stopped;
-                                entry.finished_unix_ms = Some(now_unix_ms());
-                                if entry.persisted
-                                    && let Some(ref dir) = self.tasks_dir
-                                {
-                                    let _ = save_task_metadata(dir, entry);
-                                }
-                            }
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    while Instant::now() < deadline {
+                        if store
+                            .tasks
+                            .get(task_id)
+                            .map(|t| t.status != TaskStatus::Running)
+                            .unwrap_or(true)
+                        {
                             break;
                         }
-                        let rem = kill_deadline.saturating_duration_since(Instant::now());
+                        let rem = deadline.saturating_duration_since(Instant::now());
                         let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
                         store = guard;
                     }
+                    if store
+                        .tasks
+                        .get(task_id)
+                        .map(|t| t.status == TaskStatus::Running)
+                        .unwrap_or(false)
+                    {
+                        drop(store);
+                        kill_process_group(pgid);
+                        let mut store = self.inner.lock().unwrap();
+                        let kill_deadline = Instant::now() + Duration::from_millis(300);
+                        while Instant::now() < kill_deadline {
+                            if !is_pid_or_pgid_alive(pid) {
+                                let mut released_gpu = false;
+                                if store.gpu_active.as_deref() == Some(task_id) {
+                                    store.gpu_active = None;
+                                    released_gpu = true;
+                                }
+                                let mut hist_opt = None;
+                                if let Some(entry) = store.tasks.get_mut(task_id)
+                                    && entry.status == TaskStatus::Running
+                                {
+                                    entry.status = TaskStatus::Stopped;
+                                    entry.finished_unix_ms = Some(now_unix_ms());
+                                    if entry.persisted
+                                        && let Some(ref dir) = self.tasks_dir
+                                    {
+                                        let _ = save_task_metadata(dir, entry);
+                                    }
+                                    hist_opt = entry_for_history(entry);
+                                }
+                                if let Some(h) = hist_opt {
+                                    store.push_gpu_history(h, self.tasks_dir.as_deref());
+                                }
+                                drop(store);
+                                if released_gpu {
+                                    self.pump_gpu_queue();
+                                }
+                                break;
+                            }
+                            let rem = kill_deadline.saturating_duration_since(Instant::now());
+                            let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
+                            store = guard;
+                        }
+                    }
+                }
+
+                let store = self.inner.lock().unwrap();
+                let status_label = store
+                    .tasks
+                    .get(task_id)
+                    .map(|t| t.status.label())
+                    .unwrap_or_else(|| "stopped".to_string());
+                match clean_reason {
+                    Some(r) => Ok(format!(
+                        "stopped {task_id} (pid {pid}, status: {status_label}, reason: {r})"
+                    )),
+                    None => Ok(format!(
+                        "stopped {task_id} (pid {pid}, status: {status_label})"
+                    )),
                 }
             }
         }
-
-        let store = self.inner.lock().unwrap();
-        let status_label = store
-            .tasks
-            .get(task_id)
-            .map(|t| t.status.label())
-            .unwrap_or_else(|| "stopped".to_string());
-        Ok(format!(
-            "stopped {task_id} (pid {pid}, status: {status_label})"
-        ))
     }
 
     pub(crate) fn shutdown_all(&self) {
@@ -901,16 +1853,28 @@ impl TaskManager {
 
         let running_pids: Vec<u32> = {
             let mut store = self.inner.lock().unwrap();
+            store.gpu_queue.clear();
             let mut pids = Vec::new();
             for entry in store.tasks.values_mut() {
-                if entry.status == TaskStatus::Running {
+                if entry.status == TaskStatus::Queued {
+                    entry.status = TaskStatus::Stopped;
+                    entry.stop_reason = Some("Server shutdown".to_string());
+                    entry.finished_unix_ms = Some(now_unix_ms());
+                    if entry.persisted
+                        && let Some(ref dir) = self.tasks_dir
+                    {
+                        let _ = save_task_metadata(dir, entry);
+                    }
+                } else if entry.status == TaskStatus::Running {
                     entry.stop_requested = true;
                     if entry.persisted
                         && let Some(ref dir) = self.tasks_dir
                     {
                         let _ = save_task_metadata(dir, entry);
                     }
-                    pids.push(entry.pid);
+                    if entry.pid > 0 {
+                        pids.push(entry.pid);
+                    }
                 }
             }
             pids
@@ -929,28 +1893,266 @@ impl TaskManager {
     }
 
     fn format_list(&self) -> String {
+        let now_ms = now_unix_ms();
         let store = self.inner.lock().unwrap();
+        let mut out = String::new();
+        out.push_str(&store.format_gpu_banner(now_ms));
+        out.push('\n');
+
         if store.tasks.is_empty() {
-            return "(no background tasks)\n".to_string();
+            out.push_str("(no background tasks)\n");
+            return out;
         }
         let mut items: Vec<&TaskEntry> = store.tasks.values().collect();
         items.sort_by_key(|t| t.seq);
 
-        let mut out = String::new();
         for t in items {
             let elapsed_ms = t.elapsed_ms();
+            let gpu_tag = match t.gpu_plan {
+                Some(ref p) => {
+                    if t.status == TaskStatus::Queued {
+                        let (pos, eta) = store.estimate_wait_ahead_secs(Some(&t.id), now_ms);
+                        format!("  gpu=#{pos}(budget {}s, eta ~{eta}s)", p.budget_secs)
+                    } else {
+                        format!("  gpu={}s/{}s", elapsed_ms / 1000, p.budget_secs)
+                    }
+                }
+                None => String::new(),
+            };
+            let reason_tag = match t.stop_reason {
+                Some(ref r) => format!("  reason={:?}", truncate_log_val(r, 60)),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "{}  {:14}  pid={:<7}  {:>7}ms  cwd={}  cmd={:?}\n",
+                "{}  {:14}  pid={:<7}  {:>7}ms  cwd={}{}{}  cmd={:?}\n",
                 t.id,
                 t.status.label(),
                 t.pid,
                 elapsed_ms,
                 t.cwd,
+                gpu_tag,
+                reason_tag,
                 truncate_log_val(&t.command, 80)
             ));
         }
         out
     }
+
+    pub(crate) fn gpu_dashboard_json(&self, now_ms: u64, probe: &LiveGpuProbe) -> JsonValue {
+        let store = self.inner.lock().unwrap();
+
+        let active_json = match store.gpu_active.as_deref() {
+            None => JsonValue::Null,
+            Some(id) => {
+                if let Some(t) = store.tasks.get(id)
+                    && let Some(ref plan) = t.gpu_plan
+                {
+                    let el_ms = now_ms.saturating_sub(t.started_unix_ms);
+                    JsonValue::object(vec![
+                        ("id", JsonValue::String(t.id.clone())),
+                        ("mode", JsonValue::str("background")),
+                        ("label", JsonValue::String(plan.label.clone())),
+                        ("command", JsonValue::String(t.command.clone())),
+                        ("cwd", JsonValue::String(t.cwd.clone())),
+                        ("pid", JsonValue::int(t.pid as i64)),
+                        ("budget_secs", JsonValue::int(plan.budget_secs as i64)),
+                        ("auto_detected", JsonValue::Bool(plan.auto_detected)),
+                        ("started_unix_ms", JsonValue::int(t.started_unix_ms as i64)),
+                        ("elapsed_ms", JsonValue::int(el_ms as i64)),
+                    ])
+                } else if let Some(s) = store.sync_gpu_jobs.get(id) {
+                    let st = s.started_unix_ms.unwrap_or(now_ms);
+                    let el_ms = now_ms.saturating_sub(st);
+                    JsonValue::object(vec![
+                        ("id", JsonValue::String(s.id.clone())),
+                        ("mode", JsonValue::str("sync")),
+                        ("label", JsonValue::String(s.plan.label.clone())),
+                        ("command", JsonValue::String(s.command.clone())),
+                        ("cwd", JsonValue::String(s.cwd.clone())),
+                        ("pid", JsonValue::int(s.pid as i64)),
+                        ("budget_secs", JsonValue::int(s.plan.budget_secs as i64)),
+                        ("auto_detected", JsonValue::Bool(s.plan.auto_detected)),
+                        ("started_unix_ms", JsonValue::int(st as i64)),
+                        ("elapsed_ms", JsonValue::int(el_ms as i64)),
+                    ])
+                } else {
+                    JsonValue::Null
+                }
+            }
+        };
+
+        let mut queued_arr = Vec::new();
+        for qid in &store.gpu_queue {
+            if let Some(t) = store.tasks.get(qid)
+                && let Some(ref plan) = t.gpu_plan
+            {
+                queued_arr.push(JsonValue::object(vec![
+                    ("id", JsonValue::String(t.id.clone())),
+                    ("mode", JsonValue::str("background")),
+                    ("label", JsonValue::String(plan.label.clone())),
+                    ("command", JsonValue::String(t.command.clone())),
+                    ("cwd", JsonValue::String(t.cwd.clone())),
+                    ("budget_secs", JsonValue::int(plan.budget_secs as i64)),
+                    ("auto_detected", JsonValue::Bool(plan.auto_detected)),
+                    (
+                        "queued_elapsed_ms",
+                        JsonValue::int(now_ms.saturating_sub(t.queued_unix_ms) as i64),
+                    ),
+                ]));
+            } else if let Some(s) = store.sync_gpu_jobs.get(qid) {
+                queued_arr.push(JsonValue::object(vec![
+                    ("id", JsonValue::String(s.id.clone())),
+                    ("mode", JsonValue::str("sync")),
+                    ("label", JsonValue::String(s.plan.label.clone())),
+                    ("command", JsonValue::String(s.command.clone())),
+                    ("cwd", JsonValue::String(s.cwd.clone())),
+                    ("budget_secs", JsonValue::int(s.plan.budget_secs as i64)),
+                    ("auto_detected", JsonValue::Bool(s.plan.auto_detected)),
+                    (
+                        "queued_elapsed_ms",
+                        JsonValue::int(now_ms.saturating_sub(s.queued_unix_ms) as i64),
+                    ),
+                ]));
+            }
+        }
+
+        let active_running_ms: u64 = match store.gpu_active.as_deref() {
+            Some(id) => store
+                .tasks
+                .get(id)
+                .map(|t| now_ms.saturating_sub(t.started_unix_ms))
+                .or_else(|| {
+                    store
+                        .sync_gpu_jobs
+                        .get(id)
+                        .and_then(|s| s.started_unix_ms.map(|st| now_ms.saturating_sub(st)))
+                })
+                .unwrap_or(0),
+            None => 0,
+        };
+
+        let cutoff_1h = now_ms.saturating_sub(3600 * 1000);
+        let cutoff_24h = now_ms.saturating_sub(24 * 3600 * 1000);
+        let mut used_1h_ms = active_running_ms.min(3600 * 1000);
+        let mut used_24h_ms = active_running_ms.min(24 * 3600 * 1000);
+
+        for h in &store.gpu_history {
+            if h.actual_ms == 0 || h.finished_unix_ms < h.started_unix_ms {
+                continue;
+            }
+            if h.finished_unix_ms > cutoff_1h {
+                let overlap_start = h.started_unix_ms.max(cutoff_1h);
+                used_1h_ms =
+                    used_1h_ms.saturating_add(h.finished_unix_ms.saturating_sub(overlap_start));
+            }
+            if h.finished_unix_ms > cutoff_24h {
+                let overlap_start = h.started_unix_ms.max(cutoff_24h);
+                used_24h_ms =
+                    used_24h_ms.saturating_add(h.finished_unix_ms.saturating_sub(overlap_start));
+            }
+        }
+
+        let hist_json: Vec<JsonValue> = store.gpu_history.iter().map(|h| h.to_json()).collect();
+
+        let hw_json = JsonValue::object(vec![
+            ("available", JsonValue::Bool(probe.available)),
+            ("name", JsonValue::String(probe.name.clone())),
+            ("mem_used_mib", JsonValue::int(probe.mem_used_mib as i64)),
+            ("mem_total_mib", JsonValue::int(probe.mem_total_mib as i64)),
+            ("util_pct", JsonValue::int(probe.util_pct as i64)),
+            ("power_w", JsonValue::String(probe.power_w.clone())),
+            ("temp_c", JsonValue::int(probe.temp_c as i64)),
+        ]);
+
+        JsonValue::object(vec![
+            ("now_unix_ms", JsonValue::int(now_ms as i64)),
+            ("hw", hw_json),
+            ("active", active_json),
+            ("queued", JsonValue::Array(queued_arr)),
+            ("history", JsonValue::Array(hist_json)),
+            (
+                "used_last_1h_secs",
+                JsonValue::int((used_1h_ms / 1000) as i64),
+            ),
+            (
+                "used_last_24h_secs",
+                JsonValue::int((used_24h_ms / 1000) as i64),
+            ),
+        ])
+    }
+}
+
+fn entry_for_history(entry: &TaskEntry) -> Option<GpuHistoryEntry> {
+    let plan = entry.gpu_plan.as_ref()?;
+    let fin = entry.finished_unix_ms.unwrap_or_else(now_unix_ms);
+    let actual_ms = if entry.started_unix_ms > 0 {
+        fin.saturating_sub(entry.started_unix_ms)
+    } else {
+        0
+    };
+    let waited_ms = if entry.started_unix_ms >= entry.queued_unix_ms && entry.started_unix_ms > 0 {
+        entry.started_unix_ms - entry.queued_unix_ms
+    } else {
+        fin.saturating_sub(entry.queued_unix_ms)
+    };
+    Some(GpuHistoryEntry {
+        id: entry.id.clone(),
+        mode: "background".to_string(),
+        label: plan.label.clone(),
+        command: entry.command.clone(),
+        cwd: entry.cwd.clone(),
+        budget_secs: plan.budget_secs,
+        auto_detected: plan.auto_detected,
+        queued_unix_ms: entry.queued_unix_ms,
+        started_unix_ms: entry.started_unix_ms,
+        finished_unix_ms: fin,
+        waited_ms,
+        actual_ms,
+        status: entry.status.label(),
+        stop_reason: entry.stop_reason.clone(),
+        stopped_by: entry.stopped_by.clone(),
+    })
+}
+
+fn maybe_record_task_gpu_history(
+    store: &mut TaskStore,
+    entry: &TaskEntry,
+    tasks_dir: Option<&Path>,
+) {
+    if let Some(h) = entry_for_history(entry) {
+        store.push_gpu_history(h, tasks_dir);
+    }
+}
+
+fn save_gpu_history(dir: &Path, history: &VecDeque<GpuHistoryEntry>) -> Result<(), String> {
+    let path = dir.join("gpu_history.json");
+    let arr: Vec<JsonValue> = history.iter().map(|h| h.to_json()).collect();
+    let doc = JsonValue::object(vec![
+        ("version", JsonValue::int(1)),
+        ("entries", JsonValue::Array(arr)),
+    ]);
+    let mut raw = doc.to_json_string();
+    raw.push('\n');
+    atomic_write_private_file(&path, raw.as_bytes())
+}
+
+fn load_gpu_history(dir: &Path) -> VecDeque<GpuHistoryEntry> {
+    let path = dir.join("gpu_history.json");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return VecDeque::new();
+    };
+    let Ok(parsed) = JsonValue::parse(&raw) else {
+        return VecDeque::new();
+    };
+    let mut out = VecDeque::new();
+    if let Some(JsonValue::Array(items)) = parsed.get("entries") {
+        for item in items.iter().take(MAX_GPU_HISTORY_ENTRIES) {
+            if let Some(h) = GpuHistoryEntry::from_json(item) {
+                out.push_back(h);
+            }
+        }
+    }
+    out
 }
 
 fn save_task_metadata(dir: &Path, entry: &TaskEntry) -> Result<(), String> {
@@ -990,21 +2192,37 @@ fn spawn_restored_watcher(mgr: Arc<TaskManager>, task_id: String) {
                 continue;
             }
 
-            let mut store = mgr.inner.lock().unwrap();
-            if let Some(entry) = store.tasks.get_mut(&task_id)
-                && entry.status == TaskStatus::Running
-            {
-                entry.finished_unix_ms = Some(now_unix_ms());
-                entry.status = if entry.stop_requested || stop_req {
-                    TaskStatus::Stopped
-                } else if let Some(c) = exit_code.or_else(|| read_exit_code_file(dir, &task_id)) {
-                    TaskStatus::Exited(Some(c))
-                } else {
-                    TaskStatus::Exited(None)
-                };
-                let _ = save_task_metadata(dir, entry);
+            let need_pump = {
+                let mut store = mgr.inner.lock().unwrap();
+                let mut released_gpu = false;
+                if store.gpu_active.as_deref() == Some(task_id.as_str()) {
+                    store.gpu_active = None;
+                    released_gpu = true;
+                }
+                let mut hist_opt = None;
+                if let Some(entry) = store.tasks.get_mut(&task_id)
+                    && entry.status == TaskStatus::Running
+                {
+                    entry.finished_unix_ms = Some(now_unix_ms());
+                    entry.status = if entry.stop_requested || stop_req {
+                        TaskStatus::Stopped
+                    } else if let Some(c) = exit_code.or_else(|| read_exit_code_file(dir, &task_id))
+                    {
+                        TaskStatus::Exited(Some(c))
+                    } else {
+                        TaskStatus::Exited(None)
+                    };
+                    let _ = save_task_metadata(dir, entry);
+                    hist_opt = entry_for_history(entry);
+                }
+                if let Some(h) = hist_opt {
+                    store.push_gpu_history(h, Some(dir));
+                }
+                released_gpu
+            };
+            if need_pump {
+                mgr.pump_gpu_queue();
             }
-            drop(store);
             mgr.cv.notify_all();
             return;
         }
@@ -1045,10 +2263,39 @@ pub(crate) fn tool_run_command_background(
     let cwd_raw = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
     let cwd = resolve_command_cwd(config, cwd_raw)?;
 
-    let (task_id, pid) = tasks.spawn_task(cmd_str, &cwd, cwd_raw)?;
-    Ok(format!(
-        "started background task\ntask_id: {task_id}\npid: {pid}\ncwd: {cwd_raw}\nUse collect_task with task_id=\"{task_id}\" to retrieve output or status."
-    ))
+    let explicit_budget = args.get("gpu_budget_secs").and_then(|v| v.as_u64());
+    let explicit_label = args.get("gpu_label").and_then(|v| v.as_str());
+    let gpu_plan = resolve_gpu_job_plan(cmd_str, explicit_budget, explicit_label);
+
+    let (task_id, status, pid, queue_info) =
+        tasks.spawn_task(cmd_str, &cwd, cwd_raw, gpu_plan.clone())?;
+    let banner = tasks.gpu_banner_line();
+
+    let mut msg = String::new();
+    match (status, gpu_plan, queue_info) {
+        (TaskStatus::Queued, Some(plan), Some((pos, eta))) => {
+            msg.push_str(&format!(
+                "queued GPU background task (FIFO serialization active)\ntask_id: {task_id}\nstatus: queued(gpu)\nqueue_position: #{pos}\nestimated_wait_secs: ~{eta}\ngpu_budget_secs: {} ({})\ngpu_label: {}\ncwd: {cwd_raw}\n{banner}\nUse collect_task with task_id=\"{task_id}\" to retrieve output or status once started.",
+                plan.budget_secs,
+                if plan.auto_detected { "auto-detected" } else { "explicit" },
+                plan.label,
+            ));
+        }
+        (_, Some(plan), _) => {
+            msg.push_str(&format!(
+                "started GPU background task\ntask_id: {task_id}\npid: {pid}\ngpu_budget_secs: {} ({})\ngpu_label: {}\ncwd: {cwd_raw}\n{banner}\nUse collect_task with task_id=\"{task_id}\" to retrieve output or status.",
+                plan.budget_secs,
+                if plan.auto_detected { "auto-detected" } else { "explicit" },
+                plan.label,
+            ));
+        }
+        _ => {
+            msg.push_str(&format!(
+                "started background task\ntask_id: {task_id}\npid: {pid}\ncwd: {cwd_raw}\nUse collect_task with task_id=\"{task_id}\" to retrieve output or status."
+            ));
+        }
+    }
+    Ok(msg)
 }
 
 #[cfg(test)]
@@ -1078,10 +2325,14 @@ pub(crate) fn tool_collect_task_ctx(
     tasks.collect_with_ctx(task_id, wait_secs, stdout_offset, stderr_offset, ctx)
 }
 
-pub(crate) fn tool_stop_task(args: &JsonValue, tasks: &TaskManager) -> Result<String, String> {
+pub(crate) fn tool_stop_task(args: &JsonValue, tasks: &Arc<TaskManager>) -> Result<String, String> {
     let task_id = args
         .get("task_id")
         .and_then(|v| v.as_str())
         .ok_or("missing required argument: task_id")?;
-    tasks.stop_task(task_id)
+    let reason = args
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    tasks.stop_any_job(task_id, reason, "stop_task")
 }

@@ -135,11 +135,18 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 .get("background")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            format!(
-                "cwd={} bg={bg} cmd={:?}",
-                truncate_log_val(cwd, 80),
-                truncate_log_val(cmd, 120)
-            )
+            match args.get("gpu_budget_secs").and_then(|v| v.as_u64()) {
+                Some(b) => format!(
+                    "cwd={} bg={bg} gpu_budget={b}s cmd={:?}",
+                    truncate_log_val(cwd, 80),
+                    truncate_log_val(cmd, 120)
+                ),
+                None => format!(
+                    "cwd={} bg={bg} cmd={:?}",
+                    truncate_log_val(cwd, 80),
+                    truncate_log_val(cmd, 120)
+                ),
+            }
         }
         "collect_task" => {
             let tid = args
@@ -151,7 +158,14 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
         }
         "stop_task" => {
             let tid = args.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
-            format!("task_id={}", truncate_log_val(tid, 64))
+            match args.get("reason").and_then(|v| v.as_str()) {
+                Some(r) if !r.is_empty() => format!(
+                    "task_id={} reason={:?}",
+                    truncate_log_val(tid, 64),
+                    truncate_log_val(r, 80)
+                ),
+                _ => format!("task_id={}", truncate_log_val(tid, 64)),
+            }
         }
         _ => String::new(),
     }

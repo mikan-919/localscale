@@ -4,14 +4,17 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, MAX_CMD_OUTPUT_BYTES, MAX_READ_BYTES, WorkspaceMount};
+use crate::gpu::resolve_gpu_job_plan;
 use crate::json::JsonValue;
 use crate::mcp::{ExecContext, ToolError};
 #[cfg(unix)]
 use crate::tailscale::kill_process_group;
+use crate::tasks::TaskManager;
 
 const MAX_SYMLINK_HOPS: usize = 32;
 
@@ -691,7 +694,7 @@ pub(crate) fn tool_delete_path(args: &JsonValue, config: &Config) -> Result<Stri
 #[cfg(test)]
 pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<String, String> {
     let mut ctx = ExecContext::none();
-    match tool_run_command_ctx(args, config, &mut ctx) {
+    match tool_run_command_ctx(args, config, None, &mut ctx) {
         Ok(s) => Ok(s),
         Err(ToolError::Message(m) | ToolError::Cancelled(m)) => Err(m),
     }
@@ -700,6 +703,7 @@ pub(crate) fn tool_run_command(args: &JsonValue, config: &Config) -> Result<Stri
 pub(crate) fn tool_run_command_ctx(
     args: &JsonValue,
     config: &Config,
+    tasks: Option<&Arc<TaskManager>>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<String, ToolError> {
     if ctx.is_cancelled() {
@@ -717,6 +721,15 @@ pub(crate) fn tool_run_command_ctx(
         .and_then(|v| v.as_u64())
         .unwrap_or(config.default_timeout_secs)
         .clamp(1, config.max_timeout_secs);
+
+    let explicit_budget = args.get("gpu_budget_secs").and_then(|v| v.as_u64());
+    let explicit_label = args.get("gpu_label").and_then(|v| v.as_str());
+    let gpu_plan = resolve_gpu_job_plan(cmd_str, explicit_budget, explicit_label);
+
+    let gpu_lease = match (tasks, gpu_plan) {
+        (Some(mgr), Some(plan)) => Some(mgr.acquire_sync_gpu_slot(cmd_str, cwd_raw, plan, ctx)?),
+        _ => None,
+    };
 
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
@@ -742,6 +755,9 @@ pub(crate) fn tool_run_command_ctx(
 
     let pid = child.id();
     ctx.set_pgid(pid as i32);
+    if let Some(ref lease) = gpu_lease {
+        lease.register_pid(pid);
+    }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -756,8 +772,21 @@ pub(crate) fn tool_run_command_ctx(
 
     let timeout = Duration::from_secs(timeout_secs);
     let mut timed_out = false;
+    let mut manual_stop: Option<(String, Option<String>)> = None;
 
     let exit_code = loop {
+        if let Some(ref lease) = gpu_lease
+            && let Some(info) = lease.stop_info()
+        {
+            manual_stop = Some(info);
+            #[cfg(unix)]
+            {
+                kill_process_group(pid as i32);
+            }
+            let _ = child.kill();
+            let status = child.wait().ok();
+            break status.and_then(|s| s.code());
+        }
         if ctx.is_cancelled() {
             #[cfg(unix)]
             {
@@ -805,8 +834,31 @@ pub(crate) fn tool_run_command_ctx(
     let (stdout, stdout_trunc) = stdout_thread.join().unwrap_or_default();
     let (stderr, stderr_trunc) = stderr_thread.join().unwrap_or_default();
 
+    if manual_stop.is_none()
+        && let Some(ref lease) = gpu_lease
+    {
+        manual_stop = lease.stop_info();
+    }
+
     let elapsed_ms = start.elapsed().as_millis() as u64;
     ctx.report_progress(elapsed_ms, Some(elapsed_ms.max(1)), "completed");
+
+    let gpu_meta = if let Some(lease) = gpu_lease {
+        let status_lbl = if manual_stop.is_some() {
+            "stopped".to_string()
+        } else if timed_out {
+            "timed_out".to_string()
+        } else {
+            exit_code
+                .map(|c| format!("exited({c})"))
+                .unwrap_or_else(|| "exited(signal)".to_string())
+        };
+        let meta = (lease.job_id.clone(), lease.plan.clone(), lease.waited_ms);
+        lease.finish(status_lbl);
+        Some(meta)
+    } else {
+        None
+    };
 
     let mut report = String::new();
     report.push_str(&format!(
@@ -817,6 +869,29 @@ pub(crate) fn tool_run_command_ctx(
         timed_out,
         elapsed_ms
     ));
+    if let Some((jid, plan, waited_ms)) = gpu_meta {
+        report.push_str(&format!(
+            "gpu_job_id: {jid}\ngpu_budget_secs: {} ({})\ngpu_waited_ms: {waited_ms}\n",
+            plan.budget_secs,
+            if plan.auto_detected {
+                "auto"
+            } else {
+                "explicit"
+            },
+        ));
+    }
+    if let Some((reason, by)) = manual_stop {
+        match by.as_deref() {
+            Some(who) if !who.is_empty() => {
+                report.push_str(&format!(
+                    "stopped: true\nstop_reason: {reason} (by {who})\n"
+                ));
+            }
+            _ => {
+                report.push_str(&format!("stopped: true\nstop_reason: {reason}\n"));
+            }
+        }
+    }
     report.push_str("--- stdout ---\n");
     report.push_str(&stdout);
     if stdout_trunc {

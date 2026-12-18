@@ -16,6 +16,7 @@
 
 mod config;
 mod crypto;
+mod gpu;
 mod http;
 mod json;
 mod logging;
@@ -26,7 +27,7 @@ mod tasks;
 mod tools;
 
 use std::io::{self, BufReader};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,6 +38,7 @@ use crate::config::{
     MAX_SSE_STREAMS, SERVER_NAME, SERVER_VERSION, SecretSource, TailscaleMode, parse_args,
     print_usage,
 };
+use crate::gpu::{handle_gpu_api_status, handle_gpu_api_stop, handle_gpu_dashboard_get};
 use crate::http::{
     ConnectionSlot, HttpConn, HttpReadError, HttpRequest, SseWriter, infer_base_url,
     is_allowed_host, read_http_request_buf, write_http_close_response, write_http_response,
@@ -115,6 +117,7 @@ fn main() {
     };
 
     eprintln!("[{SERVER_NAME} v{SERVER_VERSION}] listening on http://{local_addr}/mcp");
+    eprintln!("  gpu dashboard  : http://{local_addr}/gpu");
     if let Some(ref pub_url) = config.public_url {
         eprintln!("  mcp endpoint   : {pub_url}/mcp");
     } else {
@@ -328,6 +331,7 @@ fn main() {
 }
 
 fn handle_connection(mut write_stream: TcpStream, state: &AppState) -> io::Result<()> {
+    let peer_addr = write_stream.peer_addr().ok();
     let read_stream = write_stream.try_clone()?;
     let _ = read_stream.set_read_timeout(Some(Duration::from_secs(30)));
     let write_timeout_secs = state.config.max_timeout_secs.saturating_add(30).max(60);
@@ -392,7 +396,7 @@ fn handle_connection(mut write_stream: TcpStream, state: &AppState) -> io::Resul
             writer: &mut write_stream,
             keep_alive,
         };
-        handle_single_request(&mut conn, &req, state)?;
+        handle_single_request(&mut conn, peer_addr, &req, state)?;
         if !conn.keep_alive {
             return Ok(());
         }
@@ -401,6 +405,7 @@ fn handle_connection(mut write_stream: TcpStream, state: &AppState) -> io::Resul
 
 fn handle_single_request(
     stream: &mut HttpConn<'_>,
+    peer_addr: Option<SocketAddr>,
     req: &HttpRequest,
     state: &AppState,
 ) -> io::Result<()> {
@@ -517,6 +522,51 @@ fn handle_single_request(
             );
         }
         return handle_oauth_token(stream, req, &base_url, state);
+    }
+
+    // ------------------------------------------------------------------------
+    // Single-GPU Queue & Time Budget Dashboard (/gpu, /gpu/api/status, /gpu/api/stop)
+    // ------------------------------------------------------------------------
+    if req.path == "/gpu" || req.path == "/gpu/" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_gpu_dashboard_get(stream, peer_addr, req, &base_url, state);
+    }
+
+    if req.path == "/gpu/api/status" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_gpu_api_status(stream, peer_addr, req, &base_url, state);
+    }
+
+    if req.path == "/gpu/api/stop" {
+        if req.method != "POST" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "POST, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_gpu_api_stop(stream, peer_addr, req, &base_url, state);
     }
 
     // ------------------------------------------------------------------------
@@ -2216,6 +2266,293 @@ mod tests {
         );
 
         accept_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gpu_workload_auto_detection_and_budget_inference() {
+        use crate::gpu::{looks_like_gpu_workload, resolve_gpu_job_plan};
+
+        // Galois / CUDA arena & training runners are automatically serialized
+        let p1 = resolve_gpu_job_plan(
+            "nix develop -c /tmp/galois_bi_uice_target/release/bi_uice_runner arena --preset mini-8m --secs 25",
+            None,
+            None,
+        )
+        .expect("bi_uice_runner should be auto-detected");
+        assert!(p1.auto_detected);
+        assert_eq!(p1.budget_secs, 35); // 25s + 10s startup cushion
+        assert!(p1.label.contains("bi_uice_runner"));
+
+        let p2 = resolve_gpu_job_plan(
+            "cargo build --release --features cuda --bin zbt_runner && /tmp/galois_zbt_target/release/zbt_runner arena --scale 100m",
+            None,
+            None,
+        )
+        .expect("zbt_runner should be auto-detected");
+        assert!(p2.auto_detected);
+        assert_eq!(p2.budget_secs, 300);
+
+        // Long-lived chat / studio servers and plain CPU commands must NOT block the batch GPU queue
+        assert!(!looks_like_gpu_workload(
+            "./target/release/galois waterfall-1m --chat-web --port 8082"
+        ));
+        assert!(!looks_like_gpu_workload(
+            "/tmp/galois_02_target/release/galois_02_runner studio --port 8084"
+        ));
+        assert!(!looks_like_gpu_workload(
+            "nvidia-smi --query-gpu=memory.used --format=csv"
+        ));
+        assert!(!looks_like_gpu_workload("cargo test"));
+        assert!(!looks_like_gpu_workload("git status -sb"));
+
+        // Explicit gpu_budget_secs=0 opts out even for a *_runner command
+        assert!(resolve_gpu_job_plan("/tmp/foo_runner arena --secs 60", Some(0), None).is_none());
+
+        // Explicit gpu_budget_secs>0 opts in even for an arbitrary command
+        let p_exp = resolve_gpu_job_plan("sh run_exp.sh", Some(180), Some("custom-exp")).unwrap();
+        assert!(!p_exp.auto_detected);
+        assert_eq!(p_exp.budget_secs, 180);
+        assert_eq!(p_exp.label, "custom-exp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gpu_fifo_serialization_and_dashboard_stop_reason_in_collect_task() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        let tmp = env::temp_dir().join(format!("localscale_gpu_q_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        let tasks_dir = tmp.join("tasks");
+        fs::create_dir_all(&ws).unwrap();
+        let root = fs::canonicalize(&ws).unwrap();
+
+        let mut cfg = test_config(root.clone(), true);
+        cfg.secret = "gpu_secret".to_string();
+        let (mgr, _, _) = TaskManager::new(Some(tasks_dir), true).unwrap();
+
+        // 1. Launch two overlapping GPU background jobs + one CPU job simultaneously.
+        //    Job 1 gets the GPU immediately; Job 2 must enter `queued(gpu)` without overlapping;
+        //    Job 3 (CPU) runs immediately without waiting on the GPU queue.
+        let out1 = tool_run_command_background(
+            &JsonValue::object(vec![
+                (
+                    "command",
+                    JsonValue::str("echo job1_start; sleep 0.45; echo job1_end"),
+                ),
+                ("gpu_budget_secs", JsonValue::int(60)),
+                ("gpu_label", JsonValue::str("job1-train")),
+            ]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        assert!(out1.contains("started GPU background task"), "{out1}");
+        assert!(out1.contains("task_id: task_1"), "{out1}");
+
+        let out2 = tool_run_command_background(
+            &JsonValue::object(vec![
+                (
+                    "command",
+                    JsonValue::str("echo job2_ran_after_job1; sleep 0.1"),
+                ),
+                ("gpu_budget_secs", JsonValue::int(45)),
+                ("gpu_label", JsonValue::str("job2-bench")),
+            ]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        assert!(out2.contains("status: queued(gpu)"), "{out2}");
+        assert!(out2.contains("queue_position: #1"), "{out2}");
+
+        let out3_cpu = tool_run_command_background(
+            &JsonValue::object(vec![("command", JsonValue::str("echo cpu_parallel_ok"))]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        assert!(out3_cpu.contains("started background task"), "{out3_cpu}");
+
+        let done_cpu = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_3")),
+                ("wait_secs", JsonValue::int(3)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(done_cpu.contains("cpu_parallel_ok"), "{done_cpu}");
+
+        // While task_1 is still sleeping, task_2 is still queued
+        let mid_list = tool_collect_task(&JsonValue::object(vec![]), &mgr).unwrap();
+        assert!(mid_list.contains("[GPU] active: task_1"), "{mid_list}");
+        assert!(mid_list.contains("queued(gpu)"), "{mid_list}");
+
+        // Wait for both task_1 and task_2 to finish sequentially
+        let done1 = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_1")),
+                ("wait_secs", JsonValue::int(5)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(done1.contains("status: exited(0)"), "{done1}");
+
+        let done2 = tool_collect_task(
+            &JsonValue::object(vec![
+                ("task_id", JsonValue::str("task_2")),
+                ("wait_secs", JsonValue::int(5)),
+            ]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(done2.contains("status: exited(0)"), "{done2}");
+        assert!(done2.contains("job2_ran_after_job1"), "{done2}");
+
+        // 2. Test stopping an active GPU job AND a queued GPU job from the HTTP `/gpu` dashboard
+        //    with custom stop reasons, and verify `collect_task` surfaces `stop_reason`.
+        let _long1 = tool_run_command_background(
+            &JsonValue::object(vec![
+                ("command", JsonValue::str("sleep 30")),
+                ("gpu_budget_secs", JsonValue::int(120)),
+                ("gpu_label", JsonValue::str("long-active")),
+            ]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+        let _long2 = tool_run_command_background(
+            &JsonValue::object(vec![
+                ("command", JsonValue::str("sleep 30")),
+                ("gpu_budget_secs", JsonValue::int(90)),
+                ("gpu_label", JsonValue::str("long-queued")),
+            ]),
+            &cfg,
+            &mgr,
+        )
+        .unwrap();
+
+        let state = Arc::new(AppState {
+            config: cfg,
+            oauth: Mutex::new(OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks: Arc::clone(&mgr),
+            mcp_hub: Arc::new(McpSessionHub::default()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv_handle = std::thread::spawn(move || {
+            for _ in 0..5 {
+                let (srv_stream, _) = listener.accept().unwrap();
+                let _ = super::handle_connection(srv_stream, &st_srv);
+            }
+        });
+
+        let send_http = |raw: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(raw.as_bytes()).unwrap();
+            c.flush().unwrap();
+            let mut resp = String::new();
+            c.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // Remote forwarded request without auth must be rejected with 401
+        let unauth = send_http(
+            "GET /gpu HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: close\r\n\r\n",
+        );
+        assert!(unauth.contains("HTTP/1.1 401 Unauthorized"), "{unauth}");
+
+        // Direct loopback GET /gpu succeeds without passphrase and embeds CSRF token
+        let html_resp =
+            send_http("GET /gpu HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert!(html_resp.contains("HTTP/1.1 200 OK"), "{html_resp}");
+        let csrf = html_resp
+            .lines()
+            .find_map(|l| {
+                let rest = l.trim().strip_prefix("const CSRF_TOKEN = \"")?;
+                Some(rest.trim_end_matches("\";").to_string())
+            })
+            .expect("CSRF token in /gpu HTML");
+
+        // Cancel queued task_5 first from dashboard with reason
+        let stop_q_body = JsonValue::object(vec![
+            ("task_id", JsonValue::str("task_5")),
+            (
+                "reason",
+                JsonValue::str("別スレッドの重複ジョブのため待機キャンセル"),
+            ),
+            ("csrf_token", JsonValue::String(csrf.clone())),
+        ])
+        .to_json_string();
+        let stop_q_resp = send_http(&format!(
+            "POST /gpu/api/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{stop_q_body}",
+            stop_q_body.len()
+        ));
+        assert!(stop_q_resp.contains(r#""ok":true"#), "{stop_q_resp}");
+
+        // Stop running task_4 from dashboard with reason
+        let stop_r_body = JsonValue::object(vec![
+            ("task_id", JsonValue::str("task_4")),
+            (
+                "reason",
+                JsonValue::str("時間予算超過のためダッシュボードから手動停止"),
+            ),
+            ("csrf_token", JsonValue::String(csrf)),
+        ])
+        .to_json_string();
+        let stop_r_resp = send_http(&format!(
+            "POST /gpu/api/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{stop_r_body}",
+            stop_r_body.len()
+        ));
+        assert!(stop_r_resp.contains(r#""ok":true"#), "{stop_r_resp}");
+
+        // Verify status API reflects history + reasons
+        let api_resp = send_http(
+            "GET /gpu/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(api_resp.contains("HTTP/1.1 200 OK"), "{api_resp}");
+        assert!(
+            api_resp.contains("時間予算超過のためダッシュボードから手動停止"),
+            "{api_resp}"
+        );
+
+        srv_handle.join().unwrap();
+
+        // Verify collect_task exposes the exact stop_reason to the agent!
+        let c4 = tool_collect_task(
+            &JsonValue::object(vec![("task_id", JsonValue::str("task_4"))]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(c4.contains("status: stopped"), "{c4}");
+        assert!(
+            c4.contains("stop_reason: 時間予算超過のためダッシュボードから手動停止 (by dashboard)"),
+            "{c4}"
+        );
+
+        let c5 = tool_collect_task(
+            &JsonValue::object(vec![("task_id", JsonValue::str("task_5"))]),
+            &mgr,
+        )
+        .unwrap();
+        assert!(c5.contains("status: stopped"), "{c5}");
+        assert!(
+            c5.contains("stop_reason: 別スレッドの重複ジョブのため待機キャンセル (by dashboard)"),
+            "{c5}"
+        );
+
+        mgr.shutdown_all();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
