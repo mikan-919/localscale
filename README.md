@@ -140,10 +140,13 @@ localscale --ephemeral
 | `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応、1 MiB 超ファイルのストリーミング部分読取対応） |
 | `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
 | `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / `include_hidden` / `context_lines` / バイナリ自動スキップ） |
-| `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成対応） |
-| `edit_file` | 一意一致・全置換または `edits` 配列による複数箇所アトミック編集 |
+| `outline_symbols` | ファイル・ディレクトリの高速シンボル＆行番号・`sha256` マップ抽出（Rust / CUDA / C++ / TypeScript / Python 対応、最大16パス一括指定可） |
+| `pack_context` | 複数ファイル・複数シンボルのコード本文＋ファイル先頭 `use`/`import`＋同一ファイル内の型・兄弟シグネチャ＋1-hop 呼び出し箇所を 1 RTT で高密度抽出 |
+| `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成・`expected_sha256` CAS ガード対応） |
+| `edit_file` | 一意一致・全置換・行範囲置換または `edits` 配列による複数箇所アトミック編集（`expected_sha256` CAS ガード対応） |
 | `move_path` | ワークスペース内でのファイル・ディレクトリの移動・リネーム（`overwrite` / `create_dirs` 対応） |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
+| `apply_transaction` | 複数ファイル編集および同一ファイル並列シンボル置換（`replace_symbol`）の 1 RTT 原子的適用（`verify_command` 検証・失敗時自動ロールバック・`partial_promote` による故障シンボル隔離＆部分昇格対応） |
 | `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、`--no-exec` で無効化可） |
 | `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・UTF-8 境界保護付き増分オフセット読取・省略で一覧表示） |
 | `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |

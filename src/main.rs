@@ -22,9 +22,12 @@ mod json;
 mod logging;
 mod mcp;
 mod oauth;
+mod pack;
+mod symbols;
 mod tailscale;
 mod tasks;
 mod tools;
+mod tx;
 
 use std::io::{self, BufReader};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -2743,6 +2746,513 @@ mod tests {
         assert!(brief.contains("[Workspace] mounts:"), "{brief}");
 
         mgr.shutdown_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn initialize_instructions_and_tools_list_schemas() {
+        let tmp =
+            env::temp_dir().join(format!("localscale_init_tools_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+
+        // 1. Standard read-write + exec mode
+        let cfg_rw = test_config(root.clone(), true);
+        let init_req = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(1)),
+            ("method", JsonValue::str("initialize")),
+            (
+                "params",
+                JsonValue::object(vec![("protocolVersion", JsonValue::str("2025-11-25"))]),
+            ),
+        ]);
+        let init_resp = dispatch_json_rpc_payload(&init_req, &cfg_rw, &tasks).unwrap();
+        let inst = init_resp
+            .get("result")
+            .and_then(|r| r.get("instructions"))
+            .and_then(|v| v.as_str())
+            .expect("initialize must return instructions");
+        assert!(
+            (700..=1400).contains(&inst.len()),
+            "instructions byte len out of range: {}",
+            inst.len()
+        );
+        for needle in [
+            "outline_symbols",
+            "pack_context",
+            "apply_transaction",
+            "partial_promote",
+            "gpu_budget_secs",
+            "collect_task()",
+        ] {
+            assert!(
+                inst.contains(needle),
+                "missing {needle} in instructions: {inst}"
+            );
+        }
+
+        // 2. --no-exec mode instructions
+        let cfg_noexec = test_config(root.clone(), false);
+        let init_noexec = dispatch_json_rpc_payload(&init_req, &cfg_noexec, &tasks).unwrap();
+        let inst_noexec = init_noexec
+            .get("result")
+            .and_then(|r| r.get("instructions"))
+            .and_then(|v| v.as_str())
+            .expect("initialize(--no-exec) must return instructions");
+        assert!(inst_noexec.contains("--no-exec"), "{inst_noexec}");
+
+        // 3. Read-only mode instructions
+        let mut cfg_ro = test_config(root.clone(), false);
+        cfg_ro.mounts = vec![WorkspaceMount::parse_spec(&root.to_string_lossy(), true).unwrap()];
+        let init_ro = dispatch_json_rpc_payload(&init_req, &cfg_ro, &tasks).unwrap();
+        let inst_ro = init_ro
+            .get("result")
+            .and_then(|r| r.get("instructions"))
+            .and_then(|v| v.as_str())
+            .expect("initialize(read-only) must return instructions");
+        assert!(inst_ro.contains("read-only"), "{inst_ro}");
+
+        // 4. tools/list: 14 tools with exec, 11 tools with --no-exec; verify strict non-empty inputSchema
+        let list_req = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(2)),
+            ("method", JsonValue::str("tools/list")),
+        ]);
+        for (cfg, expected_len) in [(&cfg_rw, 14usize), (&cfg_noexec, 11usize)] {
+            let list_resp = dispatch_json_rpc_payload(&list_req, cfg, &tasks).unwrap();
+            let tools = list_resp
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => Some(a),
+                    _ => None,
+                })
+                .expect("tools/list must return tools array");
+            assert_eq!(tools.len(), expected_len, "unexpected tool count");
+            for t in tools {
+                let name = t.get("name").and_then(|v| v.as_str()).unwrap();
+                let schema = t.get("inputSchema").expect("missing inputSchema");
+                assert_eq!(
+                    schema.get("type").and_then(|v| v.as_str()),
+                    Some("object"),
+                    "tool {name} inputSchema.type"
+                );
+                let props = schema
+                    .get("properties")
+                    .and_then(|v| v.as_object())
+                    .unwrap_or_else(|| panic!("tool {name} missing inputSchema.properties"));
+                assert!(
+                    !props.is_empty(),
+                    "tool {name} must not have empty properties schema"
+                );
+                assert!(
+                    matches!(schema.get("required"), Some(JsonValue::Array(_))),
+                    "tool {name} inputSchema.required"
+                );
+                assert_eq!(
+                    schema.get("additionalProperties").and_then(|v| v.as_bool()),
+                    Some(false),
+                    "tool {name} inputSchema.additionalProperties"
+                );
+            }
+            for p0 in ["outline_symbols", "pack_context", "apply_transaction"] {
+                assert!(
+                    tools
+                        .iter()
+                        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(p0)),
+                    "missing P0 tool {p0}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn polyglot_symbol_scanner_rust_lexing_cuda_ts_and_python() {
+        use crate::symbols::{
+            SourceLang, detect_source_lang, extract_symbols, find_matching_symbol,
+        };
+        use std::path::Path;
+
+        assert_eq!(detect_source_lang(Path::new("a.rs")), SourceLang::Rust);
+        assert_eq!(detect_source_lang(Path::new("k.cu")), SourceLang::CudaCpp);
+        assert_eq!(
+            detect_source_lang(Path::new("u.tsx")),
+            SourceLang::TypeScript
+        );
+        assert_eq!(detect_source_lang(Path::new("m.py")), SourceLang::Python);
+
+        // Complex Rust lexing: lifetimes vs char literals, raw strings with braces, nested block comments, attributes
+        let rust_tricky = r##"
+/* outer /* nested { fn fake_in_comment() {} } */ still comment */
+pub struct Engine<'a> {
+    tag: &'a str,
+}
+
+impl<'a> Engine<'a> {
+    #[inline]
+    pub fn quote_and_raw(&self, c: char) -> &'static str {
+        let ch = '\'';
+        let other = 'x';
+        let raw = r#"pub fn fake_inside_raw_string() {}"#;
+        fn inner_helper_ignored() {}
+        if c == ch || c == other { raw } else { "ok" }
+    }
+}
+"##;
+        let rs_syms = extract_symbols(rust_tricky, SourceLang::Rust);
+        let names: Vec<&str> = rs_syms.iter().map(|s| s.qualified_name.as_str()).collect();
+        assert!(names.contains(&"Engine"), "{names:?}");
+        assert!(names.contains(&"Engine::quote_and_raw"), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("fake") || n.contains("inner_helper")),
+            "{names:?}"
+        );
+
+        let matched = find_matching_symbol(&rs_syms, "Engine::quote_and_raw").unwrap();
+        assert!(
+            rust_tricky[matched.attr_start_byte..matched.end_byte].contains("#[inline]"),
+            "attr_start_byte must include preceding #[inline]"
+        );
+
+        let py_tricky = r#"
+class Trainer:
+    """
+    def fake_in_docstring():
+        pass
+    """
+    @staticmethod
+    def step(x: int) -> int:
+        return x + 1
+"#;
+        let py_syms = extract_symbols(py_tricky, SourceLang::Python);
+        let py_names: Vec<&str> = py_syms.iter().map(|s| s.qualified_name.as_str()).collect();
+        assert_eq!(py_names, vec!["Trainer", "Trainer::step"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_pipeline_outline_pack_and_apply_transaction_e2e() {
+        let tmp = env::temp_dir().join(format!("localscale_p0_e2e_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let rs_orig = r#"use std::fmt::Display;
+
+pub struct Params {
+    pub scale: i32,
+}
+
+pub fn alpha(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn beta(x: i32) -> i32 {
+    x * 2
+}
+
+pub fn gamma(x: i32) -> i32 {
+    x - 1
+}
+"#;
+        let main_rs = r#"mod math;
+fn main() {
+    let v = math::alpha(10) + math::beta(2) + math::gamma(5);
+    println!("{v}");
+}
+"#;
+        let cu_src = r#"template <typename T>
+__global__ void saxpy_kernel(int n, T a, const T* x, T* y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a * x[i] + y[i];
+}
+"#;
+        let ts_src = r#"export interface Config {
+    retries: number;
+}
+
+export const formatTag = (name: string): string => {
+    return `[${name}]`;
+};
+"#;
+        let py_src = r#"class Runner:
+    def run(self, value: int) -> int:
+        return value + 42
+"#;
+        fs::write(root.join("src/math.rs"), rs_orig).unwrap();
+        fs::write(root.join("src/main.rs"), main_rs).unwrap();
+        fs::write(root.join("src/kernel.cu"), cu_src).unwrap();
+        fs::write(root.join("src/util.ts"), ts_src).unwrap();
+        fs::write(root.join("src/runner.py"), py_src).unwrap();
+
+        let cfg = test_config(root.clone(), true);
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+
+        let call_tool = |id: i64, name: &str, args: JsonValue| -> (bool, String) {
+            let req = JsonValue::object(vec![
+                ("jsonrpc", JsonValue::str("2.0")),
+                ("id", JsonValue::int(id)),
+                ("method", JsonValue::str("tools/call")),
+                (
+                    "params",
+                    JsonValue::object(vec![("name", JsonValue::str(name)), ("arguments", args)]),
+                ),
+            ]);
+            let resp = dispatch_json_rpc_payload(&req, &cfg, &tasks).unwrap();
+            let res = resp.get("result").expect("expected JSON-RPC result");
+            let is_err = res
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = res
+                .get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (is_err, text)
+        };
+
+        // 1. outline_symbols across mixed-language workspace
+        let (is_err, outline) = call_tool(
+            1,
+            "outline_symbols",
+            JsonValue::object(vec![("path", JsonValue::str("src"))]),
+        );
+        assert!(!is_err, "outline_symbols failed: {outline}");
+        for sym in [
+            "alpha",
+            "beta",
+            "gamma",
+            "saxpy_kernel",
+            "formatTag",
+            "Runner::run",
+        ] {
+            assert!(outline.contains(sym), "missing symbol {sym} in:\n{outline}");
+        }
+
+        // 2. pack_context extracting multiple symbols from same file + callers + small struct inline
+        let (is_err, packed) = call_tool(
+            2,
+            "pack_context",
+            JsonValue::object(vec![
+                (
+                    "targets",
+                    JsonValue::Array(vec![
+                        JsonValue::object(vec![
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("alpha, beta")),
+                            ("note", JsonValue::str("scale constants")),
+                        ]),
+                        JsonValue::object(vec![
+                            ("path", JsonValue::str("src/kernel.cu")),
+                            ("symbol", JsonValue::str("saxpy_kernel")),
+                        ]),
+                    ]),
+                ),
+                ("include_siblings", JsonValue::Bool(true)),
+                ("include_callers", JsonValue::Bool(true)),
+            ]),
+        );
+        assert!(!is_err, "pack_context failed: {packed}");
+        assert!(
+            packed.contains("pub scale: i32"),
+            "small struct Params should be inlined:\n{packed}"
+        );
+        assert!(
+            packed.contains("pub fn gamma"),
+            "sibling gamma signature expected:\n{packed}"
+        );
+        assert!(
+            packed.contains("src/main.rs:3"),
+            "1-hop caller in main.rs expected:\n{packed}"
+        );
+        assert!(packed.contains("saxpy_kernel"), "{packed}");
+
+        // 3. apply_transaction: 3 parallel subagent replace_symbol merges on same file + real rustc check!
+        let (is_err, merge_out) = call_tool(
+            3,
+            "apply_transaction",
+            JsonValue::object(vec![
+                (
+                    "operations",
+                    JsonValue::Array(vec![
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("replace_symbol")),
+                            ("agent_id", JsonValue::str("worker_a")),
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("alpha")),
+                            (
+                                "new_code",
+                                JsonValue::str(
+                                    "pub fn alpha(x: i32) -> i32 {\n    let step = 10;\n    x + step\n}",
+                                ),
+                            ),
+                        ]),
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("replace_symbol")),
+                            ("agent_id", JsonValue::str("worker_b")),
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("gamma")),
+                            (
+                                "new_code",
+                                JsonValue::str("pub fn gamma(x: i32) -> i32 {\n    x - 5\n}"),
+                            ),
+                        ]),
+                    ]),
+                ),
+                (
+                    "verify_command",
+                    JsonValue::str(
+                        "rustc --edition 2024 --crate-type bin --emit=metadata src/main.rs -o /tmp/ls_p0_test.rmeta && rm -f /tmp/ls_p0_test.rmeta",
+                    ),
+                ),
+            ]),
+        );
+        assert!(!is_err, "parallel replace_symbol merge failed: {merge_out}");
+        let after_merge = fs::read_to_string(root.join("src/math.rs")).unwrap();
+        assert!(after_merge.contains("let step = 10;"), "{after_merge}");
+        assert!(after_merge.contains("x - 5"), "{after_merge}");
+        assert!(
+            after_merge.contains("x * 2"),
+            "untouched beta must remain intact:\n{after_merge}"
+        );
+
+        // 4. apply_transaction: verify_command failure rolls back modified AND newly created files
+        let (is_err, rb_out) = call_tool(
+            4,
+            "apply_transaction",
+            JsonValue::object(vec![
+                (
+                    "operations",
+                    JsonValue::Array(vec![
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("replace_symbol")),
+                            ("agent_id", JsonValue::str("bad_worker")),
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("beta")),
+                            (
+                                "new_code",
+                                JsonValue::str(
+                                    "pub fn beta(x: i32) -> i32 {\n    \"type_mismatch\"\n}",
+                                ),
+                            ),
+                        ]),
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("write")),
+                            ("path", JsonValue::str("src/new_helper/extra.rs")),
+                            ("content", JsonValue::str("pub fn extra() {}\n")),
+                        ]),
+                    ]),
+                ),
+                (
+                    "verify_command",
+                    JsonValue::str(
+                        "rustc --edition 2024 --crate-type bin --emit=metadata src/main.rs -o /tmp/ls_p0_rb.rmeta",
+                    ),
+                ),
+            ]),
+        );
+        assert!(is_err, "expected verify failure rollback, got ok: {rb_out}");
+        assert!(rb_out.contains("rolled_back: true"), "{rb_out}");
+        assert!(
+            rb_out.contains("bad_worker"),
+            "attribution must identify bad_worker:\n{rb_out}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/math.rs")).unwrap(),
+            after_merge,
+            "src/math.rs must be byte-identical after rollback"
+        );
+        assert!(
+            !root.join("src/new_helper").exists(),
+            "created directory and file must be removed on rollback"
+        );
+
+        // 5. apply_transaction with partial_promote=true: 2 healthy workers + 1 broken worker on same file
+        // -> rustc diagnostic pinpoints broken worker_2, quarantines it, and promotes worker_1 + worker_3!
+        let (is_err, pp_out) = call_tool(
+            5,
+            "apply_transaction",
+            JsonValue::object(vec![
+                (
+                    "operations",
+                    JsonValue::Array(vec![
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("replace_symbol")),
+                            ("agent_id", JsonValue::str("worker_1")),
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("alpha")),
+                            (
+                                "new_code",
+                                JsonValue::str("pub fn alpha(x: i32) -> i32 {\n    x + 100\n}"),
+                            ),
+                        ]),
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("replace_symbol")),
+                            ("agent_id", JsonValue::str("worker_2_broken")),
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("beta")),
+                            (
+                                "new_code",
+                                JsonValue::str(
+                                    "pub fn beta(x: i32) -> i32 {\n    undefined_symbol_xyz + 1\n}",
+                                ),
+                            ),
+                        ]),
+                        JsonValue::object(vec![
+                            ("op", JsonValue::str("replace_symbol")),
+                            ("agent_id", JsonValue::str("worker_3")),
+                            ("path", JsonValue::str("src/math.rs")),
+                            ("symbol", JsonValue::str("gamma")),
+                            (
+                                "new_code",
+                                JsonValue::str("pub fn gamma(x: i32) -> i32 {\n    x - 50\n}"),
+                            ),
+                        ]),
+                    ]),
+                ),
+                (
+                    "verify_command",
+                    JsonValue::str(
+                        "rustc --edition 2024 --error-format=json --crate-type bin --emit=metadata src/main.rs -o /tmp/ls_p0_pp.rmeta && rm -f /tmp/ls_p0_pp.rmeta",
+                    ),
+                ),
+                ("partial_promote", JsonValue::Bool(true)),
+            ]),
+        );
+        assert!(
+            !is_err,
+            "partial_promote should succeed with healthy subset: {pp_out}"
+        );
+        assert!(pp_out.contains("status: partially_promoted"), "{pp_out}");
+        assert!(pp_out.contains("worker_2_broken"), "{pp_out}");
+        let after_pp = fs::read_to_string(root.join("src/math.rs")).unwrap();
+        assert!(
+            after_pp.contains("x + 100"),
+            "worker_1 must be promoted:\n{after_pp}"
+        );
+        assert!(
+            after_pp.contains("x - 50"),
+            "worker_3 must be promoted:\n{after_pp}"
+        );
+        assert!(
+            after_pp.contains("x * 2"),
+            "broken beta must stay at original:\n{after_pp}"
+        );
+        assert!(!after_pp.contains("undefined_symbol_xyz"), "{after_pp}");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

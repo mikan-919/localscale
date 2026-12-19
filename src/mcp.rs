@@ -9,6 +9,8 @@ use crate::config::{
 use crate::crypto::random_hex;
 use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
+use crate::pack::{pack_context_tool_def, tool_pack_context_ctx};
+use crate::symbols::{outline_symbols_tool_def, tool_outline_symbols_ctx};
 #[cfg(unix)]
 use crate::tailscale::kill_process_group;
 use crate::tasks::{
@@ -19,6 +21,7 @@ use crate::tools::{
     tool_move_path, tool_read_file_outcome, tool_run_command_ctx, tool_search_text_ctx,
     tool_write_file,
 };
+use crate::tx::{apply_transaction_tool_def, tool_apply_transaction_ctx};
 
 pub(crate) const JSONRPC_ERR_CANCELLED: i64 = -32800;
 const MAX_TERMINATED_SESSIONS: usize = 256;
@@ -569,7 +572,7 @@ pub(crate) fn dispatch_json_rpc_with_hub(
     let mut ctx = ExecContext::new(cancel_arc, progress_token, Some(emit_notif));
 
     let result = match method {
-        "initialize" => Ok(handle_initialize(params)),
+        "initialize" => Ok(handle_initialize(params, config)),
         "ping" => Ok(JsonValue::object(vec![])),
         "tools/list" => Ok(handle_tools_list(config)),
         "tools/call" => handle_tools_call(params, config, tasks, &mut ctx),
@@ -606,7 +609,41 @@ pub(crate) fn json_rpc_error(id: JsonValue, code: i64, message: &str) -> JsonVal
     ])
 }
 
-pub(crate) fn handle_initialize(params: Option<&JsonValue>) -> JsonValue {
+fn build_instructions(config: &Config) -> String {
+    let all_ro = config.effective_mounts().iter().all(|m| m.read_only);
+    let base = concat!(
+        "Localscale workspace MCP server. Minimize HTTP roundtrips by batching:\n",
+        "- Explore: Call `outline_symbols` on a file or directory first to get the symbol and line-number map in 1 RTT instead of full `read_file` sweeps. ",
+        "Then call `pack_context` to fetch multiple target symbols plus sibling signatures in one call (or use `read_file` with newline-separated paths to batch up to 16 files).\n",
+        "- Edit: For multi-hunk/multi-file changes or merging parallel subagent edits, use `apply_transaction` ",
+        "(`replace_symbol`, `edit`, `replace_lines`, `write`, `delete` in `operations`; atomic rollback on failure) instead of repeated `edit_file` calls."
+    );
+    let tail = match (all_ro, config.allow_exec) {
+        (false, true) => concat!(
+            " Pass `verify_command` to run checks inside the transaction, and `partial_promote: true` to quarantine a failing symbol while promoting valid ones.\n",
+            "- Async/GPU: Run long commands or GPU jobs via `run_command(background=true, gpu_budget_secs=...)`. ",
+            "Wait and inspect output with `collect_task(task_id=..., wait_secs=..., tail_lines=...)`; call `collect_task()` with no args for a 1-shot workspace/GPU/tasks briefing.\n",
+            "- Mode: Workspace is read-write with shell execution enabled."
+        ),
+        (false, false) => concat!(
+            " Note: `verify_command` in `apply_transaction` is unavailable under `--no-exec`.\n",
+            "- Search: Use `find_files` and `search_text` for native glob/text discovery across the workspace.\n",
+            "- Mode: Workspace is read-write; shell execution is disabled (`--no-exec`). ",
+            "Do not call `run_command`, `collect_task`, or `stop_task`."
+        ),
+        (true, true) => concat!(
+            "\n- Mode: Workspace is read-only; mutations (`write_file`, `edit_file`, `move_path`, `delete_path`, `apply_transaction`) are blocked. ",
+            "Use `outline_symbols`, `pack_context`, `read_file`, `find_files`, `search_text`, and `list_dir`."
+        ),
+        (true, false) => concat!(
+            "\n- Mode: Workspace is read-only and shell execution is disabled (`--no-exec`). ",
+            "Only read/search tools (`outline_symbols`, `pack_context`, `read_file`, `find_files`, `search_text`, `list_dir`) are permitted."
+        ),
+    };
+    format!("{base}{tail}")
+}
+
+pub(crate) fn handle_initialize(params: Option<&JsonValue>, config: &Config) -> JsonValue {
     let requested = params
         .and_then(|p| p.get("protocolVersion"))
         .and_then(|v| v.as_str())
@@ -633,6 +670,10 @@ pub(crate) fn handle_initialize(params: Option<&JsonValue>) -> JsonValue {
                 ("name", JsonValue::str(SERVER_NAME)),
                 ("version", JsonValue::str(SERVER_VERSION)),
             ]),
+        ),
+        (
+            "instructions",
+            JsonValue::String(build_instructions(config)),
         ),
     ])
 }
@@ -750,6 +791,8 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             ],
             &["query"],
         ),
+        outline_symbols_tool_def(),
+        pack_context_tool_def(),
         tool_def(
             "write_file",
             "Create or overwrite a UTF-8 text file inside a writable workspace mount, with optional CAS sha256 guard against concurrent edits.",
@@ -802,6 +845,7 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             ],
             &["path"],
         ),
+        apply_transaction_tool_def(),
     ];
 
     if config.allow_exec {
@@ -1151,6 +1195,8 @@ pub(crate) fn handle_tools_call(
         "read_file" => tool_read_file_outcome(args, config).map_err(ToolError::Message),
         "find_files" => tool_find_files_ctx(args, config, ctx).map(ToolOutcome::Text),
         "search_text" => tool_search_text_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "outline_symbols" => tool_outline_symbols_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "pack_context" => tool_pack_context_ctx(args, config, ctx).map(ToolOutcome::Text),
         "write_file" => tool_write_file(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),
@@ -1163,6 +1209,9 @@ pub(crate) fn handle_tools_call(
         "delete_path" => tool_delete_path(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),
+        "apply_transaction" => {
+            tool_apply_transaction_ctx(args, config, Some(tasks), ctx).map(ToolOutcome::Text)
+        }
         "run_command" => {
             if !config.allow_exec {
                 Err(ToolError::Message(

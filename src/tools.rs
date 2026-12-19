@@ -1326,7 +1326,7 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
     false
 }
 
-fn matches_file_pattern(pattern: &str, rel_path: &str, file_name: &str) -> bool {
+pub(crate) fn matches_file_pattern(pattern: &str, rel_path: &str, file_name: &str) -> bool {
     if pattern.contains('/') {
         glob_matches(pattern, rel_path)
     } else {
@@ -1341,7 +1341,7 @@ fn should_skip_dir(name: &str, include_hidden: bool) -> bool {
     !include_hidden && name.starts_with('.')
 }
 
-fn collect_workspace_files(
+pub(crate) fn collect_workspace_files(
     base: &Path,
     dir: &Path,
     include_hidden: bool,

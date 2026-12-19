@@ -178,6 +178,56 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 _ => format!("task_id={}", truncate_log_val(tid, 64)),
             }
         }
+        "outline_symbols" => {
+            let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let pub_only = args
+                .get("public_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match args.get("glob").and_then(|v| v.as_str()) {
+                Some(g) if !g.is_empty() => format!(
+                    "path={} glob={:?} public_only={pub_only}",
+                    truncate_log_val(p, 80),
+                    truncate_log_val(g, 64)
+                ),
+                _ => format!("path={} public_only={pub_only}", truncate_log_val(p, 100)),
+            }
+        }
+        "pack_context" => {
+            let targets = match args.get("targets") {
+                Some(JsonValue::Array(a)) => a.len(),
+                _ => 0,
+            };
+            let sib = args
+                .get("include_siblings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let callers = args
+                .get("include_callers")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            format!("targets={targets} siblings={sib} callers={callers}")
+        }
+        "apply_transaction" => {
+            let ops = match args.get("operations") {
+                Some(JsonValue::Array(a)) => a.len(),
+                _ => 0,
+            };
+            let has_verify = args
+                .get("verify_command")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let partial = args
+                .get("partial_promote")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let dry = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            format!("operations={ops} verify={has_verify} partial={partial} dry_run={dry}")
+        }
         _ => String::new(),
     }
 }

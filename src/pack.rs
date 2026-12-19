@@ -1,0 +1,872 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::config::{Config, MAX_READ_BYTES};
+use crate::crypto::sha256_hex_short;
+use crate::json::JsonValue;
+use crate::mcp::{ExecContext, ToolError};
+use crate::symbols::{
+    SourceLang, SymbolSpan, detect_source_lang, extract_symbols, find_ident_token,
+    find_matching_symbol,
+};
+use crate::tools::{collect_workspace_files, resolve_config_real_path};
+
+const MAX_TARGETS: usize = 32;
+const MAX_IMPORT_LINES: usize = 40;
+const MAX_SIBLING_SIGNATURES: usize = 32;
+const MAX_INLINE_TYPE_LINES: usize = 30;
+const MAX_FALLBACK_LINES: usize = 100;
+const MAX_CALLERS_PER_SYMBOL: usize = 12;
+const MAX_CALLER_FILES_SCANNED: usize = 4_000;
+
+fn str_prop(desc: &str) -> JsonValue {
+    JsonValue::object(vec![
+        ("type", JsonValue::str("string")),
+        ("description", JsonValue::str(desc)),
+    ])
+}
+
+fn int_prop(desc: &str) -> JsonValue {
+    JsonValue::object(vec![
+        ("type", JsonValue::str("integer")),
+        ("description", JsonValue::str(desc)),
+    ])
+}
+
+fn bool_prop(desc: &str) -> JsonValue {
+    JsonValue::object(vec![
+        ("type", JsonValue::str("boolean")),
+        ("description", JsonValue::str(desc)),
+    ])
+}
+
+/// Returns the MCP JSON Schema definition for the `pack_context` tool.
+pub(crate) fn pack_context_tool_def() -> JsonValue {
+    let target_item = JsonValue::object(vec![
+        ("type", JsonValue::str("object")),
+        (
+            "properties",
+            JsonValue::object(vec![
+                ("path", str_prop("Workspace-relative file path")),
+                (
+                    "symbol",
+                    str_prop(
+                        "Symbol name to extract (supports qualified names like 'Type::method' and comma-separated multiple symbols like 'fn_a, fn_b')",
+                    ),
+                ),
+                (
+                    "start_line",
+                    int_prop(
+                        "1-based start line for line-range extraction (used when 'symbol' is omitted)",
+                    ),
+                ),
+                (
+                    "end_line",
+                    int_prop(
+                        "1-based inclusive end line for line-range extraction (used with 'start_line')",
+                    ),
+                ),
+                (
+                    "note",
+                    str_prop("Optional task note printed in the extracted section header"),
+                ),
+            ]),
+        ),
+        ("required", JsonValue::Array(vec![JsonValue::str("path")])),
+        ("additionalProperties", JsonValue::Bool(false)),
+    ]);
+
+    JsonValue::object(vec![
+        ("name", JsonValue::str("pack_context")),
+        (
+            "description",
+            JsonValue::str(
+                "Extract a high-density context packet covering 1..32 files/symbols in 1 RTT, bundling exact symbol bodies, file sha256, line numbers, deduplicated imports, sibling signatures/small types, and optional 1-hop workspace callers.",
+            ),
+        ),
+        (
+            "inputSchema",
+            JsonValue::object(vec![
+                ("type", JsonValue::str("object")),
+                (
+                    "properties",
+                    JsonValue::object(vec![
+                        (
+                            "targets",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "1 to 32 extraction targets. Targets sharing the same file are grouped and deduplicated.",
+                                    ),
+                                ),
+                                ("minItems", JsonValue::int(1)),
+                                ("maxItems", JsonValue::int(MAX_TARGETS as i64)),
+                                ("items", target_item),
+                            ]),
+                        ),
+                        (
+                            "include_imports",
+                            bool_prop(
+                                "Attach file-head import/use/#include lines (up to 40 lines) once per file (default: true)",
+                            ),
+                        ),
+                        (
+                            "include_siblings",
+                            bool_prop(
+                                "Attach sibling symbol signatures (and inline small <=30-line struct/enum definitions) once per file (default: true)",
+                            ),
+                        ),
+                        (
+                            "include_callers",
+                            bool_prop(
+                                "Search workspace for 1-hop callers/references of extracted symbols (up to 12 per symbol, default: false)",
+                            ),
+                        ),
+                        (
+                            "with_line_numbers",
+                            bool_prop(
+                                "Prefix extracted code lines with right-aligned '123 | ' line numbers (default: true)",
+                            ),
+                        ),
+                    ]),
+                ),
+                (
+                    "required",
+                    JsonValue::Array(vec![JsonValue::str("targets")]),
+                ),
+                ("additionalProperties", JsonValue::Bool(false)),
+            ]),
+        ),
+    ])
+}
+
+struct PackRequest {
+    targets: Vec<PackTarget>,
+    include_imports: bool,
+    include_siblings: bool,
+    include_callers: bool,
+    with_line_numbers: bool,
+}
+
+struct PackTarget {
+    path: String,
+    symbol: Option<String>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    note: Option<String>,
+}
+
+struct FileGroup {
+    abs_path: PathBuf,
+    display_path: String,
+    targets: Vec<PackTarget>,
+}
+
+struct AnalyzedFile {
+    content: String,
+    sha256_short: String,
+    lang: SourceLang,
+    symbols: Vec<SymbolSpan>,
+}
+
+struct ExtractedBlock {
+    header: String,
+    note: Option<String>,
+    start_line: usize,
+    end_line: usize,
+}
+
+#[derive(Clone)]
+struct CallerHit {
+    rel_path: String,
+    line_no: usize,
+    snippet: String,
+}
+
+pub(crate) fn tool_pack_context_ctx(
+    args: &JsonValue,
+    config: &Config,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    if ctx.is_cancelled() {
+        return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
+    let req = parse_request(args).map_err(ToolError::Message)?;
+
+    let mut groups: Vec<FileGroup> = Vec::new();
+    let mut group_index: BTreeMap<PathBuf, usize> = BTreeMap::new();
+
+    for target in req.targets {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
+        let resolved =
+            resolve_config_real_path(config, &target.path, true).map_err(ToolError::Message)?;
+        if !resolved.is_file() {
+            return Err(ToolError::Message(format!(
+                "target '{}' is not a regular file",
+                target.path
+            )));
+        }
+        let display_path = format_display_path(config, &resolved, &target.path);
+        let idx = match group_index.get(&resolved).copied() {
+            Some(i) => i,
+            None => {
+                let i = groups.len();
+                group_index.insert(resolved.clone(), i);
+                groups.push(FileGroup {
+                    abs_path: resolved,
+                    display_path,
+                    targets: Vec::new(),
+                });
+                i
+            }
+        };
+        groups[idx].targets.push(target);
+    }
+
+    let workspace_files = if req.include_callers {
+        Some(collect_all_mounted_files(config, ctx)?)
+    } else {
+        None
+    };
+
+    let mut out = String::new();
+    let mut caller_cache: BTreeMap<String, Vec<CallerHit>> = BTreeMap::new();
+
+    for (g_idx, group) in groups.iter().enumerate() {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
+
+        let file = read_and_analyze_file(&group.abs_path, &group.display_path)
+            .map_err(ToolError::Message)?;
+        let lines: Vec<&str> = file.content.lines().collect();
+        let total_lines = lines.len();
+
+        let mut extracted_blocks: Vec<ExtractedBlock> = Vec::new();
+        let mut extracted_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut caller_symbols: Vec<(String, usize, usize)> = Vec::new();
+        let mut needs_overview_fallback = false;
+        let mut overview_notes: Vec<String> = Vec::new();
+
+        for target in &group.targets {
+            if ctx.is_cancelled() {
+                return Err(ToolError::Cancelled(ctx.cancel_reason()));
+            }
+            if let Some(ref sym_raw) = target.symbol {
+                let queries: Vec<&str> = sym_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if queries.is_empty() {
+                    return Err(ToolError::Message(format!(
+                        "target '{}' has empty 'symbol' value",
+                        group.display_path
+                    )));
+                }
+                for query in queries {
+                    let sym = find_matching_symbol(&file.symbols, query).map_err(|e| {
+                        ToolError::Message(format!(
+                            "symbol '{query}' in '{}': {e}",
+                            group.display_path
+                        ))
+                    })?;
+                    let start = sym.start_line.max(1);
+                    let end = sym.end_line.min(total_lines.max(1)).max(start);
+                    extracted_ranges.push((start, end));
+                    caller_symbols.push((sym.qualified_name.clone(), start, end));
+                    extracted_blocks.push(ExtractedBlock {
+                        header: format!(
+                            "## {} `{}` (L{}-L{})",
+                            sym.kind, sym.qualified_name, start, end
+                        ),
+                        note: target.note.clone(),
+                        start_line: start,
+                        end_line: end,
+                    });
+                }
+            } else if let Some(start_req) = target.start_line {
+                if total_lines == 0 {
+                    return Err(ToolError::Message(format!(
+                        "file '{}' is empty; cannot extract line range starting at {start_req}",
+                        group.display_path
+                    )));
+                }
+                if start_req == 0 || start_req > total_lines {
+                    return Err(ToolError::Message(format!(
+                        "start_line {start_req} out of bounds for '{}' (1..={total_lines})",
+                        group.display_path
+                    )));
+                }
+                let end_req = target.end_line.unwrap_or(total_lines);
+                if end_req < start_req {
+                    return Err(ToolError::Message(format!(
+                        "end_line {end_req} is smaller than start_line {start_req} for '{}'",
+                        group.display_path
+                    )));
+                }
+                let end_clamped = end_req.min(total_lines);
+                extracted_ranges.push((start_req, end_clamped));
+                extracted_blocks.push(ExtractedBlock {
+                    header: format!("## lines L{start_req}-L{end_clamped}"),
+                    note: target.note.clone(),
+                    start_line: start_req,
+                    end_line: end_clamped,
+                });
+            } else {
+                needs_overview_fallback = true;
+                if let Some(ref note) = target.note {
+                    overview_notes.push(note.clone());
+                }
+            }
+        }
+
+        if g_idx > 0 {
+            push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+        }
+
+        let header = format!(
+            "# === {} (total {} lines, sha256:{}, {}) ===\n",
+            group.display_path,
+            total_lines,
+            file.sha256_short,
+            file.lang.as_label()
+        );
+        push_checked(&mut out, &header).map_err(ToolError::Message)?;
+
+        if req.include_imports {
+            let import_lines = collect_import_lines(&lines, file.lang);
+            if !import_lines.is_empty() {
+                push_checked(&mut out, "[Imports]\n").map_err(ToolError::Message)?;
+                for (line_no, text) in import_lines {
+                    let formatted = if req.with_line_numbers {
+                        format!("{line_no:>4} | {text}\n")
+                    } else {
+                        format!("{text}\n")
+                    };
+                    push_checked(&mut out, &formatted).map_err(ToolError::Message)?;
+                }
+                push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+            }
+        }
+
+        if req.include_siblings && !file.symbols.is_empty() {
+            let sibling_section = format_sibling_section(
+                &file.symbols,
+                &lines,
+                &extracted_ranges,
+                needs_overview_fallback,
+                req.with_line_numbers,
+            );
+            if !sibling_section.is_empty() {
+                push_checked(&mut out, "[Siblings / Contracts]\n").map_err(ToolError::Message)?;
+                push_checked(&mut out, &sibling_section).map_err(ToolError::Message)?;
+                push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+            }
+        }
+
+        if needs_overview_fallback {
+            push_checked(&mut out, "## file overview").map_err(ToolError::Message)?;
+            if !overview_notes.is_empty() {
+                let note_line = format!(" — {}", overview_notes.join("; "));
+                push_checked(&mut out, &note_line).map_err(ToolError::Message)?;
+            }
+            push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+
+            if !req.include_siblings && !file.symbols.is_empty() {
+                push_checked(&mut out, "[Symbols]\n").map_err(ToolError::Message)?;
+                for sym in file.symbols.iter().take(MAX_SIBLING_SIGNATURES) {
+                    let line = format!(
+                        "- {} `{}` (L{}-L{}): {}\n",
+                        sym.kind, sym.qualified_name, sym.start_line, sym.end_line, sym.signature
+                    );
+                    push_checked(&mut out, &line).map_err(ToolError::Message)?;
+                }
+                push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+            }
+
+            if total_lines > 0 {
+                let preview_end = total_lines.min(MAX_FALLBACK_LINES);
+                let label = format!("[Head L1-L{preview_end}]\n");
+                push_checked(&mut out, &label).map_err(ToolError::Message)?;
+                append_code_slice(&mut out, &lines, 1, preview_end, req.with_line_numbers)
+                    .map_err(ToolError::Message)?;
+                if preview_end < total_lines {
+                    let more = format!("... ({} more lines omitted)\n", total_lines - preview_end);
+                    push_checked(&mut out, &more).map_err(ToolError::Message)?;
+                }
+            }
+        }
+
+        for block in &extracted_blocks {
+            push_checked(&mut out, &block.header).map_err(ToolError::Message)?;
+            if let Some(ref note) = block.note {
+                let note_text = format!(" — note: {note}");
+                push_checked(&mut out, &note_text).map_err(ToolError::Message)?;
+            }
+            push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+            if total_lines > 0 {
+                append_code_slice(
+                    &mut out,
+                    &lines,
+                    block.start_line,
+                    block.end_line,
+                    req.with_line_numbers,
+                )
+                .map_err(ToolError::Message)?;
+            }
+            push_checked(&mut out, "\n").map_err(ToolError::Message)?;
+        }
+
+        if req.include_callers && !caller_symbols.is_empty() {
+            let files = workspace_files.as_deref().unwrap_or(&[]);
+            let mut seen_sym: BTreeSet<String> = BTreeSet::new();
+            let mut any_caller_header = false;
+
+            for (sym_name, def_start, def_end) in &caller_symbols {
+                let search_token = leaf_identifier(sym_name);
+                if search_token.is_empty() || !seen_sym.insert(search_token.to_string()) {
+                    continue;
+                }
+                if !any_caller_header {
+                    push_checked(&mut out, "[Callers / References]\n")
+                        .map_err(ToolError::Message)?;
+                    any_caller_header = true;
+                }
+
+                let hits = if let Some(cached) = caller_cache.get(search_token) {
+                    cached.clone()
+                } else {
+                    let found = search_callers(files, search_token, ctx)?;
+                    caller_cache.insert(search_token.to_string(), found.clone());
+                    found
+                };
+
+                let filtered: Vec<&CallerHit> = hits
+                    .iter()
+                    .filter(|h| {
+                        !(h.rel_path == group.display_path
+                            && h.line_no >= *def_start
+                            && h.line_no <= *def_end)
+                    })
+                    .take(MAX_CALLERS_PER_SYMBOL)
+                    .collect();
+
+                if filtered.is_empty() {
+                    let line = format!("- `{sym_name}`: (no external callers found)\n");
+                    push_checked(&mut out, &line).map_err(ToolError::Message)?;
+                } else {
+                    let line = format!("- `{sym_name}`:\n");
+                    push_checked(&mut out, &line).map_err(ToolError::Message)?;
+                    for hit in filtered {
+                        let entry = format!(
+                            "  - {}:{} | {}\n",
+                            hit.rel_path,
+                            hit.line_no,
+                            hit.snippet.trim()
+                        );
+                        push_checked(&mut out, &entry).map_err(ToolError::Message)?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out.trim_end_matches('\n').to_string())
+}
+
+fn parse_request(args: &JsonValue) -> Result<PackRequest, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+
+    let targets_val = obj
+        .get("targets")
+        .ok_or_else(|| "missing required argument: targets".to_string())?;
+    let targets_arr = match targets_val {
+        JsonValue::Array(arr) => arr,
+        _ => return Err("targets must be an array".to_string()),
+    };
+    if targets_arr.is_empty() {
+        return Err("targets must contain at least 1 item".to_string());
+    }
+    if targets_arr.len() > MAX_TARGETS {
+        return Err(format!(
+            "targets supports at most {MAX_TARGETS} items (got {})",
+            targets_arr.len()
+        ));
+    }
+
+    let mut targets = Vec::with_capacity(targets_arr.len());
+    for (idx, item) in targets_arr.iter().enumerate() {
+        targets.push(parse_target(item, idx)?);
+    }
+
+    let include_imports = obj
+        .get("include_imports")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let include_siblings = obj
+        .get("include_siblings")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let include_callers = obj
+        .get("include_callers")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let with_line_numbers = obj
+        .get("with_line_numbers")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+
+    Ok(PackRequest {
+        targets,
+        include_imports,
+        include_siblings,
+        include_callers,
+        with_line_numbers,
+    })
+}
+
+fn parse_target(val: &JsonValue, idx: usize) -> Result<PackTarget, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("targets[{idx}] must be an object"))?;
+
+    let path = obj
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("targets[{idx}].path must be a non-empty string"))?
+        .to_string();
+
+    let symbol = obj
+        .get("symbol")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let start_line = obj
+        .get("start_line")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n as usize);
+    let end_line = obj
+        .get("end_line")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n as usize);
+    let note = obj
+        .get("note")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if end_line.is_some() && start_line.is_none() {
+        return Err(format!("targets[{idx}].end_line requires start_line"));
+    }
+    if let (Some(s), Some(e)) = (start_line, end_line)
+        && e < s
+    {
+        return Err(format!(
+            "targets[{idx}].end_line ({e}) must be >= start_line ({s})"
+        ));
+    }
+
+    Ok(PackTarget {
+        path,
+        symbol,
+        start_line,
+        end_line,
+        note,
+    })
+}
+
+fn format_display_path(config: &Config, canon: &Path, fallback: &str) -> String {
+    if let Some(m) = config.matching_mount(canon)
+        && let Ok(rel) = canon.strip_prefix(&m.path)
+    {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if config.is_virtual_multi_root() {
+            return format!("{}/{rel_s}", m.name);
+        }
+        return rel_s;
+    }
+    fallback.replace('\\', "/")
+}
+
+fn read_and_analyze_file(abs_path: &Path, display_path: &str) -> Result<AnalyzedFile, String> {
+    let meta =
+        fs::metadata(abs_path).map_err(|e| format!("failed to stat '{display_path}': {e}"))?;
+    if meta.len() as usize > MAX_READ_BYTES * 2 {
+        return Err(format!(
+            "file '{display_path}' exceeds 2 MiB pack limit ({} bytes)",
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(abs_path).map_err(|e| format!("failed to read '{display_path}': {e}"))?;
+    let sha256_short = sha256_hex_short(&bytes);
+    let content = String::from_utf8(bytes)
+        .map_err(|e| format!("file '{display_path}' is not valid UTF-8: {e}"))?;
+    let lang = detect_source_lang(abs_path);
+    let symbols = extract_symbols(&content, lang);
+    Ok(AnalyzedFile {
+        content,
+        sha256_short,
+        lang,
+        symbols,
+    })
+}
+
+fn collect_import_lines<'a>(lines: &[&'a str], lang: SourceLang) -> Vec<(usize, &'a str)> {
+    let mut result = Vec::new();
+    let mut in_rust_use_block = false;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        if result.len() >= MAX_IMPORT_LINES {
+            break;
+        }
+        let trimmed = raw.trim();
+        let line_no = idx + 1;
+
+        if in_rust_use_block {
+            result.push((line_no, raw));
+            if trimmed.ends_with(';') {
+                in_rust_use_block = false;
+            }
+            continue;
+        }
+
+        if is_import_line(trimmed, lang) {
+            result.push((line_no, raw));
+            if matches!(lang, SourceLang::Rust) && !trimmed.ends_with(';') {
+                in_rust_use_block = true;
+            }
+        }
+    }
+
+    result
+}
+
+fn is_import_line(trimmed: &str, lang: SourceLang) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return false;
+    }
+    match lang {
+        SourceLang::Rust => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("pub(crate) use ")
+                || trimmed.starts_with("extern crate ")
+        }
+        SourceLang::Python => trimmed.starts_with("import ") || trimmed.starts_with("from "),
+        SourceLang::TypeScript => {
+            trimmed.starts_with("import ")
+                || (trimmed.starts_with("export ") && trimmed.contains(" from "))
+        }
+        SourceLang::CudaCpp => trimmed.starts_with("#include "),
+        SourceLang::Unknown => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("#include ")
+                || trimmed.starts_with("from ")
+        }
+    }
+}
+
+fn format_sibling_section(
+    symbols: &[SymbolSpan],
+    lines: &[&str],
+    extracted_ranges: &[(usize, usize)],
+    is_overview: bool,
+    with_line_numbers: bool,
+) -> String {
+    let mut out = String::new();
+    let mut emitted = 0usize;
+
+    for sym in symbols {
+        if sym.kind == "impl" {
+            continue;
+        }
+        if emitted >= MAX_SIBLING_SIGNATURES {
+            let _ = writeln!(out, "... (truncated at {MAX_SIBLING_SIGNATURES} siblings)");
+            break;
+        }
+
+        if !is_overview
+            && extracted_ranges
+                .iter()
+                .any(|&(s, e)| s <= sym.start_line && e >= sym.end_line)
+        {
+            continue;
+        }
+
+        let span_len = sym.end_line.saturating_sub(sym.start_line) + 1;
+        let is_small_type = matches!(sym.kind, "struct" | "enum" | "interface")
+            && span_len <= MAX_INLINE_TYPE_LINES
+            && sym.start_line >= 1
+            && sym.end_line <= lines.len();
+
+        if is_small_type {
+            let _ = writeln!(
+                out,
+                "- {} `{}` (L{}-L{}):",
+                sym.kind, sym.qualified_name, sym.start_line, sym.end_line
+            );
+            let width = sym.end_line.to_string().len().max(4);
+            for line_no in sym.start_line..=sym.end_line {
+                let text = lines[line_no - 1];
+                if with_line_numbers {
+                    let _ = writeln!(out, "  {line_no:>width$} | {text}");
+                } else {
+                    let _ = writeln!(out, "  {text}");
+                }
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "- {} `{}` (L{}-L{}): {}",
+                sym.kind, sym.qualified_name, sym.start_line, sym.end_line, sym.signature
+            );
+        }
+        emitted += 1;
+    }
+
+    out
+}
+
+fn append_code_slice(
+    out: &mut String,
+    lines: &[&str],
+    start_line: usize,
+    end_line: usize,
+    with_line_numbers: bool,
+) -> Result<(), String> {
+    let clamped_start = start_line.max(1);
+    let clamped_end = end_line.min(lines.len());
+    if clamped_start > clamped_end {
+        return Ok(());
+    }
+
+    let width = clamped_end.to_string().len().max(4);
+    for line_no in clamped_start..=clamped_end {
+        let text = lines[line_no - 1];
+        if with_line_numbers {
+            let line = format!("{line_no:>width$} | {text}\n");
+            push_checked(out, &line)?;
+        } else {
+            push_checked(out, text)?;
+            push_checked(out, "\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn push_checked(out: &mut String, chunk: &str) -> Result<(), String> {
+    if out.len().saturating_add(chunk.len()) > MAX_READ_BYTES {
+        return Err(format!(
+            "pack_context output exceeds {MAX_READ_BYTES} bytes; reduce targets or disable include_siblings/include_callers"
+        ));
+    }
+    out.push_str(chunk);
+    Ok(())
+}
+
+fn collect_all_mounted_files(
+    config: &Config,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Vec<(PathBuf, String)>, ToolError> {
+    let mut mounts = config.effective_mounts();
+    mounts.sort_by(|a, b| a.name.cmp(&b.name));
+    let is_virtual = config.is_virtual_multi_root();
+    let mut out = Vec::new();
+
+    for m in mounts {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
+        let rem = MAX_CALLER_FILES_SCANNED.saturating_sub(out.len());
+        if rem == 0 {
+            break;
+        }
+        let mut local = Vec::new();
+        collect_workspace_files(&m.path, &m.path, false, &mut local, rem);
+        for (rel, abs) in local {
+            let display = if is_virtual {
+                format!("{}/{rel}", m.name)
+            } else {
+                rel
+            };
+            out.push((abs, display));
+        }
+    }
+    Ok(out)
+}
+
+fn search_callers(
+    files: &[(PathBuf, String)],
+    token: &str,
+    ctx: &mut ExecContext<'_>,
+) -> Result<Vec<CallerHit>, ToolError> {
+    let mut hits = Vec::new();
+
+    for (abs_path, rel_path) in files {
+        if ctx.is_cancelled() {
+            return Err(ToolError::Cancelled(ctx.cancel_reason()));
+        }
+        if hits.len() >= MAX_CALLERS_PER_SYMBOL * 2 {
+            break;
+        }
+        let Ok(meta) = fs::metadata(abs_path) else {
+            continue;
+        };
+        if meta.len() as usize > MAX_READ_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(abs_path) else {
+            continue;
+        };
+        if bytes[..bytes.len().min(4096)].contains(&0) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if !text.contains(token) {
+            continue;
+        }
+
+        for (idx, line) in text.lines().enumerate() {
+            if find_ident_token(line, token).is_some() {
+                hits.push(CallerHit {
+                    rel_path: rel_path.clone(),
+                    line_no: idx + 1,
+                    snippet: line.to_string(),
+                });
+                if hits.len() >= MAX_CALLERS_PER_SYMBOL * 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+fn leaf_identifier(sym: &str) -> &str {
+    sym.rsplit("::")
+        .next()
+        .unwrap_or(sym)
+        .rsplit('.')
+        .next()
+        .unwrap_or(sym)
+        .trim()
+}
