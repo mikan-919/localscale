@@ -83,6 +83,22 @@ pub(crate) fn extract_symbols(source: &str, lang: SourceLang) -> Vec<SymbolSpan>
     symbols
 }
 
+fn normalize_query_selector(query: &str) -> String {
+    let trimmed = query.trim();
+    if let Some(rest) = trimmed.strip_prefix('<')
+        && let Some((inner, after)) = rest.split_once(">::")
+        && let Some((ty, tr)) = inner.split_once(" as ")
+    {
+        let ty = ty.trim();
+        let tr = tr.trim();
+        let after = after.trim();
+        if !ty.is_empty() && !tr.is_empty() && !after.is_empty() {
+            return format!("({tr} as {ty})::{}", normalize_sep(after));
+        }
+    }
+    normalize_sep(trimmed)
+}
+
 pub(crate) fn find_matching_symbol<'a>(
     symbols: &'a [SymbolSpan],
     query: &str,
@@ -91,7 +107,7 @@ pub(crate) fn find_matching_symbol<'a>(
     if trimmed.is_empty() {
         return Err("symbol query must not be empty".to_string());
     }
-    let normalized_query = normalize_sep(trimmed);
+    let normalized_query = normalize_query_selector(trimmed);
     let is_qualified_query = normalized_query.contains("::");
 
     // 1. Exact qualified_name match (prefer non-impl if ambiguous).
@@ -174,7 +190,7 @@ pub(crate) fn find_matching_symbol<'a>(
         }
     }
     suggestions.sort_by_key(|(s, score)| (*score, s.start_line));
-    suggestions.truncate(5);
+    suggestions.truncate(8);
 
     if suggestions.is_empty() {
         Err(format!("symbol '{trimmed}' not found"))
@@ -183,8 +199,8 @@ pub(crate) fn find_matching_symbol<'a>(
             .into_iter()
             .map(|(s, _)| {
                 format!(
-                    "{} (lines {}-{})",
-                    s.qualified_name, s.start_line, s.end_line
+                    "{} {} (lines {}-{})",
+                    s.kind, s.qualified_name, s.start_line, s.end_line
                 )
             })
             .collect::<Vec<_>>()
@@ -585,12 +601,34 @@ fn qualified_aliases(sym: &SymbolSpan) -> Vec<String> {
     if let Some(parent) = &sym.parent {
         aliases.push(format!("{parent}::{}", sym.name));
     }
-    if let Some(rest) = sym.qualified_name.strip_prefix('(')
+    if let Some(rest) = sym.qualified_name.strip_prefix("(inherent ")
+        && let Some((ty, method)) = rest.split_once(")::")
+    {
+        let ty = ty.trim();
+        if !ty.is_empty() && !method.is_empty() {
+            aliases.push(format!("{ty}::{method}"));
+            aliases.push(format!("{ty}::inherent::{method}"));
+            if let Some(short_ty) = ty.rsplit("::").next()
+                && short_ty != ty
+            {
+                aliases.push(format!("{short_ty}::{method}"));
+                aliases.push(format!("(inherent {short_ty})::{method}"));
+            }
+        }
+    } else if let Some(rest) = sym.qualified_name.strip_prefix('(')
         && let Some((pair, method)) = rest.split_once(")::")
         && let Some((tr, ty)) = pair.split_once(" as ")
     {
+        let tr = tr.trim();
+        let ty = ty.trim();
         aliases.push(format!("{tr}::{method}"));
         aliases.push(format!("{ty}::{method}"));
+        if let Some(short_ty) = ty.rsplit("::").next()
+            && short_ty != ty
+        {
+            aliases.push(format!("{short_ty}::{method}"));
+            aliases.push(format!("({tr} as {short_ty})::{method}"));
+        }
     }
     aliases
 }
@@ -598,6 +636,7 @@ fn qualified_aliases(sym: &SymbolSpan) -> Vec<String> {
 fn format_ambiguous(query: &str, matches: &[&SymbolSpan]) -> String {
     let items = matches
         .iter()
+        .take(8)
         .map(|s| {
             format!(
                 "{} {} (lines {}-{})",
@@ -606,7 +645,12 @@ fn format_ambiguous(query: &str, matches: &[&SymbolSpan]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("ambiguous symbol '{query}'; matches: {items}")
+    let suffix = if matches.len() > 8 {
+        format!(", ... (+{} more)", matches.len() - 8)
+    } else {
+        String::new()
+    };
+    format!("ambiguous symbol '{query}'; matches: {items}{suffix}")
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -690,6 +734,12 @@ fn skip_block_comment(bytes: &[u8], mut i: usize, nested: bool) -> usize {
 struct RustImplContext {
     target_type: String,
     trait_name: Option<String>,
+    enter_depth: usize,
+}
+
+#[derive(Clone, Debug)]
+struct RustModContext {
+    name: String,
     enter_depth: usize,
 }
 
@@ -997,6 +1047,7 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
     let mut impl_stack: Vec<RustImplContext> = Vec::new();
+    let mut mod_stack: Vec<RustModContext> = Vec::new();
     let mut pending_attr_start: Option<usize> = None;
     let mut i = 0usize;
 
@@ -1060,6 +1111,10 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
                 && brace_depth == top.enter_depth
             {
                 impl_stack.pop();
+            } else if let Some(top_mod) = mod_stack.last()
+                && brace_depth == top_mod.enter_depth
+            {
+                mod_stack.pop();
             }
             brace_depth = brace_depth.saturating_sub(1);
             pending_attr_start = None;
@@ -1067,13 +1122,19 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
             continue;
         }
 
-        let in_top = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
         let active_impl = impl_stack
             .last()
             .filter(|ctx| brace_depth == ctx.enter_depth && paren_depth == 0 && bracket_depth == 0)
             .cloned();
+        let in_mod_scope = paren_depth == 0
+            && bracket_depth == 0
+            && active_impl.is_none()
+            && (brace_depth == 0
+                || mod_stack
+                    .last()
+                    .is_some_and(|m| brace_depth == m.enter_depth));
 
-        if (in_top || active_impl.is_some()) && is_ident_start(b) {
+        if (in_mod_scope || active_impl.is_some()) && is_ident_start(b) {
             let item_start = i;
             let attr_start = pending_attr_start.unwrap_or(lines.line_start_of(item_start));
             let mut j = i;
@@ -1161,10 +1222,21 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
             }
 
             if let Some((kind, after_kw)) = matched_kw {
-                if kind == "impl" && in_top {
+                let mod_prefix = mod_stack
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+
+                if kind == "impl" && in_mod_scope {
                     let (sig_end, end_byte) = find_rust_item_end(source, after_kw);
                     let header = &source[after_kw..sig_end];
-                    let (trait_name, target_type) = parse_rust_impl_target(header);
+                    let (trait_name, raw_target_type) = parse_rust_impl_target(header);
+                    let target_type = if mod_prefix.is_empty() {
+                        raw_target_type
+                    } else {
+                        format!("{mod_prefix}::{raw_target_type}")
+                    };
                     let qn = match &trait_name {
                         Some(tr) => format!("{tr} for {target_type}"),
                         None => target_type.clone(),
@@ -1211,7 +1283,7 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
                     name_pos = skip_rust_ws_and_comments(source, next_w);
                 }
 
-                if (in_top || matches!(kind, "fn" | "const" | "type"))
+                if (in_mod_scope || matches!(kind, "fn" | "const" | "type"))
                     && let Some((name, _)) = read_ident(source, name_pos)
                 {
                     let (sig_end, end_byte) = if kind == "macro" {
@@ -1221,11 +1293,49 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
                     };
                     let signature =
                         normalize_signature(&source[item_start..sig_end], MAX_SIGNATURE_CHARS);
+
+                    if kind == "mod" && in_mod_scope && bytes.get(sig_end) == Some(&b'{') {
+                        let (parent, qualified_name) = if mod_prefix.is_empty() {
+                            (None, name.to_string())
+                        } else {
+                            (Some(mod_prefix.clone()), format!("{mod_prefix}::{name}"))
+                        };
+                        symbols.push(SymbolSpan {
+                            kind: "mod",
+                            name: name.to_string(),
+                            qualified_name,
+                            parent,
+                            signature,
+                            is_public,
+                            attr_start_byte: attr_start,
+                            item_start_byte: item_start,
+                            end_byte,
+                            start_line: lines.line_of_byte(attr_start),
+                            decl_line: lines.line_of_byte(item_start),
+                            end_line: lines.end_line_of_span(attr_start, end_byte),
+                        });
+                        trait_collision_meta.push(None);
+                        mod_stack.push(RustModContext {
+                            name: name.to_string(),
+                            enter_depth: brace_depth + 1,
+                        });
+                        brace_depth += 1;
+                        pending_attr_start = None;
+                        i = sig_end + 1;
+                        continue;
+                    }
+
                     let (parent, qualified_name, trait_opt) = if let Some(ref ctx) = active_impl {
                         (
                             Some(ctx.target_type.clone()),
                             format!("{}::{name}", ctx.target_type),
                             ctx.trait_name.clone(),
+                        )
+                    } else if !mod_prefix.is_empty() {
+                        (
+                            Some(mod_prefix.clone()),
+                            format!("{mod_prefix}::{name}"),
+                            None,
                         )
                     } else {
                         (None, name.to_string(), None)
@@ -1275,9 +1385,13 @@ fn extract_rust_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
     for (sym, trait_opt) in symbols.iter_mut().zip(trait_collision_meta) {
         if sym.kind != "impl"
             && counts.get(&sym.qualified_name).copied().unwrap_or(0) > 1
-            && let (Some(tr), Some(parent)) = (trait_opt, sym.parent.as_ref())
+            && let Some(parent) = sym.parent.as_ref()
         {
-            sym.qualified_name = format!("({tr} as {parent})::{}", sym.name);
+            if let Some(tr) = trait_opt {
+                sym.qualified_name = format!("({tr} as {parent})::{}", sym.name);
+            } else if matches!(sym.kind, "fn" | "const" | "type") {
+                sym.qualified_name = format!("(inherent {parent})::{}", sym.name);
+            }
         }
     }
 

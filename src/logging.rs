@@ -311,6 +311,15 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 truncate_log_val(scope, 80)
             )
         }
+        "code_mode" => {
+            if let Some(code) = args.get("code").and_then(JsonValue::as_str) {
+                format!("mode=code bytes={}", code.len())
+            } else if let Some(JsonValue::Array(arr)) = args.get("steps") {
+                format!("mode=steps count={}", arr.len())
+            } else {
+                "mode=unknown".to_string()
+            }
+        }
         _ => String::new(),
     }
 }

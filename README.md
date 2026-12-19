@@ -153,7 +153,8 @@ localscale --ephemeral
 | `edit_file` | 一意一致・全置換・行範囲置換または `edits` 配列による複数箇所アトミック編集（`expected_sha256` CAS ガード対応） |
 | `move_path` | ワークスペース内でのファイル・ディレクトリの移動・リネーム（`overwrite` / `create_dirs` 対応） |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
-| `apply_transaction` | 複数ファイル編集および同一ファイル並列シンボル置換（`replace_symbol`）の 1 RTT 原子的適用（`isolation: "cleanroom"` RAM/一時領域ステージング検証・ゼロ依存 Rust 用 `fast_rmeta` 高速検証・失敗時自動ロールバック・`partial_promote` 故障シンボル隔離対応） |
+| `apply_transaction` | 複数ファイル編集および同一ファイル並列シンボル置換（`replace_symbol`）の 1 RTT 原子的適用（`isolation: "cleanroom"` RAM/一時領域ステージング検証・ゼロ依存 Rust 用 `fast_rmeta` 高速検証・失敗時自動ロールバック・`partial_promote` 故障シンボル隔離・`release_lease_on_commit` 対応） |
+| `code_mode` | ゼロ依存インプロセス JS サブセット VM（`code`、`tools.<name>(args)`・`await`・ループ・フィルタ・Gas/出力上限付き）または宣言的 JSON パイプライン（`steps`、`${step_id.field}` 展開）による 1 RTT マルチツール合成（`--no-exec`・`--ro-root`・`claim_scope` 所有権ガードを100%強制し中間出力のコンテキスト汚染を防止） |
 | `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、`--no-exec` で無効化可） |
 | `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・UTF-8 境界保護付き増分オフセット読取・省略で一覧表示） |
 | `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |
@@ -180,6 +181,7 @@ localscale --ephemeral
 - `impact.rs`: 1〜2 hop シンボル影響範囲解析・編集対象チェックリスト生成（`impact_check`）
 - `git.rs`: シェル不要の読み取り専用構造化 Git インスペクタ（`git_inspect`）
 - `tx.rs`: 原子的マルチファイル／並列シンボルマージ・クリーンルーム／`fast_rmeta` 検証・部分昇格エンジン（`apply_transaction`）
+- `codemode.rs`: Gas 制限付きインプロセス JS サブセット VM・宣言的 `steps` パイプラインエンジン（`code_mode`）
 - `tools.rs`: パスサンドボックス・ファイル操作・ネイティブ検索・同期コマンド実行
 - `tasks.rs`: バックグラウンドタスク管理・差分出力バッファ・停止・シャットダウン時一括終了
 - `logging.rs`: 監査ログ・セキュリティログ・引数要約

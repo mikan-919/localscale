@@ -14,6 +14,7 @@
 //! - Authorization Code + PKCE S256 (OAuth 2.1 / RFC 7636): `GET/POST /oauth/authorize`, `POST /oauth/token`
 //! - Resource Indicators (RFC 8707) & Issuer Identification (RFC 9207)
 
+mod codemode;
 mod config;
 mod crypto;
 mod git;
@@ -2797,6 +2798,7 @@ mod tests {
         for needle in [
             "get_instructions",
             "claim_scope",
+            "code_mode",
             "outline_symbols",
             "pack_context",
             "impact_check",
@@ -2834,13 +2836,13 @@ mod tests {
             .expect("initialize(read-only) must return instructions");
         assert!(inst_ro.contains("read-only"), "{inst_ro}");
 
-        // 4. tools/list: 18 tools with exec, 15 tools with --no-exec; verify strict non-empty inputSchema
+        // 4. tools/list: 19 tools with exec, 16 tools with --no-exec; verify strict non-empty inputSchema
         let list_req = JsonValue::object(vec![
             ("jsonrpc", JsonValue::str("2.0")),
             ("id", JsonValue::int(2)),
             ("method", JsonValue::str("tools/list")),
         ]);
-        for (cfg, expected_len) in [(&cfg_rw, 18usize), (&cfg_noexec, 15usize)] {
+        for (cfg, expected_len) in [(&cfg_rw, 19usize), (&cfg_noexec, 16usize)] {
             let list_resp = dispatch_json_rpc_payload(&list_req, cfg, &tasks).unwrap();
             let tools = list_resp
                 .get("result")
@@ -2890,6 +2892,7 @@ mod tests {
             for core_tool in [
                 "get_instructions",
                 "claim_scope",
+                "code_mode",
                 "outline_symbols",
                 "pack_context",
                 "impact_check",
@@ -3775,7 +3778,7 @@ export const formatTag = (name: string): string => {
             "expected Imports classification:\n{impact}"
         );
         assert!(
-            impact.contains("[Test Callers]") && impact.contains("mod tests"),
+            impact.contains("[Test Callers]") && impact.contains("tests::test_score"),
             "expected Test Callers classification:\n{impact}"
         );
         assert!(
@@ -4306,6 +4309,314 @@ export const formatTag = (name: string): string => {
             err_strict && strict_msg.contains("--require-lease"),
             "{strict_msg}"
         );
+
+        tasks.shutdown_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn symbol_inline_mod_and_trait_inherent_disambiguation_e2e() {
+        let tmp = env::temp_dir().join(format!(
+            "localscale_sym_disambig_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let lib_rs = tmp.join("lib.rs");
+        fs::write(
+            &lib_rs,
+            concat!(
+                "pub struct Local;\n",
+                "impl Local {\n",
+                "    pub fn encode(&self) -> i32 { 1 }\n",
+                "}\n",
+                "mod inner {\n",
+                "    pub struct Remote;\n",
+                "    impl Remote {\n",
+                "        pub fn encode(&self) -> i32 { 2 }\n",
+                "    }\n",
+                "}\n",
+                "pub trait Draw {\n",
+                "    fn render(&self) -> i32;\n",
+                "}\n",
+                "pub struct Widget;\n",
+                "impl Widget {\n",
+                "    pub fn render(&self) -> i32 { 10 }\n",
+                "}\n",
+                "impl Draw for Widget {\n",
+                "    fn render(&self) -> i32 { 20 }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+        let cfg = test_config(root.clone(), true);
+
+        let rpc_call = |name: &str, args: JsonValue| -> (bool, String) {
+            let req = JsonValue::object(vec![
+                ("jsonrpc", JsonValue::str("2.0")),
+                ("id", JsonValue::int(1)),
+                ("method", JsonValue::str("tools/call")),
+                (
+                    "params",
+                    JsonValue::object(vec![("name", JsonValue::str(name)), ("arguments", args)]),
+                ),
+            ]);
+            let resp = dispatch_json_rpc_payload(&req, &cfg, &tasks).unwrap();
+            let res = resp.get("result").expect("missing tool result");
+            let is_err = res
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = res
+                .get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (is_err, text)
+        };
+
+        let (err_out, outline) = rpc_call(
+            "outline_symbols",
+            JsonValue::parse(r#"{"path":"lib.rs"}"#).unwrap(),
+        );
+        assert!(!err_out, "{outline}");
+        assert!(outline.contains("inner::Remote::encode"), "{outline}");
+        assert!(outline.contains("(inherent Widget)::render"), "{outline}");
+        assert!(outline.contains("(Draw as Widget)::render"), "{outline}");
+
+        let (err_enc, ambig_encode) = rpc_call(
+            "apply_transaction",
+            JsonValue::parse(
+                r#"{"operations":[{"op":"replace_symbol","path":"lib.rs","symbol":"encode","new_code":"pub fn encode(&self) -> i32 { 99 }"}]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            err_enc && ambig_encode.contains("ambiguous symbol"),
+            "{ambig_encode}"
+        );
+        assert!(
+            ambig_encode.contains("inner::Remote::encode"),
+            "{ambig_encode}"
+        );
+
+        let (err_ren, ambig_render) = rpc_call(
+            "apply_transaction",
+            JsonValue::parse(
+                r#"{"operations":[{"op":"replace_symbol","path":"lib.rs","symbol":"Widget::render","new_code":"fn render(&self) -> i32 { 99 }"}]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(
+            err_ren && ambig_render.contains("ambiguous symbol"),
+            "{ambig_render}"
+        );
+        assert!(
+            ambig_render.contains("(inherent Widget)::render"),
+            "{ambig_render}"
+        );
+        assert!(
+            ambig_render.contains("(Draw as Widget)::render"),
+            "{ambig_render}"
+        );
+
+        let (err_ok, tx_ok) = rpc_call(
+            "apply_transaction",
+            JsonValue::parse(
+                r#"{"operations":[
+                    {"op":"replace_symbol","path":"lib.rs","symbol":"inner::Remote::encode","new_code":"    pub fn encode(&self) -> i32 { 200 }"},
+                    {"op":"replace_symbol","path":"lib.rs","symbol":"(inherent Widget)::render","new_code":"    pub fn render(&self) -> i32 { 100 }"},
+                    {"op":"replace_symbol","path":"lib.rs","symbol":"<Widget as Draw>::render","new_code":"    fn render(&self) -> i32 { 300 }"}
+                ]}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!err_ok, "{tx_ok}");
+
+        let updated = fs::read_to_string(root.join("lib.rs")).unwrap();
+        assert!(
+            updated.contains("pub fn encode(&self) -> i32 { 1 }"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("pub fn encode(&self) -> i32 { 200 }"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("pub fn render(&self) -> i32 { 100 }"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("fn render(&self) -> i32 { 300 }"),
+            "{updated}"
+        );
+
+        tasks.shutdown_all();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn code_mode_js_sandbox_pipeline_ownership_and_no_exec_e2e() {
+        let tmp = env::temp_dir().join(format!("localscale_code_mode_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("target.txt"), "needle one\nother\nneedle two\n").unwrap();
+        fs::write(tmp.join("locked.txt"), "original\n").unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+        let cfg = test_config(root.clone(), true);
+        let cfg_noexec = test_config(root.clone(), false);
+
+        let rpc_call = |name: &str, args: JsonValue, c: &Config| -> (bool, String) {
+            let req = JsonValue::object(vec![
+                ("jsonrpc", JsonValue::str("2.0")),
+                ("id", JsonValue::int(1)),
+                ("method", JsonValue::str("tools/call")),
+                (
+                    "params",
+                    JsonValue::object(vec![("name", JsonValue::str(name)), ("arguments", args)]),
+                ),
+            ]);
+            let resp = dispatch_json_rpc_payload(&req, c, &tasks).unwrap();
+            let res = resp.get("result").expect("missing tool result");
+            let is_err = res
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = res
+                .get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (is_err, text)
+        };
+
+        // (a) 1-RTT declarative steps pipeline: claim_scope -> ${lease.lease_token} -> apply_transaction(release_lease_on_commit)
+        let (err_steps, steps_out) = rpc_call(
+            "code_mode",
+            JsonValue::parse(
+                r#"{"steps":[
+                    {"id":"lease","tool":"claim_scope","arguments":{"action":"claim","owner":"pipe-1","scopes":["target.txt"]}},
+                    {"tool":"apply_transaction","arguments":{
+                        "lease_token":"${lease.lease_token}",
+                        "release_lease_on_commit":true,
+                        "operations":[{"op":"edit","path":"target.txt","old_text":"needle one","new_text":"needle ONE"}]
+                    }}
+                ]}"#,
+            )
+            .unwrap(),
+            &cfg,
+        );
+        assert!(!err_steps, "{steps_out}");
+        assert!(
+            fs::read_to_string(root.join("target.txt"))
+                .unwrap()
+                .contains("needle ONE")
+        );
+
+        let (err_list, list_out) = rpc_call(
+            "claim_scope",
+            JsonValue::parse(r#"{"action":"list"}"#).unwrap(),
+            &cfg,
+        );
+        assert!(
+            !err_list && list_out.contains("\"active_count\":0"),
+            "{list_out}"
+        );
+
+        // (b) JS subset Code Mode: await tools.*, .split/.filter/.map, destructuring, template literals, console.log, return
+        let js_script = r#"
+            const hits = await tools.search_text({ query: "needle", path: "target.txt" });
+            const lines = hits.split("\n").filter(l => l.includes("needle")).map(l => l.trim());
+            const { active_count } = JSON.parse(await tools.claim_scope({ action: "list" }));
+            console.log(`matched=${lines.length}`);
+            return { count: lines.length, active_count };
+        "#;
+        let (err_js, js_out) = rpc_call(
+            "code_mode",
+            JsonValue::object(vec![("code", JsonValue::str(js_script))]),
+            &cfg,
+        );
+        assert!(!err_js, "{js_out}");
+        assert!(js_out.contains("matched=2"), "{js_out}");
+        assert!(js_out.contains("\"count\":2"), "{js_out}");
+        assert!(js_out.contains("\"active_count\":0"), "{js_out}");
+
+        // (c) Ownership conflict enforced inside code_mode JS
+        let (err_lock, _) = rpc_call(
+            "claim_scope",
+            JsonValue::parse(r#"{"action":"claim","owner":"holder-b","scopes":["locked.txt"]}"#)
+                .unwrap(),
+            &cfg,
+        );
+        assert!(!err_lock);
+
+        let (err_blocked, blocked_msg) = rpc_call(
+            "code_mode",
+            JsonValue::object(vec![(
+                "code",
+                JsonValue::str(
+                    r#"await tools.write_file({ path: "locked.txt", content: "unauthorized" });"#,
+                ),
+            )]),
+            &cfg,
+        );
+        assert!(
+            err_blocked && blocked_msg.contains("Ownership conflict"),
+            "{blocked_msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("locked.txt")).unwrap(),
+            "original\n"
+        );
+
+        // (d) --no-exec allows code_mode safe tools, blocks inner run_command, and gas limit stops infinite loop
+        let (err_noexec_ok, noexec_ok_out) = rpc_call(
+            "code_mode",
+            JsonValue::object(vec![(
+                "code",
+                JsonValue::str(
+                    r#"const txt = await tools.read_file({ path: "locked.txt" }); return txt.trim();"#,
+                ),
+            )]),
+            &cfg_noexec,
+        );
+        assert!(
+            !err_noexec_ok && noexec_ok_out.contains("original"),
+            "{noexec_ok_out}"
+        );
+
+        let (err_noexec_cmd, noexec_cmd_msg) = rpc_call(
+            "code_mode",
+            JsonValue::object(vec![(
+                "code",
+                JsonValue::str(r#"await tools.run_command({ command: "true" });"#),
+            )]),
+            &cfg_noexec,
+        );
+        assert!(
+            err_noexec_cmd && noexec_cmd_msg.contains("disabled by --no-exec"),
+            "{noexec_cmd_msg}"
+        );
+
+        let (err_gas, gas_msg) = rpc_call(
+            "code_mode",
+            JsonValue::object(vec![("code", JsonValue::str("while (true) {}"))]),
+            &cfg_noexec,
+        );
+        assert!(err_gas && gas_msg.contains("gas limit"), "{gas_msg}");
 
         tasks.shutdown_all();
         let _ = fs::remove_dir_all(&tmp);

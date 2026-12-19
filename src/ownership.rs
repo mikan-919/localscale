@@ -125,7 +125,17 @@ fn display_path(config: &Config, canon: &Path) -> String {
 }
 
 fn normalize_symbol_key(raw: &str) -> String {
-    raw.replace(['.', '#'], "::")
+    let trimmed = raw.trim();
+    let canonical = if let Some(rest) = trimmed.strip_prefix('<')
+        && let Some((inner, after)) = rest.split_once(">::")
+        && let Some((ty, tr)) = inner.split_once(" as ")
+    {
+        format!("({} as {})::{}", tr.trim(), ty.trim(), after.trim())
+    } else {
+        trimmed.to_string()
+    };
+    canonical
+        .replace(['.', '#'], "::")
         .split("::")
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use crate::codemode::{code_mode_tool_def, tool_code_mode_ctx};
 use crate::config::{
     Config, MAX_MCP_SESSIONS, SERVER_NAME, SERVER_VERSION, SUPPORTED_VERSIONS, now_unix,
 };
@@ -631,6 +632,7 @@ fn build_instructions(config: &Config) -> String {
     };
     let base = concat!(
         "- Explore & Git: Use `outline_symbols` first for a 1-RTT symbol/line map, then `pack_context` for target symbols + sibling signatures (or batch `read_file` with newline-separated paths). Use shell-free `git_inspect` (`brief`, `diff`, `log`, `symbol_history`, `blame`) for Git status/history.\n",
+        "- Code Mode: Use `code_mode` (`steps` or JS `code`) to compose tools and filter intermediate outputs server-side in 1 RTT.\n",
         "- Impact & Edit: Run `impact_check` before breaking signature/type edits. Batch multi-file or parallel symbol edits in `apply_transaction` (`replace_symbol`, `edit`, `replace_lines`, `write`, `delete`; atomic rollback)."
     );
     let tail = match (all_ro, config.allow_exec) {
@@ -646,11 +648,11 @@ fn build_instructions(config: &Config) -> String {
         ),
         (true, true) => concat!(
             "\n- Mode: Workspace is read-only; mutations (`write_file`, `edit_file`, `move_path`, `delete_path`, `apply_transaction`) are blocked. ",
-            "Use `get_instructions`, `claim_scope`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
+            "Use `get_instructions`, `claim_scope`, `code_mode`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
         ),
         (true, false) => concat!(
             "\n- Mode: Workspace is read-only and shell execution is disabled (`--no-exec`). ",
-            "Only `get_instructions`, `claim_scope`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
+            "Only `get_instructions`, `claim_scope`, `code_mode`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
         ),
     };
     format!(
@@ -880,6 +882,7 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
             &["path"],
         ),
         apply_transaction_tool_def(),
+        code_mode_tool_def(),
     ];
 
     if config.allow_exec {
@@ -1214,27 +1217,14 @@ pub(crate) fn tool_err(text: String) -> JsonValue {
     ])
 }
 
-pub(crate) fn handle_tools_call(
-    params: Option<&JsonValue>,
+fn dispatch_core_tool(
+    name: &str,
+    args: &JsonValue,
     config: &Config,
     tasks: &Arc<TaskManager>,
     ctx: &mut ExecContext<'_>,
-) -> Result<JsonValue, (i64, String)> {
-    if ctx.is_cancelled() {
-        return Err((JSONRPC_ERR_CANCELLED, ctx.cancel_reason()));
-    }
-    let params = params.ok_or((-32602, "missing params".to_string()))?;
-    let name = params
-        .get("name")
-        .and_then(|v| v.as_str())
-        .ok_or((-32602, "missing tool name".to_string()))?;
-    let empty_args = JsonValue::object(vec![]);
-    let args = params.get("arguments").unwrap_or(&empty_args);
-
-    let start = Instant::now();
-    let arg_summary = summarize_tool_args(name, args);
-
-    let outcome: Result<ToolOutcome, ToolError> = match name {
+) -> Result<ToolOutcome, ToolError> {
+    match name {
         "get_instructions" => tool_get_instructions(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),
@@ -1303,7 +1293,87 @@ pub(crate) fn handle_tools_call(
                     .map_err(ToolError::Message)
             }
         }
-        other => return Err((-32602, format!("unknown tool: {other}"))),
+        other => Err(ToolError::Message(format!("unknown tool: {other}"))),
+    }
+}
+
+pub(crate) fn invoke_inner_tool(
+    name: &str,
+    args: &JsonValue,
+    config: &Config,
+    tasks: &Arc<TaskManager>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    if name == "code_mode" {
+        return Err(ToolError::Message(
+            "recursive code_mode invocation is not permitted".to_string(),
+        ));
+    }
+    let start = Instant::now();
+    let arg_summary = summarize_tool_args(name, args);
+    let res = dispatch_core_tool(name, args, config, tasks, ctx);
+    let elapsed_ms = start.elapsed().as_millis();
+    match res {
+        Ok(ToolOutcome::Text(s)) => {
+            audit_log(&format!(
+                "inner_tool={name} status=ok elapsed={elapsed_ms}ms {arg_summary}"
+            ));
+            Ok(s)
+        }
+        Ok(ToolOutcome::Image {
+            text, mime_type, ..
+        }) => {
+            audit_log(&format!(
+                "inner_tool={name} status=ok elapsed={elapsed_ms}ms {arg_summary}"
+            ));
+            Ok(format!("{text} [image:{mime_type} omitted in code_mode]"))
+        }
+        Err(ToolError::Message(msg)) => {
+            audit_log(&format!(
+                "inner_tool={name} status=err elapsed={elapsed_ms}ms {arg_summary} err={:?}",
+                truncate_log_val(&msg, 120)
+            ));
+            Err(ToolError::Message(msg))
+        }
+        Err(ToolError::Cancelled(reason)) => {
+            audit_log(&format!(
+                "inner_tool={name} status=cancelled elapsed={elapsed_ms}ms {arg_summary} reason={:?}",
+                truncate_log_val(&reason, 120)
+            ));
+            Err(ToolError::Cancelled(reason))
+        }
+    }
+}
+
+pub(crate) fn handle_tools_call(
+    params: Option<&JsonValue>,
+    config: &Config,
+    tasks: &Arc<TaskManager>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<JsonValue, (i64, String)> {
+    if ctx.is_cancelled() {
+        return Err((JSONRPC_ERR_CANCELLED, ctx.cancel_reason()));
+    }
+    let params = params.ok_or((-32602, "missing params".to_string()))?;
+    let name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or((-32602, "missing tool name".to_string()))?;
+    let empty_args = JsonValue::object(vec![]);
+    let args = params.get("arguments").unwrap_or(&empty_args);
+
+    let start = Instant::now();
+    let arg_summary = summarize_tool_args(name, args);
+
+    let outcome: Result<ToolOutcome, ToolError> = if name == "code_mode" {
+        tool_code_mode_ctx(args, config, tasks, ctx).map(ToolOutcome::Text)
+    } else {
+        match dispatch_core_tool(name, args, config, tasks, ctx) {
+            Err(ToolError::Message(ref msg)) if msg == &format!("unknown tool: {name}") => {
+                return Err((-32602, format!("unknown tool: {name}")));
+            }
+            other => other,
+        }
     };
 
     let elapsed_ms = start.elapsed().as_millis();
