@@ -157,6 +157,64 @@ pub(crate) fn pack_context_tool_def() -> JsonValue {
                                 "Prefix extracted code lines with right-aligned '123 | ' line numbers (default: true)",
                             ),
                         ),
+                        (
+                            "include_draft",
+                            bool_prop(
+                                "Append Prefix-Cache-Safe Epistemic Push-MTP verified continuations and quarantine identifier guards at the tail of the packet (default: true)",
+                            ),
+                        ),
+                        (
+                            "draft_prefix",
+                            str_prop(
+                                "Optional code prefix for Epistemic Push-MTP / Tree Grafting (can be used standalone when `targets` and `target_specs` are omitted)",
+                            ),
+                        ),
+                        (
+                            "draft_instruction",
+                            str_prop(
+                                "Optional edit instruction checked by the G4 Override-Intent safety gate (auto-bypasses corpus push on breaking redesigns)",
+                            ),
+                        ),
+                        (
+                            "draft_max_tokens",
+                            int_prop(
+                                "Maximum continuation tokens for Epistemic Push-MTP balanced closure (default: 48)",
+                            ),
+                        ),
+                        (
+                            "mtp_branches",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional 1..8 MTP lookahead branch specs ('<piece1,piece2:score>') for Healed Lookahead Tree Grafting (<= 128 nodes + 128-bit causal masks)",
+                                    ),
+                                ),
+                                (
+                                    "items",
+                                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "include_dfa_mask",
+                            bool_prop(
+                                "Include 25,000-byte (200,000-token) quarantine bitmask summary for active forbidden/superseded identifiers (default: false)",
+                            ),
+                        ),
+                        (
+                            "bvocab_path",
+                            str_prop(
+                                "Optional workspace-relative `.bvocab` binary vocabulary table for decoder token-ID bridging",
+                            ),
+                        ),
+                        (
+                            "draft_json",
+                            bool_prop(
+                                "Return structured JSON when running standalone Push-MTP draft/graft/dfa-mask queries (default: false)",
+                            ),
+                        ),
                     ]),
                 ),
                 ("required", JsonValue::Array(vec![])),
@@ -173,6 +231,22 @@ struct PackRequest {
     include_callers: bool,
     with_line_numbers: bool,
     budget_tokens: Option<usize>,
+    include_draft: bool,
+    draft_prefix: Option<String>,
+    draft_instruction: Option<String>,
+    draft_max_tokens: usize,
+    mtp_branches: Vec<String>,
+    include_dfa_mask: bool,
+    bvocab_path: Option<String>,
+    draft_json: bool,
+}
+
+struct DraftProbe {
+    label: String,
+    prefix: String,
+    note: Option<String>,
+    exclude_path: String,
+    exclude_sym: String,
 }
 
 struct PackTarget {
@@ -219,12 +293,15 @@ pub(crate) fn tool_pack_context_ctx(
     if ctx.is_cancelled() {
         return Err(ToolError::Cancelled(ctx.cancel_reason()));
     }
-    let req = parse_request(args).map_err(ToolError::Message)?;
+    let mut req = parse_request(args).map_err(ToolError::Message)?;
+    if req.targets.is_empty() {
+        return execute_standalone_mtp(&req, config, ctx);
+    }
 
     let mut groups: Vec<FileGroup> = Vec::new();
     let mut group_index: BTreeMap<PathBuf, usize> = BTreeMap::new();
 
-    for target in req.targets {
+    for target in std::mem::take(&mut req.targets) {
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled(ctx.cancel_reason()));
         }
@@ -253,7 +330,7 @@ pub(crate) fn tool_pack_context_ctx(
         groups[idx].targets.push(target);
     }
 
-    let workspace_files = if req.include_callers {
+    let workspace_files = if req.include_callers || req.include_draft {
         Some(collect_all_mounted_files(config, ctx)?)
     } else {
         None
@@ -261,6 +338,7 @@ pub(crate) fn tool_pack_context_ctx(
 
     let mut out = String::new();
     let mut caller_cache: BTreeMap<String, Vec<CallerHit>> = BTreeMap::new();
+    let mut draft_probes: Vec<DraftProbe> = Vec::new();
 
     for (g_idx, group) in groups.iter().enumerate() {
         if ctx.is_cancelled() {
@@ -320,6 +398,20 @@ pub(crate) fn tool_pack_context_ctx(
                     };
                     extracted_ranges.push((start, end));
                     caller_symbols.push((sym.qualified_name.clone(), start, end));
+                    if req.include_draft
+                        && let Some(probe_prefix) = derive_symbol_draft_prefix(&sym.signature)
+                    {
+                        draft_probes.push(DraftProbe {
+                            label: format!("{}::{}", group.display_path, sym.qualified_name),
+                            prefix: probe_prefix,
+                            note: target
+                                .note
+                                .clone()
+                                .or_else(|| req.draft_instruction.clone()),
+                            exclude_path: group.display_path.clone(),
+                            exclude_sym: sym.qualified_name.clone(),
+                        });
+                    }
                     extracted_blocks.push(ExtractedBlock {
                         header: format!(
                             "## {} `{}` (L{}-L{}, sym_sha256:{sym_sha})",
@@ -530,6 +622,28 @@ pub(crate) fn tool_pack_context_ctx(
         }
     }
 
+    if req.include_draft {
+        let tail_section = build_pack_mtp_tail(
+            &req,
+            config,
+            workspace_files.as_deref().unwrap_or(&[]),
+            &draft_probes,
+        )?;
+        if !tail_section.is_empty()
+            && out
+                .len()
+                .saturating_add(tail_section.len())
+                .saturating_add(2)
+                <= MAX_READ_BYTES
+        {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+            out.push_str(&tail_section);
+        }
+    }
+
     let mut final_out = out.trim_end_matches('\n').to_string();
     if let Some(budget) = req.budget_tokens
         && crate::index::estimate_tokens(&final_out) > budget
@@ -578,7 +692,61 @@ fn parse_request(args: &JsonValue) -> Result<PackRequest, String> {
             });
         }
     }
-    if targets.is_empty() {
+    let include_draft = obj
+        .get("include_draft")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let draft_prefix = obj
+        .get("draft_prefix")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let draft_instruction = obj
+        .get("draft_instruction")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let draft_max_tokens = obj
+        .get("draft_max_tokens")
+        .and_then(JsonValue::as_u64)
+        .map(|n| (n as usize).clamp(1, 256))
+        .unwrap_or(48);
+    let mut mtp_branches = Vec::new();
+    if let Some(branches_val) = obj
+        .get("mtp_branches")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
+        let arr = match branches_val {
+            JsonValue::Array(a) => a,
+            _ => return Err("mtp_branches must be an array of strings".to_string()),
+        };
+        for (idx, b) in arr.iter().enumerate() {
+            let s = b
+                .as_str()
+                .ok_or_else(|| format!("mtp_branches[{idx}] must be a string"))?;
+            if !s.trim().is_empty() {
+                mtp_branches.push(s.trim().to_string());
+            }
+        }
+    }
+    let include_dfa_mask = obj
+        .get("include_dfa_mask")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let bvocab_path = obj
+        .get("bvocab_path")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let draft_json = obj
+        .get("draft_json")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let has_standalone_mtp = draft_prefix.is_some() || !mtp_branches.is_empty() || include_dfa_mask;
+    if targets.is_empty() && !has_standalone_mtp {
         return Err(
             "pack_context requires at least 1 entry in `targets` or `target_specs`".to_string(),
         );
@@ -620,6 +788,14 @@ fn parse_request(args: &JsonValue) -> Result<PackRequest, String> {
         include_callers,
         with_line_numbers,
         budget_tokens,
+        include_draft,
+        draft_prefix,
+        draft_instruction,
+        draft_max_tokens,
+        mtp_branches,
+        include_dfa_mask,
+        bvocab_path,
+        draft_json,
     })
 }
 
@@ -963,4 +1139,318 @@ fn leaf_identifier(sym: &str) -> &str {
         .next()
         .unwrap_or(sym)
         .trim()
+}
+
+fn derive_symbol_draft_prefix(signature: &str) -> Option<String> {
+    let trimmed = signature.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(arrow_pos) = trimmed.find("->") {
+        let up_to_arrow = &trimmed[..arrow_pos + 2];
+        return Some(format!("{up_to_arrow} "));
+    }
+    if let Some(paren_pos) = trimmed.find('(') {
+        return Some(trimmed[..=paren_pos].to_string());
+    }
+    None
+}
+
+fn resolve_vocab_bridge(
+    config: &Config,
+    bvocab_path: Option<&str>,
+    mtp_idx: &crate::mtp::MtpSuffixIndex,
+) -> Result<crate::mtp_graft::VocabBridge, ToolError> {
+    if let Some(raw_p) = bvocab_path {
+        let resolved = resolve_config_real_path(config, raw_p, true).map_err(ToolError::Message)?;
+        let bytes = fs::read(&resolved)
+            .map_err(|e| ToolError::Message(format!("failed to read bvocab '{raw_p}': {e}")))?;
+        let table =
+            crate::mtp_graft::BvocabTable::from_bytes(&bytes).map_err(ToolError::Message)?;
+        Ok(crate::mtp_graft::VocabBridge::from_bvocab(table))
+    } else {
+        Ok(crate::mtp_graft::VocabBridge::from_dynamic_map(
+            mtp_idx.tokenizer().piece_id_map(),
+        ))
+    }
+}
+
+fn collect_forbidden_token_ids(
+    bridge: &crate::mtp_graft::VocabBridge,
+    forbidden_identifiers: &[String],
+) -> Vec<u32> {
+    let mut ids = BTreeSet::new();
+    for ident in forbidden_identifiers {
+        let mapped = bridge.map_piece_to_decoder_ids(ident);
+        if mapped.len() == 1 {
+            ids.insert(mapped[0]);
+        } else {
+            let mut subs = Vec::new();
+            crate::mtp::split_identifier_subwords(ident, &mut subs);
+            if subs.len() == 1 {
+                for id in mapped {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn build_pack_mtp_tail(
+    req: &PackRequest,
+    config: &Config,
+    files: &[(PathBuf, String)],
+    probes: &[DraftProbe],
+) -> Result<String, ToolError> {
+    let idx_pairs: Vec<(String, PathBuf)> = files
+        .iter()
+        .map(|(abs, rel)| (rel.clone(), abs.clone()))
+        .collect();
+    if idx_pairs.is_empty() {
+        return Ok(String::new());
+    }
+    let mtp_idx =
+        crate::mtp::load_or_build_mtp_index(&config.root, config.state_dir.as_deref(), &idx_pairs);
+
+    let global_override = req
+        .draft_instruction
+        .as_deref()
+        .is_some_and(crate::mtp::has_override_intent);
+    let all_probes_override = !probes.is_empty()
+        && probes.iter().all(|p| {
+            p.note
+                .as_deref()
+                .is_some_and(crate::mtp::has_override_intent)
+        });
+    if global_override || all_probes_override {
+        return Ok(String::new());
+    }
+
+    let mut pushed = Vec::new();
+    if let Some(ref explicit_prefix) = req.draft_prefix {
+        let disp = crate::mtp::evaluate_epistemic_push_mtp(
+            &mtp_idx,
+            &config.root,
+            config.state_dir.as_deref(),
+            explicit_prefix,
+            req.draft_instruction.as_deref(),
+            None,
+            crate::mtp::DEFAULT_MIN_PUSH_LCB_Q16,
+            req.draft_max_tokens,
+        );
+        if let crate::mtp::PushDisposition::Pushed(cand) = disp {
+            pushed.push((explicit_prefix.clone(), cand));
+        }
+    }
+
+    for probe in probes {
+        let disp = crate::mtp::evaluate_epistemic_push_mtp(
+            &mtp_idx,
+            &config.root,
+            config.state_dir.as_deref(),
+            &probe.prefix,
+            probe.note.as_deref(),
+            Some((
+                probe.exclude_path.as_str(),
+                Some(probe.exclude_sym.as_str()),
+            )),
+            crate::mtp::DEFAULT_MIN_PUSH_LCB_Q16,
+            req.draft_max_tokens,
+        );
+        if let crate::mtp::PushDisposition::Pushed(cand) = disp {
+            pushed.push((probe.label.clone(), cand));
+        }
+    }
+
+    let active_ids = mtp_idx.active_identifiers(&config.root, config.state_dir.as_deref());
+    let forbidden = crate::mtp::active_forbidden_identifiers(
+        &config.root,
+        config.state_dir.as_deref(),
+        &active_ids,
+    );
+
+    let mut tail = crate::mtp::format_push_mtp_tail_block(&pushed, &forbidden);
+    if req.include_dfa_mask {
+        let bridge = resolve_vocab_bridge(config, req.bvocab_path.as_deref(), &mtp_idx)?;
+        let forbidden_tids = collect_forbidden_token_ids(&bridge, &forbidden);
+        let vocab_sz = bridge.vocab_len().max(1);
+        let mask = crate::mtp_graft::compile_quarantine_bitmask(vocab_sz, false, &forbidden_tids);
+        let mask_json = crate::mtp_graft::format_bitmask_json(&mask, &forbidden).to_json_string();
+        if !tail.is_empty() && !tail.ends_with('\n') {
+            tail.push('\n');
+        }
+        tail.push_str(&format!(
+            "=== [Epistemic Contract Bitmask DFA] ===\n{mask_json}\n"
+        ));
+    }
+    Ok(tail)
+}
+
+fn execute_standalone_mtp(
+    req: &PackRequest,
+    config: &Config,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    let files = collect_all_mounted_files(config, ctx)?;
+    let idx_pairs: Vec<(String, PathBuf)> = files
+        .iter()
+        .map(|(abs, rel)| (rel.clone(), abs.clone()))
+        .collect();
+    let mtp_idx =
+        crate::mtp::load_or_build_mtp_index(&config.root, config.state_dir.as_deref(), &idx_pairs);
+    let override_bypass = req
+        .draft_instruction
+        .as_deref()
+        .is_some_and(crate::mtp::has_override_intent);
+    let active_ids = mtp_idx.active_identifiers(&config.root, config.state_dir.as_deref());
+    let forbidden = if override_bypass {
+        Vec::new()
+    } else {
+        crate::mtp::active_forbidden_identifiers(
+            &config.root,
+            config.state_dir.as_deref(),
+            &active_ids,
+        )
+    };
+    let bridge = resolve_vocab_bridge(config, req.bvocab_path.as_deref(), &mtp_idx)?;
+
+    if !req.mtp_branches.is_empty() {
+        let prefix = req.draft_prefix.as_deref().unwrap_or("");
+        let mut parsed_branches = Vec::with_capacity(req.mtp_branches.len());
+        for raw_b in &req.mtp_branches {
+            let mut b =
+                crate::mtp_graft::parse_mtp_branch_spec(raw_b).map_err(ToolError::Message)?;
+            b.token_ids = b
+                .pieces
+                .iter()
+                .map(|p| {
+                    bridge
+                        .map_piece_to_decoder_ids(p)
+                        .into_iter()
+                        .next()
+                        .unwrap_or(0)
+                })
+                .collect();
+            parsed_branches.push(b);
+        }
+
+        let to_chains = |cands: Vec<crate::mtp::MtpContinuationCandidate>| {
+            cands
+                .into_iter()
+                .map(|c| {
+                    let pieces = crate::mtp::tokenize_pieces(&c.continuation, SourceLang::Rust);
+                    let tids = pieces
+                        .iter()
+                        .map(|p| {
+                            bridge
+                                .map_piece_to_decoder_ids(p)
+                                .into_iter()
+                                .next()
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    crate::mtp_graft::CorpusChainInput {
+                        pieces,
+                        token_ids: tids,
+                        score_q16: c.confidence_lcb_q16,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let direct_cands = if override_bypass || prefix.is_empty() {
+            Vec::new()
+        } else {
+            crate::mtp::propose_continuations(
+                &mtp_idx,
+                &config.root,
+                config.state_dir.as_deref(),
+                prefix,
+                None,
+                req.draft_max_tokens,
+                4,
+            )
+        };
+        let direct_chains = to_chains(direct_cands);
+
+        let tree = crate::mtp_graft::synthesize_grafted_tree(
+            prefix,
+            override_bypass,
+            &direct_chains,
+            &parsed_branches,
+            crate::mtp_graft::DEFAULT_MIN_GRAFT_CONF_Q16,
+            |ext_prefix| {
+                let cands = crate::mtp::propose_continuations(
+                    &mtp_idx,
+                    &config.root,
+                    config.state_dir.as_deref(),
+                    ext_prefix,
+                    None,
+                    req.draft_max_tokens,
+                    3,
+                );
+                to_chains(cands)
+            },
+        );
+
+        if req.draft_json {
+            return Ok(crate::mtp_graft::format_grafted_tree_json(&tree).to_json_string());
+        }
+        return Ok(crate::mtp_graft::format_grafted_tree_text(&tree));
+    }
+
+    if req.include_dfa_mask && req.draft_prefix.is_none() {
+        let forbidden_tids = collect_forbidden_token_ids(&bridge, &forbidden);
+        let vocab_sz = bridge.vocab_len().max(1);
+        let mask = crate::mtp_graft::compile_quarantine_bitmask(
+            vocab_sz,
+            override_bypass,
+            &forbidden_tids,
+        );
+        return Ok(crate::mtp_graft::format_bitmask_json(&mask, &forbidden).to_json_string());
+    }
+
+    let prefix = req.draft_prefix.as_deref().unwrap_or("");
+    let disp = crate::mtp::evaluate_epistemic_push_mtp(
+        &mtp_idx,
+        &config.root,
+        config.state_dir.as_deref(),
+        prefix,
+        req.draft_instruction.as_deref(),
+        None,
+        crate::mtp::DEFAULT_MIN_PUSH_LCB_Q16,
+        req.draft_max_tokens,
+    );
+    let cands = if override_bypass {
+        Vec::new()
+    } else {
+        crate::mtp::propose_continuations(
+            &mtp_idx,
+            &config.root,
+            config.state_dir.as_deref(),
+            prefix,
+            None,
+            req.draft_max_tokens,
+            5,
+        )
+    };
+    let epoch = crate::mtp::current_oracle_epoch(&config.root, config.state_dir.as_deref());
+
+    if req.draft_json {
+        return Ok(
+            crate::mtp::format_draft_json(&disp, &cands, &forbidden, epoch).to_json_string(),
+        );
+    }
+
+    let mut pushed = Vec::new();
+    if let crate::mtp::PushDisposition::Pushed(ref c) = disp {
+        pushed.push((prefix.to_string(), c.clone()));
+    }
+    let tail = crate::mtp::format_push_mtp_tail_block(&pushed, &forbidden);
+    if !tail.is_empty() {
+        Ok(tail.trim_end_matches('\n').to_string())
+    } else {
+        Ok(crate::mtp::format_draft_json(&disp, &cands, &forbidden, epoch).to_json_string())
+    }
 }

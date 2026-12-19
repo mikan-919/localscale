@@ -370,6 +370,9 @@ pub(crate) fn try_run_cli_subcommand(raw_args: &[String]) -> Option<Result<i32, 
         "pack" => Some(cmd_pack(rest)),
         "impact" => Some(cmd_impact(rest)),
         "tx" | "blitz" => Some(cmd_tx(rest)),
+        "draft" => Some(cmd_draft(rest)),
+        "graft" => Some(cmd_graft(rest)),
+        "dfa-mask" => Some(cmd_dfa_mask(rest)),
         _ => None,
     }
 }
@@ -717,6 +720,8 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
     let mut include_callers = false;
     let mut no_imports = false;
     let mut no_siblings = false;
+    let mut no_draft = false;
+    let mut draft_prefix: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -738,6 +743,15 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
             "--include-callers" => include_callers = true,
             "--no-imports" => no_imports = true,
             "--no-siblings" => no_siblings = true,
+            "--no-draft" => no_draft = true,
+            "--draft-prefix" => {
+                i += 1;
+                draft_prefix = Some(
+                    args.get(i)
+                        .ok_or("--draft-prefix requires a code prefix")?
+                        .clone(),
+                );
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown pack flag: {flag}"));
             }
@@ -746,7 +760,7 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
 
-    if specs.is_empty() {
+    if specs.is_empty() && draft_prefix.is_none() {
         return Err("pack requires at least one <target_spec>".to_string());
     }
 
@@ -763,7 +777,10 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
         targets.push(JsonValue::object(obj));
     }
 
-    let mut fields = vec![("targets", JsonValue::Array(targets))];
+    let mut fields = Vec::new();
+    if !targets.is_empty() {
+        fields.push(("targets", JsonValue::Array(targets)));
+    }
     if let Some(b) = budget_tokens {
         fields.push(("budget_tokens", JsonValue::int(b)));
     }
@@ -775,6 +792,12 @@ fn cmd_pack(args: &[String]) -> Result<i32, String> {
     }
     if no_siblings {
         fields.push(("include_siblings", JsonValue::Bool(false)));
+    }
+    if no_draft {
+        fields.push(("include_draft", JsonValue::Bool(false)));
+    }
+    if let Some(ref dp) = draft_prefix {
+        fields.push(("draft_prefix", JsonValue::str(dp)));
     }
 
     let config = build_local_cli_config(root.as_deref(), false)?;
@@ -975,6 +998,285 @@ fn cmd_tx(args: &[String]) -> Result<i32, String> {
     emit_tool_result(tool_apply_transaction_ctx(
         &payload, &config, None, &mut ctx,
     ))
+}
+
+fn cmd_draft(args: &[String]) -> Result<i32, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut prefix: Option<String> = None;
+    let mut instruction: Option<String> = None;
+    let mut max_tokens: Option<i64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" | "--repo" => {
+                i += 1;
+                root = Some(PathBuf::from(
+                    args.get(i).ok_or("--root requires a directory path")?,
+                ));
+            }
+            "--prefix" => {
+                i += 1;
+                prefix = Some(
+                    args.get(i)
+                        .ok_or("--prefix requires a code prefix")?
+                        .clone(),
+                );
+            }
+            "--instruction" | "--goal" => {
+                i += 1;
+                instruction = Some(args.get(i).ok_or("--instruction requires a value")?.clone());
+            }
+            "--max-tokens" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-tokens requires a number")?;
+                max_tokens = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --max-tokens value: {v}"))?,
+                );
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown draft flag: {flag}"));
+            }
+            pos if prefix.is_none() => prefix = Some(pos.to_string()),
+            extra => return Err(format!("unexpected positional argument: {extra}")),
+        }
+        i += 1;
+    }
+
+    let prefix_str = prefix.ok_or("draft requires --prefix <code_prefix>")?;
+    let mut fields = vec![
+        ("draft_prefix", JsonValue::str(&prefix_str)),
+        ("draft_json", JsonValue::Bool(json_out)),
+    ];
+    if let Some(ref inst) = instruction {
+        fields.push(("draft_instruction", JsonValue::str(inst)));
+    }
+    if let Some(mt) = max_tokens {
+        fields.push(("draft_max_tokens", JsonValue::int(mt)));
+    }
+
+    let config = build_local_cli_config(root.as_deref(), false)?;
+    let payload = JsonValue::object(fields);
+    let mut ctx = ExecContext::new(None, None, None);
+    emit_tool_result(tool_pack_context_ctx(&payload, &config, &mut ctx))
+}
+
+fn cmd_graft(args: &[String]) -> Result<i32, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut prefix: String = String::new();
+    let mut branches: Vec<String> = Vec::new();
+    let mut bvocab: Option<String> = None;
+    let mut instruction: Option<String> = None;
+    let mut max_tokens: Option<i64> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" | "--repo" => {
+                i += 1;
+                root = Some(PathBuf::from(
+                    args.get(i).ok_or("--root requires a directory path")?,
+                ));
+            }
+            "--prefix" => {
+                i += 1;
+                prefix = args
+                    .get(i)
+                    .ok_or("--prefix requires a code prefix")?
+                    .clone();
+            }
+            "--mtp" => {
+                i += 1;
+                branches.push(
+                    args.get(i)
+                        .ok_or("--mtp requires a '<pieces:score>' spec")?
+                        .clone(),
+                );
+            }
+            "--bvocab" => {
+                i += 1;
+                bvocab = Some(args.get(i).ok_or("--bvocab requires a file path")?.clone());
+            }
+            "--instruction" | "--goal" => {
+                i += 1;
+                instruction = Some(args.get(i).ok_or("--instruction requires a value")?.clone());
+            }
+            "--max-tokens" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-tokens requires a number")?;
+                max_tokens = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --max-tokens value: {v}"))?,
+                );
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown graft flag: {flag}"));
+            }
+            extra => return Err(format!("unexpected positional argument: {extra}")),
+        }
+        i += 1;
+    }
+
+    if branches.is_empty() {
+        let _ = crate::mtp_graft::parse_score_q16("0.9")?;
+        return Err("graft requires at least one --mtp '<pieces:score>' branch".to_string());
+    }
+
+    let mut fields = vec![
+        ("draft_prefix", JsonValue::str(&prefix)),
+        (
+            "mtp_branches",
+            JsonValue::Array(branches.iter().map(|b| JsonValue::str(b)).collect()),
+        ),
+        ("draft_json", JsonValue::Bool(json_out)),
+    ];
+    if let Some(ref bv) = bvocab {
+        fields.push(("bvocab_path", JsonValue::str(bv)));
+    }
+    if let Some(ref inst) = instruction {
+        fields.push(("draft_instruction", JsonValue::str(inst)));
+    }
+    if let Some(mt) = max_tokens {
+        fields.push(("draft_max_tokens", JsonValue::int(mt)));
+    }
+
+    let config = build_local_cli_config(root.as_deref(), false)?;
+    let payload = JsonValue::object(fields);
+    let mut ctx = ExecContext::new(None, None, None);
+    emit_tool_result(tool_pack_context_ctx(&payload, &config, &mut ctx))
+}
+
+fn cmd_dfa_mask(args: &[String]) -> Result<i32, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut bvocab: Option<String> = None;
+    let mut vocab_size_override: Option<usize> = None;
+    let mut instruction: Option<String> = None;
+    let mut out_bin: Option<PathBuf> = None;
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" | "--repo" => {
+                i += 1;
+                root = Some(PathBuf::from(
+                    args.get(i).ok_or("--root requires a directory path")?,
+                ));
+            }
+            "--bvocab" => {
+                i += 1;
+                bvocab = Some(args.get(i).ok_or("--bvocab requires a file path")?.clone());
+            }
+            "--vocab-size" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vocab-size requires an integer")?;
+                vocab_size_override = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --vocab-size value: {v}"))?,
+                );
+            }
+            "--instruction" | "--goal" => {
+                i += 1;
+                instruction = Some(args.get(i).ok_or("--instruction requires a value")?.clone());
+            }
+            "--out-bin" => {
+                i += 1;
+                out_bin = Some(PathBuf::from(
+                    args.get(i).ok_or("--out-bin requires an output path")?,
+                ));
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown dfa-mask flag: {flag}"));
+            }
+            extra => return Err(format!("unexpected positional argument: {extra}")),
+        }
+        i += 1;
+    }
+
+    let config = build_local_cli_config(root.as_deref(), false)?;
+    if let Some(ref bin_dest) = out_bin {
+        let mut local_files = Vec::new();
+        crate::tools::collect_workspace_files(
+            &config.root,
+            &config.root,
+            false,
+            &mut local_files,
+            4_000,
+        );
+        let mtp_idx = crate::mtp::load_or_build_mtp_index(
+            &config.root,
+            config.state_dir.as_deref(),
+            &local_files,
+        );
+        let override_bypass = instruction
+            .as_deref()
+            .is_some_and(crate::mtp::has_override_intent);
+        let active_ids = mtp_idx.active_identifiers(&config.root, config.state_dir.as_deref());
+        let forbidden = if override_bypass {
+            Vec::new()
+        } else {
+            crate::mtp::active_forbidden_identifiers(
+                &config.root,
+                config.state_dir.as_deref(),
+                &active_ids,
+            )
+        };
+        let bridge = if let Some(ref bv_path) = bvocab {
+            let bytes =
+                fs::read(bv_path).map_err(|e| format!("failed to read bvocab '{bv_path}': {e}"))?;
+            let tbl = crate::mtp_graft::BvocabTable::from_bytes(&bytes)?;
+            crate::mtp_graft::VocabBridge::from_bvocab(tbl)
+        } else {
+            crate::mtp_graft::VocabBridge::from_dynamic_map(mtp_idx.tokenizer().piece_id_map())
+        };
+        let mut tids = std::collections::BTreeSet::new();
+        for ident in &forbidden {
+            for id in bridge.map_piece_to_decoder_ids(ident) {
+                tids.insert(id);
+            }
+        }
+        let tids_vec: Vec<u32> = tids.into_iter().collect();
+        let vsz = vocab_size_override
+            .unwrap_or_else(|| bridge.vocab_len().max(1))
+            .min(crate::mtp_graft::MAX_BITMASK_VOCAB);
+        let mask = crate::mtp_graft::compile_quarantine_bitmask(vsz, override_bypass, &tids_vec);
+        crate::tx_engine::atomic_write_file_bytes(bin_dest, &mask.to_bytes_le())?;
+        if json_out {
+            println!(
+                "{}",
+                crate::mtp_graft::format_bitmask_json(&mask, &forbidden).to_json_string()
+            );
+        } else {
+            println!(
+                "wrote 25000-byte quarantine bitmask to {} (vocab_size={}, allowed={}, banned={})",
+                bin_dest.display(),
+                vsz,
+                mask.allowed_count(),
+                mask.banned_count()
+            );
+        }
+        return Ok(0);
+    }
+
+    let mut fields = vec![
+        ("include_dfa_mask", JsonValue::Bool(true)),
+        ("draft_json", JsonValue::Bool(json_out)),
+    ];
+    if let Some(ref bv) = bvocab {
+        fields.push(("bvocab_path", JsonValue::str(bv)));
+    }
+    if let Some(ref inst) = instruction {
+        fields.push(("draft_instruction", JsonValue::str(inst)));
+    }
+    let payload = JsonValue::object(fields);
+    let mut ctx = ExecContext::new(None, None, None);
+    emit_tool_result(tool_pack_context_ctx(&payload, &config, &mut ctx))
 }
 
 fn read_file_or_stdin(src: &str) -> Result<String, String> {

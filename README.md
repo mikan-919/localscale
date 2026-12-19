@@ -114,11 +114,14 @@ localscale --stdio --root ~/projects
 # ゼロショット初期セットアップ（.mcp.json / .gemini/settings.json 非破壊マージ + AGENTS.md / CLAUDE.md 生成）
 localscale setup ~/projects
 
-# デーモン不要の直叩き CLI（Repo-Map / コンテキスト抽出 / 影響解析 / Blitz パッチ適用）
+# デーモン不要の直叩き CLI（Repo-Map / コンテキスト抽出 / 影響解析 / Blitz パッチ適用 / Push-MTP）
 localscale outline --root ~/projects --budget 1500
 localscale pack --root ~/projects "src/lib.rs::run_from_env::エントリ確認" --budget 2000
 localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub
 localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rmeta
+localscale draft --root ~/projects --prefix "pub fn process_pay" --json
+localscale graft --root ~/projects --prefix "pub fn " --mtp "run,(:0.90" --json
+localscale dfa-mask --root ~/projects --json
 ```
 
 ## CLI オプション・環境変数
@@ -160,7 +163,7 @@ localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rm
 | `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
 | `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / `include_hidden` / `context_lines` / バイナリ自動スキップ） |
 | `outline_symbols` | 9言語対応（Rust / CUDA / C++ / TypeScript / Python / Go / Markdown / TOML / JSON / YAML）のシンボル＆行番号・`[sym_sha]` 抽出、および `budget_tokens` 指定時の中心性ランク付きワークスペース Repo-Map 自動縮退 |
-| `pack_context` | `targets` または簡潔な `target_specs`（`<path>[::<symbol>][::<instruction>]`）と `budget_tokens` 適応トークン予算により、複数シンボルのコード本文（`sym_sha256` 付き）＋`use`/`import`＋兄弟シグネチャ＋コメント除外済み 1-hop 呼び出し箇所を 1 RTT で高密度抽出 |
+| `pack_context` | `targets` または簡潔な `target_specs`（`<path>[::<symbol>][::<instruction>]`）と `budget_tokens` 適応トークン予算により、複数シンボルのコード本文（`sym_sha256` 付き）＋`use`/`import`＋兄弟シグネチャ＋コメント除外済み 1-hop 呼び出し箇所を 1 RTT で高密度抽出。さらに末尾に Prefix-Cache-Safe な **Epistemic Push-MTP**（`LSM1` 逆文脈 Suffix 索引＋1トークンサブワード境界ヒーリング＋`ValidityOracle` 検疫／世代除外＋日英 Override-Intent `G4` 安全ゲート）および先読み木接ぎ木（`mtp_branches`）・25 KB 検疫ビットマスク DFA（`include_dfa_mask`）を統合 |
 | `impact_check` | 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）とコメント／文字列リテラル除外スキャナによる高速・偽陽性ゼロの 1〜2 hop 影響範囲（Blast-Radius）解析（`budget_tokens` 対応） |
 | `git_inspect` | シェル不要（`--no-exec`・読み取り専用マウント対応）の構造化 Git インスペクタ（`brief` / `diff` / `log` / シンボル名自動解決付き `symbol_history` (`git log -L`) / `blame`） |
 | `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成・`expected_sha256` CAS ガード対応） |
@@ -183,7 +186,7 @@ localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rm
 ## モジュール構成 (`src/`)
 
 - `main.rs` / `lib.rs`: バイナリ・ライブラリ分離エントリポイント（`#![forbid(unsafe_code)]`）・HTTP ルーティング・統合テスト
-- `cli.rs`: `stdio` MCP トランスポート（改行 JSON-RPC & `Content-Length` 自動判別）・直叩き CLI（`setup` / `outline` / `pack` / `impact` / `tx`）
+- `cli.rs`: `stdio` MCP トランスポート（改行 JSON-RPC & `Content-Length` 自動判別）・直叩き CLI（`setup` / `outline` / `pack` / `impact` / `tx` / `draft` / `graft` / `dfa-mask`）
 - `config.rs`: CLI 引数解析・定数・シークレット永続化
 - `tailscale.rs`: `tailscale status --json` 解析・子プロセス管理・安全なクロスプラットフォームプロセス終了処理
 - `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
@@ -193,7 +196,9 @@ localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rm
 - `ownership.rs`: 階層型スコープ排他所有権リース・Capability Fencing Token・`claim_scope` ツール実装
 - `index.rs`: 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）・コメント／文字列除外識別子スキャナ・`budget_tokens` Repo-Map・Go / Markdown / TOML / JSON / YAML シンボルスキャナ
 - `symbols.rs`: 9言語パーサレスシンボル・行範囲・`[sym_sha]` スキャナ（`outline_symbols`）
-- `pack.rs`: `target_specs`・`budget_tokens` 対応の高密度コンテキスト抽出（`pack_context`）
+- `pack.rs`: `target_specs`・`budget_tokens`・Epistemic Push-MTP 末尾注入対応の高密度コンテキスト抽出（`pack_context`）
+- `mtp.rs`: クラウド貫通型 Epistemic Push-MTP エンジン（`LSM1` 永続逆文脈 Suffix 索引・サブワード境界ヒーリング・双時間／検疫 `ValidityOracle`・日英 Override-Intent `G4` 安全ゲート・Prefix-Cache-Safe 末尾フレーム）
+- `mtp_graft.rs`: 先読み木接ぎ木（最大128ノード `GraftedDraftTree` & 128-bit Causal Mask）・`.bvocab` バイナリ語彙ブリッジ・25,000 B（20万語彙）検疫ビットマスク DFA
 - `impact.rs`: `LSI1` インデックス連携 1〜2 hop シンボル影響範囲解析（`impact_check`）
 - `git.rs`: シェル不要の読み取り専用構造化 Git インスペクタ（`git_inspect`）
 - `tx.rs` / `tx_engine.rs`: パス単位ロック・`expected_symbol_sha256`・自動インデント・Blitz `patch_text`・原子的書き込み・Unified Diff・永続ウォーム差分クリーンルーム・128-bit Rust 意味トークン検証キャッシュ・`verify_mux_candidates`・Head+Tail リングバッファ・`MicroRepairPacket` エンジン（`apply_transaction`）

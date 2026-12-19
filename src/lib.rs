@@ -29,6 +29,8 @@ mod instructions;
 mod json;
 mod logging;
 mod mcp;
+mod mtp;
+mod mtp_graft;
 mod oauth;
 mod ownership;
 mod pack;
@@ -5090,6 +5092,178 @@ export const formatTag = (name: string): string => {
             "--no-tailscale".to_string()
         ]));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn epistemic_push_mtp_tx_oracle_feedback_graft_and_dfa_e2e() {
+        let tmp = env::temp_dir().join(format!("localscale_mtp_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("Cargo.toml"),
+            "[package]\nname = \"mtp_e2e_crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/lib.rs"),
+            "pub struct Receipt(pub u64);\n\npub fn process_payment(amount: u64) -> Result<Receipt, &'static str> {\n    Ok(Receipt(amount))\n}\n\npub fn refund_payment(amount: u64) -> Result<Receipt, &'static str> {\n    Ok(Receipt(amount))\n}\n",
+        )
+        .unwrap();
+
+        let state_dir = tmp.join(".state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+        let mut cfg = test_config(root.clone(), true);
+        cfg.state_dir = Some(state_dir);
+
+        let rpc_call = |name: &str, args: JsonValue| -> (bool, String) {
+            let req = JsonValue::object(vec![
+                ("jsonrpc", JsonValue::str("2.0")),
+                ("id", JsonValue::int(1)),
+                ("method", JsonValue::str("tools/call")),
+                (
+                    "params",
+                    JsonValue::object(vec![("name", JsonValue::str(name)), ("arguments", args)]),
+                ),
+            ]);
+            let resp = dispatch_json_rpc_payload(&req, &cfg, &tasks).unwrap();
+            let res = resp.get("result").expect("missing tool result");
+            let is_err = res
+                .get("isError")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let txt = res
+                .get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|first| first.get("text"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            (is_err, txt)
+        };
+
+        // 1. Verified transaction commit promotes process_payment to Verified tier in ValidityOracle
+        let (err_ok, ok_out) = rpc_call(
+            "apply_transaction",
+            JsonValue::parse(
+                r#"{"patch_text":"@replace src/lib.rs::process_payment\npub fn process_payment(amount: u64) -> Result<Receipt, &'static str> {\n    Ok(Receipt(amount + 1))\n}\n@end\n","isolation":"cleanroom","fast_rmeta":true}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!err_ok, "{ok_out}");
+
+        // 2. Failed transaction quarantines broken hallucinated identifier `ghost_broken_helper`
+        let (err_bad, _bad_out) = rpc_call(
+            "apply_transaction",
+            JsonValue::parse(
+                r#"{"patch_text":"@replace src/lib.rs::refund_payment\npub fn refund_payment(amount: u64) -> Result<Receipt, &'static str> {\n    ghost_broken_helper(amount)\n}\n@end\n","isolation":"cleanroom","fast_rmeta":true}"#,
+            )
+            .unwrap(),
+        );
+        assert!(err_bad);
+
+        // 3. Cloud-penetrating pack_context automatically appends Prefix-Cache-Safe Epistemic Push-MTP
+        //    tail block (with 1-token subword boundary healing on `process_pay`) AND Quarantine Guard!
+        let (err_pack, pack_out) = rpc_call(
+            "pack_context",
+            JsonValue::parse(
+                r#"{"target_specs":["src/lib.rs::process_payment::add telemetry"],"draft_prefix":"process_pay"}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!err_pack, "{pack_out}");
+        assert!(
+            pack_out.contains("[Epistemic Push-MTP — Verified Corpus Continuations]"),
+            "{pack_out}"
+        );
+        assert!(
+            pack_out.contains("ment(amount: u64)") && pack_out.contains("healed=true"),
+            "{pack_out}"
+        );
+        assert!(
+            pack_out.contains("ghost_broken_helper"),
+            "expected quarantined identifier in tail guard:\n{pack_out}"
+        );
+
+        // 4. G4 Override-Intent guard bypasses Push-MTP when breaking redesign is requested
+        let (err_ovr, ovr_out) = rpc_call(
+            "pack_context",
+            JsonValue::parse(
+                r#"{"draft_prefix":"process_pay","draft_instruction":"シグネチャ変更して一から再設計","draft_json":true}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!err_ovr, "{ovr_out}");
+        assert!(ovr_out.contains("bypassed_override_intent"), "{ovr_out}");
+
+        // 5. Standalone Healed Lookahead Tree Grafting + 128-bit causal masks via MCP & CLI
+        let (err_graft, graft_out) = rpc_call(
+            "pack_context",
+            JsonValue::parse(
+                r#"{"draft_prefix":"pub fn ","mtp_branches":["process_payment:0.90","custom_fn:0.50"],"draft_json":true}"#,
+            )
+            .unwrap(),
+        );
+        assert!(!err_graft, "{graft_out}");
+        assert!(
+            graft_out.contains("\"healed_graft_nodes\"")
+                && graft_out.contains("\"causal_mask_lo\""),
+            "{graft_out}"
+        );
+
+        // 6. 25,000-byte Quarantine Bitmask DFA query
+        let (err_dfa, dfa_out) = rpc_call(
+            "pack_context",
+            JsonValue::parse(r#"{"include_dfa_mask":true,"draft_json":true}"#).unwrap(),
+        );
+        assert!(!err_dfa, "{dfa_out}");
+        assert!(
+            dfa_out.contains("\"byte_len\":25000") && dfa_out.contains("ghost_broken_helper"),
+            "{dfa_out}"
+        );
+
+        // 7. Direct CLI subcommands (`draft`, `graft`, `dfa-mask`)
+        let root_str = root.to_string_lossy().to_string();
+        assert_eq!(
+            crate::cli::try_run_cli_subcommand(&[
+                "draft".into(),
+                "--root".into(),
+                root_str.clone(),
+                "--prefix".into(),
+                "process_pay".into(),
+                "--json".into(),
+            ]),
+            Some(Ok(0))
+        );
+        assert_eq!(
+            crate::cli::try_run_cli_subcommand(&[
+                "graft".into(),
+                "--root".into(),
+                root_str.clone(),
+                "--prefix".into(),
+                "pub fn ".into(),
+                "--mtp".into(),
+                "process_payment:0.9".into(),
+                "--json".into(),
+            ]),
+            Some(Ok(0))
+        );
+        assert_eq!(
+            crate::cli::try_run_cli_subcommand(&[
+                "dfa-mask".into(),
+                "--root".into(),
+                root_str,
+                "--json".into(),
+            ]),
+            Some(Ok(0))
+        );
+
+        tasks.shutdown_all();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

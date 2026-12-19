@@ -1247,12 +1247,14 @@ pub(crate) fn tool_apply_transaction_ctx(
     };
 
     if is_verify_success(&outcome) {
+        notify_mtp_oracle_verified(config, &req.ops);
         let _ = release_committed_leases(config, &req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, Some(&outcome), &[]));
     }
 
     let diagnostics = parse_diagnostics(&outcome.stdout, &outcome.stderr, cwd);
     let culprits = find_culprit_ops(&diagnostics, &plan.attributions);
+    notify_mtp_oracle_quarantined(config, &req.ops, &culprits);
 
     if req.partial_promote
         && req.ops.len() > 1
@@ -1378,6 +1380,7 @@ fn try_partial_promote(
     };
 
     if is_verify_success(&pass2_outcome) {
+        notify_mtp_oracle_verified(config, &healthy_ops);
         let _ = release_committed_leases(config, req, &healthy_ops, culprits);
         let quarantined: Vec<QuarantinedOp> = culprits
             .iter()
@@ -1592,6 +1595,90 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
     })
 }
 
+fn rel_path_for_oracle(config: &Config, raw_path: &str) -> String {
+    if let Ok(resolved) = resolve_config_real_path(config, raw_path, false)
+        && let Some(m) = config.matching_mount(&resolved)
+        && let Ok(rel) = resolved.strip_prefix(&m.path)
+    {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        if config.is_virtual_multi_root() {
+            return format!("{}/{rel_s}", m.name);
+        }
+        return rel_s;
+    }
+    raw_path.replace('\\', "/")
+}
+
+fn op_symbol_and_identifiers(op: &TxOp) -> (Option<&str>, Vec<String>) {
+    let lang = detect_source_lang(Path::new(&op.raw_path));
+    match &op.kind {
+        TxOpKind::ReplaceSymbol {
+            symbol, new_code, ..
+        } => (
+            Some(symbol.as_str()),
+            crate::mtp::extract_identifiers(new_code, lang),
+        ),
+        TxOpKind::ReplaceLines { new_text, .. } => {
+            (None, crate::mtp::extract_identifiers(new_text, lang))
+        }
+        TxOpKind::Edit { hunks } => {
+            let mut combined = String::new();
+            for h in hunks {
+                combined.push_str(&h.new_text);
+                combined.push('\n');
+            }
+            (None, crate::mtp::extract_identifiers(&combined, lang))
+        }
+        TxOpKind::Write { content, .. } => (None, crate::mtp::extract_identifiers(content, lang)),
+        TxOpKind::Delete => (None, Vec::new()),
+    }
+}
+
+fn notify_mtp_oracle_verified(config: &Config, committed_ops: &[TxOp]) {
+    for op in committed_ops {
+        if matches!(op.kind, TxOpKind::Delete) {
+            continue;
+        }
+        let rel = rel_path_for_oracle(config, &op.raw_path);
+        let (sym, idents) = op_symbol_and_identifiers(op);
+        crate::mtp::record_verified_commit(
+            &config.root,
+            config.state_dir.as_deref(),
+            &rel,
+            sym,
+            &idents,
+        );
+    }
+}
+
+fn notify_mtp_oracle_quarantined(config: &Config, ops: &[TxOp], culprits: &BTreeSet<usize>) {
+    if !culprits.is_empty() {
+        for op in ops {
+            if culprits.contains(&op.index) && !matches!(op.kind, TxOpKind::Delete) {
+                let rel = rel_path_for_oracle(config, &op.raw_path);
+                let (sym, idents) = op_symbol_and_identifiers(op);
+                crate::mtp::record_quarantined_span(
+                    &config.root,
+                    config.state_dir.as_deref(),
+                    &rel,
+                    sym,
+                    &idents,
+                );
+            }
+        }
+    } else if ops.len() == 1 && !matches!(ops[0].kind, TxOpKind::Delete) {
+        let rel = rel_path_for_oracle(config, &ops[0].raw_path);
+        let (sym, idents) = op_symbol_and_identifiers(&ops[0]);
+        crate::mtp::record_quarantined_span(
+            &config.root,
+            config.state_dir.as_deref(),
+            &rel,
+            sym,
+            &idents,
+        );
+    }
+}
+
 fn release_committed_leases(
     config: &Config,
     req: &ParsedTxRequest,
@@ -1765,6 +1852,7 @@ fn execute_cleanroom_transaction(
     if is_verify_success(&outcome) {
         drop(lease);
         commit_plan_or_rollback(&mut plan)?;
+        notify_mtp_oracle_verified(config, &req.ops);
         let _ = release_committed_leases(config, req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, Some(&outcome), &[]));
     }
@@ -1776,6 +1864,7 @@ fn execute_cleanroom_transaction(
     );
     let culprits = find_culprit_ops(&diagnostics, &plan.attributions);
     drop(lease);
+    notify_mtp_oracle_quarantined(config, &req.ops, &culprits);
 
     if req.partial_promote
         && req.ops.len() > 1
@@ -1838,6 +1927,7 @@ fn execute_cleanroom_transaction(
 
         if is_verify_success(&pass2_outcome) {
             commit_plan_or_rollback(&mut pass2_plan)?;
+            notify_mtp_oracle_verified(config, &healthy_ops);
             let _ = release_committed_leases(config, req, &healthy_ops, &culprits);
             let quarantined: Vec<QuarantinedOp> = culprits
                 .iter()

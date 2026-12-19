@@ -450,9 +450,12 @@ pub(crate) fn print_usage() {
          Subcommands:\n\
          \x20 localscale setup [--repo <DIR>] [--stdio | --url <URL>] [--force]\n\
          \x20 localscale outline [<PATH>...] [--root <DIR>] [--query <Q>] [--budget-tokens <N>]\n\
-         \x20 localscale pack <PATH[::SYMBOL][::NOTE]>... [--root <DIR>] [--budget-tokens <N>] [--include-callers]\n\
+         \x20 localscale pack <PATH[::SYMBOL][::NOTE]>... [--root <DIR>] [--budget-tokens <N>] [--include-callers] [--no-draft]\n\
          \x20 localscale impact <PATH::SYMBOL>... [--root <DIR>] [--proposed-sig <SIG>] [--hops <1|2>]\n\
-         \x20 localscale tx (--spec <JSON|-> | --patch <PATCH|->) [--cleanroom] [--fast-rmeta] [--partial] [--dry-run]"
+         \x20 localscale tx (--spec <JSON|-> | --patch <PATCH|->) [--cleanroom] [--fast-rmeta] [--partial] [--dry-run]\n\
+         \x20 localscale draft --prefix <CODE> [--root <DIR>] [--instruction <GOAL>] [--max-tokens <N>] [--json]\n\
+         \x20 localscale graft --prefix <CODE> [--mtp <PIECES:SCORE>...] [--bvocab <FILE>] [--instruction <GOAL>] [--json]\n\
+         \x20 localscale dfa-mask [--root <DIR>] [--bvocab <FILE>] [--vocab-size <N>] [--out-bin <FILE>] [--json]"
     );
 }
 
