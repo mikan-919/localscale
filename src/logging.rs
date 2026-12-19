@@ -48,6 +48,10 @@ pub(crate) fn truncate_log_val(s: &str, max_chars: usize) -> String {
 
 pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
     match name {
+        "get_instructions" => match args.get("path").and_then(|v| v.as_str()) {
+            Some(p) if !p.is_empty() => format!("path={}", truncate_log_val(p, 120)),
+            _ => "scope=global".to_string(),
+        },
         "list_dir" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             format!("path={}", truncate_log_val(p, 120))

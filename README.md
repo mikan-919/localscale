@@ -130,12 +130,15 @@ localscale --ephemeral
 | `--timeout <SECS>` | - | `30` | `run_command` のデフォルトタイムアウト秒数 |
 | `--max-timeout <SECS>` | - | `120` | `run_command` の最大タイムアウト秒数 |
 | `--no-exec` | - | `false` | `run_command` ツールを無効化 |
+| `--instructions-file <PATH>` | `LOCALSCALE_INSTRUCTIONS_FILE` | `~/.config/localscale/AGENTS.md`（存在時） | グローバル `AGENTS.md` 指示ファイルの明示指定 |
+| `--no-instructions-file` | - | `false` | グローバル `~/.config/localscale/AGENTS.md` の自動読込を無効化（`--ephemeral` 時は暗黙で無効） |
 | `-V`, `--version` | - | - | バージョン情報を表示して終了 |
 
 ## 提供する MCP ツール
 
 | ツール名 | 説明 |
 | --- | --- |
+| `get_instructions` | ホスト共通（`~/.config/localscale/AGENTS.md`）・ワークスペース（`./.config/localscale/AGENTS.md`）・プロジェクト（`path` 指定時の `AGENTS.md` / `CLAUDE.md`）の階層化運用規約と実行モードを 1 RTT でホットリロード取得（`--no-exec` / `--read-only` 対応） |
 | `list_dir` | ディレクトリ内のファイル・ディレクトリ一覧を取得 |
 | `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応、1 MiB 超ファイルのストリーミング部分読取対応） |
 | `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
@@ -168,6 +171,7 @@ localscale --ephemeral
 - `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
 - `http.rs`: HTTP/1.1 パーサ（chunked 対応）・レスポンス生成・Host 検証・同時接続制御
 - `mcp.rs`: JSON-RPC 2.0 ディスパッチャ・MCP ツール定義・Turn-0 `instructions`
+- `instructions.rs`: 階層化 `AGENTS.md` 解決・重複排除・ホットリロード・`get_instructions` ツール実装
 - `symbols.rs`: 多言語パーサレスシンボル・行範囲スキャナ（`outline_symbols`）
 - `pack.rs`: 複数ファイル・複数シンボル高密度コンテキスト抽出（`pack_context`）
 - `impact.rs`: 1〜2 hop シンボル影響範囲解析・編集対象チェックリスト生成（`impact_check`）

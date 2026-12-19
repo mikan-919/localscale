@@ -9,6 +9,9 @@ use crate::config::{
 use crate::crypto::random_hex;
 use crate::git::{git_inspect_tool_def, tool_git_inspect_ctx};
 use crate::impact::{impact_check_tool_def, tool_impact_check_ctx};
+use crate::instructions::{
+    get_instructions_tool_def, has_configured_instructions, tool_get_instructions,
+};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
 use crate::pack::{pack_context_tool_def, tool_pack_context_ctx};
@@ -613,8 +616,12 @@ pub(crate) fn json_rpc_error(id: JsonValue, code: i64, message: &str) -> JsonVal
 
 fn build_instructions(config: &Config) -> String {
     let all_ro = config.effective_mounts().iter().all(|m| m.read_only);
+    let first_line = if has_configured_instructions(config) {
+        "- First: Custom host/workspace instructions are active — call `get_instructions` in 1 RTT before running Git, build, or edit tools.\n"
+    } else {
+        "- Instructions: Call `get_instructions` (optionally with `path`) to load host, workspace, or project `AGENTS.md` rules in 1 RTT.\n"
+    };
     let base = concat!(
-        "Localscale workspace MCP server. Minimize HTTP roundtrips by batching:\n",
         "- Explore & Git: Use `outline_symbols` first for a 1-RTT symbol/line map, then `pack_context` for target symbols + sibling signatures (or batch `read_file` with newline-separated paths). Use shell-free `git_inspect` (`brief`, `diff`, `log`, `symbol_history`, `blame`) for Git status/history.\n",
         "- Impact & Edit: Run `impact_check` before breaking signature/type edits. Batch multi-file or parallel symbol edits in `apply_transaction` (`replace_symbol`, `edit`, `replace_lines`, `write`, `delete`; atomic rollback)."
     );
@@ -631,14 +638,16 @@ fn build_instructions(config: &Config) -> String {
         ),
         (true, true) => concat!(
             "\n- Mode: Workspace is read-only; mutations (`write_file`, `edit_file`, `move_path`, `delete_path`, `apply_transaction`) are blocked. ",
-            "Use `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
+            "Use `get_instructions`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
         ),
         (true, false) => concat!(
             "\n- Mode: Workspace is read-only and shell execution is disabled (`--no-exec`). ",
-            "Only `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
+            "Only `get_instructions`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
         ),
     };
-    format!("{base}{tail}")
+    format!(
+        "Localscale workspace MCP server. Minimize HTTP roundtrips by batching:\n{first_line}{base}{tail}"
+    )
 }
 
 pub(crate) fn handle_initialize(params: Option<&JsonValue>, config: &Config) -> JsonValue {
@@ -678,6 +687,7 @@ pub(crate) fn handle_initialize(params: Option<&JsonValue>, config: &Config) -> 
 
 pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
     let mut tools = vec![
+        get_instructions_tool_def(),
         tool_def(
             "list_dir",
             "List files and directories inside the workspace root (or list mounted roots at '.' in multi-root mode).",
@@ -1189,6 +1199,9 @@ pub(crate) fn handle_tools_call(
     let arg_summary = summarize_tool_args(name, args);
 
     let outcome: Result<ToolOutcome, ToolError> = match name {
+        "get_instructions" => tool_get_instructions(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
         "list_dir" => tool_list_dir(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),

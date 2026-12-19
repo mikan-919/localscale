@@ -171,6 +171,8 @@ pub(crate) struct Config {
     pub(crate) tailscale_https_port: u16,
     pub(crate) tailscale_bg: bool,
     pub(crate) tailscale_bin: String,
+    pub(crate) instructions_file: Option<PathBuf>,
+    pub(crate) load_global_instructions: bool,
 }
 
 impl Config {
@@ -435,6 +437,8 @@ pub(crate) fn print_usage() {
          \x20 --timeout <SECS>             Default command timeout in secs (default: 30)\n\
          \x20 --max-timeout <SECS>         Max command timeout in secs (default: 120)\n\
          \x20 --no-exec                    Disable run_command tool (file tools only)\n\
+         \x20 --instructions-file <PATH>   Path to global AGENTS.md instructions (env: LOCALSCALE_INSTRUCTIONS_FILE)\n\
+         \x20 --no-instructions-file       Disable automatic ~/.config/localscale/AGENTS.md loading\n\
          \x20 -V, --version                Show version information\n\
          \x20 -h, --help                   Show this help"
     );
@@ -476,6 +480,10 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         .map(PathBuf::from);
     let mut ephemeral = false;
     let mut kill_tasks_on_exit_flag = false;
+    let mut instructions_file: Option<PathBuf> = env::var_os("LOCALSCALE_INSTRUCTIONS_FILE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut no_instructions_file = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -540,6 +548,13 @@ pub(crate) fn parse_args() -> Result<Config, String> {
                 max_timeout_secs = v.parse().map_err(|_| "invalid --max-timeout value")?;
             }
             "--no-exec" => allow_exec = false,
+            "--instructions-file" => {
+                let v = args.next().ok_or("--instructions-file requires a value")?;
+                instructions_file = Some(PathBuf::from(v));
+            }
+            "--no-instructions-file" => {
+                no_instructions_file = true;
+            }
             "-V" | "--version" => {
                 println!("{}", format_version_line());
                 std::process::exit(0);
@@ -558,6 +573,15 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         Some(state_dir_raw.unwrap_or_else(default_state_dir))
     };
     let kill_tasks_on_exit = ephemeral || kill_tasks_on_exit_flag;
+    if let Some(ref p) = instructions_file
+        && !p.is_file()
+    {
+        return Err(format!(
+            "--instructions-file '{}' does not exist or is not a regular file",
+            p.display()
+        ));
+    }
+    let load_global_instructions = !ephemeral && !no_instructions_file;
 
     let (secret, secret_source) = match secret {
         Some(s) => (s, SecretSource::CliOrEnv),
@@ -603,5 +627,7 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         tailscale_https_port,
         tailscale_bg,
         tailscale_bin,
+        instructions_file,
+        load_global_instructions,
     })
 }

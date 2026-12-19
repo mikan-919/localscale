@@ -20,6 +20,7 @@ mod git;
 mod gpu;
 mod http;
 mod impact;
+mod instructions;
 mod json;
 mod logging;
 mod mcp;
@@ -199,6 +200,9 @@ fn main() {
     }
 
     eprintln!("  oauth 2.1      : enabled (RFC 9728 / RFC 8414 / RFC 7591 / PKCE S256)");
+    if let Some(p) = crate::instructions::resolve_global_instructions_path(&config) {
+        eprintln!("  instructions   : {}", p.display());
+    }
     match &config.secret_source {
         SecretSource::CliOrEnv => {
             eprintln!("  passphrase     : (configured via --secret / env)");
@@ -956,6 +960,8 @@ mod tests {
             tailscale_https_port: 443,
             tailscale_bg: false,
             tailscale_bin: "tailscale".to_string(),
+            instructions_file: None,
+            load_global_instructions: false,
         }
     }
 
@@ -2783,6 +2789,7 @@ mod tests {
             inst.len()
         );
         for needle in [
+            "get_instructions",
             "outline_symbols",
             "pack_context",
             "impact_check",
@@ -2820,13 +2827,13 @@ mod tests {
             .expect("initialize(read-only) must return instructions");
         assert!(inst_ro.contains("read-only"), "{inst_ro}");
 
-        // 4. tools/list: 16 tools with exec, 13 tools with --no-exec; verify strict non-empty inputSchema
+        // 4. tools/list: 17 tools with exec, 14 tools with --no-exec; verify strict non-empty inputSchema
         let list_req = JsonValue::object(vec![
             ("jsonrpc", JsonValue::str("2.0")),
             ("id", JsonValue::int(2)),
             ("method", JsonValue::str("tools/list")),
         ]);
-        for (cfg, expected_len) in [(&cfg_rw, 16usize), (&cfg_noexec, 13usize)] {
+        for (cfg, expected_len) in [(&cfg_rw, 17usize), (&cfg_noexec, 14usize)] {
             let list_resp = dispatch_json_rpc_payload(&list_req, cfg, &tasks).unwrap();
             let tools = list_resp
                 .get("result")
@@ -2837,6 +2844,11 @@ mod tests {
                 })
                 .expect("tools/list must return tools array");
             assert_eq!(tools.len(), expected_len, "unexpected tool count");
+            assert_eq!(
+                tools[0].get("name").and_then(|v| v.as_str()),
+                Some("get_instructions"),
+                "get_instructions must be listed first in tools/list"
+            );
             for t in tools {
                 let name = t.get("name").and_then(|v| v.as_str()).unwrap();
                 let schema = t.get("inputSchema").expect("missing inputSchema");
@@ -2864,6 +2876,7 @@ mod tests {
                 );
             }
             for core_tool in [
+                "get_instructions",
                 "outline_symbols",
                 "pack_context",
                 "impact_check",
@@ -3764,6 +3777,156 @@ export const formatTag = (name: string): string => {
             impact.contains("[Recommended pack_context / apply_transaction Targets]"),
             "{impact}"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn get_instructions_layered_global_workspace_and_project_e2e() {
+        let tmp = env::temp_dir().join(format!(
+            "localscale_instructions_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+
+        let global_path = root.join("global_agents.md");
+        let ws_dir = root.join(".config").join("localscale");
+        let ws_path = ws_dir.join("AGENTS.md");
+        let repo_dir = root.join("repo_x");
+        let proj_path = repo_dir.join("AGENTS.md");
+        let proj_src = repo_dir.join("src");
+
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        fs::create_dir_all(&proj_src).unwrap();
+
+        fs::write(&global_path, "GLOBAL_RULE_V1\n").unwrap();
+        fs::write(&ws_path, "WORKSPACE_RULE_V1\n").unwrap();
+        fs::write(&proj_path, "PROJECT_RULE_V1\n").unwrap();
+
+        let mut cfg = test_config(root.clone(), false);
+        cfg.mounts = vec![WorkspaceMount {
+            name: "ws".to_string(),
+            path: root.clone(),
+            read_only: true,
+            explicit_name: false,
+        }];
+        cfg.instructions_file = Some(global_path.clone());
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+
+        // 0. initialize with active instructions file stays within compact 700..=1400 byte budget
+        let init_req = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(0)),
+            ("method", JsonValue::str("initialize")),
+            (
+                "params",
+                JsonValue::object(vec![("protocolVersion", JsonValue::str("2025-11-25"))]),
+            ),
+        ]);
+        let init_resp = dispatch_json_rpc_payload(&init_req, &cfg, &tasks).unwrap();
+        let inst_active = init_resp
+            .get("result")
+            .and_then(|r| r.get("instructions"))
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            (700..=1400).contains(&inst_active.len()),
+            "active instructions len out of range: {}",
+            inst_active.len()
+        );
+        assert!(
+            inst_active.contains("Custom host/workspace instructions are active"),
+            "{inst_active}"
+        );
+
+        let extract_text = |resp: &JsonValue| -> String {
+            let res = resp.get("result").unwrap();
+            assert_eq!(res.get("isError").and_then(|v| v.as_bool()), Some(false));
+            res.get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap()
+                .to_string()
+        };
+
+        // 1. Call with no args: returns global + workspace only
+        let req_global = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(1)),
+            ("method", JsonValue::str("tools/call")),
+            (
+                "params",
+                JsonValue::object(vec![
+                    ("name", JsonValue::str("get_instructions")),
+                    ("arguments", JsonValue::object(vec![])),
+                ]),
+            ),
+        ]);
+        let text1 = extract_text(&dispatch_json_rpc_payload(&req_global, &cfg, &tasks).unwrap());
+        let g1 = text1.find("GLOBAL_RULE_V1").expect("missing global rule");
+        let w1 = text1
+            .find("WORKSPACE_RULE_V1")
+            .expect("missing workspace rule");
+        assert!(g1 < w1, "global must precede workspace:\n{text1}");
+        assert!(
+            !text1.contains("PROJECT_RULE_V1"),
+            "project rule must not appear without path:\n{text1}"
+        );
+
+        // 2. Call with path = "repo_x/src": returns global -> workspace -> project
+        let req_proj = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(2)),
+            ("method", JsonValue::str("tools/call")),
+            (
+                "params",
+                JsonValue::object(vec![
+                    ("name", JsonValue::str("get_instructions")),
+                    (
+                        "arguments",
+                        JsonValue::object(vec![("path", JsonValue::str("repo_x/src"))]),
+                    ),
+                ]),
+            ),
+        ]);
+        let text2 = extract_text(&dispatch_json_rpc_payload(&req_proj, &cfg, &tasks).unwrap());
+        let g2 = text2.find("GLOBAL_RULE_V1").unwrap();
+        let w2 = text2.find("WORKSPACE_RULE_V1").unwrap();
+        let p2 = text2.find("PROJECT_RULE_V1").unwrap();
+        assert!(
+            g2 < w2 && w2 < p2,
+            "order must be global -> workspace -> project:\n{text2}"
+        );
+        assert_eq!(text2.matches("PROJECT_RULE_V1").count(), 1);
+        let old_proj_sha = sha256_hex_short(b"PROJECT_RULE_V1\n");
+        assert!(text2.contains(&old_proj_sha), "{text2}");
+
+        // 3. Deduplication: when instructions_file points to workspace AGENTS.md
+        let mut dedup_cfg = cfg.clone();
+        dedup_cfg.instructions_file = Some(ws_path.clone());
+        let text_dedup =
+            extract_text(&dispatch_json_rpc_payload(&req_proj, &dedup_cfg, &tasks).unwrap());
+        assert_eq!(
+            text_dedup.matches("WORKSPACE_RULE_V1").count(),
+            1,
+            "duplicate canonical path must be emitted only once:\n{text_dedup}"
+        );
+
+        // 4. Hot-reload: overwrite repo_x/AGENTS.md and verify new content + sha256 immediately
+        fs::write(&proj_path, "PROJECT_RULE_V2_RELOADED\n").unwrap();
+        let text3 = extract_text(&dispatch_json_rpc_payload(&req_proj, &cfg, &tasks).unwrap());
+        assert!(text3.contains("PROJECT_RULE_V2_RELOADED"), "{text3}");
+        assert!(!text3.contains("PROJECT_RULE_V1"), "{text3}");
+        let new_proj_sha = sha256_hex_short(b"PROJECT_RULE_V2_RELOADED\n");
+        assert_ne!(old_proj_sha, new_proj_sha);
+        assert!(text3.contains(&new_proj_sha), "{text3}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
