@@ -7,6 +7,8 @@ use crate::config::{
     Config, MAX_MCP_SESSIONS, SERVER_NAME, SERVER_VERSION, SUPPORTED_VERSIONS, now_unix,
 };
 use crate::crypto::random_hex;
+use crate::git::{git_inspect_tool_def, tool_git_inspect_ctx};
+use crate::impact::{impact_check_tool_def, tool_impact_check_ctx};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
 use crate::pack::{pack_context_tool_def, tool_pack_context_ctx};
@@ -613,31 +615,27 @@ fn build_instructions(config: &Config) -> String {
     let all_ro = config.effective_mounts().iter().all(|m| m.read_only);
     let base = concat!(
         "Localscale workspace MCP server. Minimize HTTP roundtrips by batching:\n",
-        "- Explore: Call `outline_symbols` on a file or directory first to get the symbol and line-number map in 1 RTT instead of full `read_file` sweeps. ",
-        "Then call `pack_context` to fetch multiple target symbols plus sibling signatures in one call (or use `read_file` with newline-separated paths to batch up to 16 files).\n",
-        "- Edit: For multi-hunk/multi-file changes or merging parallel subagent edits, use `apply_transaction` ",
-        "(`replace_symbol`, `edit`, `replace_lines`, `write`, `delete` in `operations`; atomic rollback on failure) instead of repeated `edit_file` calls."
+        "- Explore & Git: Use `outline_symbols` first for a 1-RTT symbol/line map, then `pack_context` for target symbols + sibling signatures (or batch `read_file` with newline-separated paths). Use shell-free `git_inspect` (`brief`, `diff`, `log`, `symbol_history`, `blame`) for Git status/history.\n",
+        "- Impact & Edit: Run `impact_check` before breaking signature/type edits. Batch multi-file or parallel symbol edits in `apply_transaction` (`replace_symbol`, `edit`, `replace_lines`, `write`, `delete`; atomic rollback)."
     );
     let tail = match (all_ro, config.allow_exec) {
         (false, true) => concat!(
-            " Pass `verify_command` to run checks inside the transaction, and `partial_promote: true` to quarantine a failing symbol while promoting valid ones.\n",
-            "- Async/GPU: Run long commands or GPU jobs via `run_command(background=true, gpu_budget_secs=...)`. ",
-            "Wait and inspect output with `collect_task(task_id=..., wait_secs=..., tail_lines=...)`; call `collect_task()` with no args for a 1-shot workspace/GPU/tasks briefing.\n",
+            " Use `verify_command` (or `fast_rmeta: true`), `isolation: \"cleanroom\"` for scratch verification, and `partial_promote: true` to quarantine bad symbols.\n",
+            "- Async/GPU: Use `run_command(background=true, gpu_budget_secs=...)` and `collect_task(task_id=..., wait_secs=..., tail_lines=...)` (or `collect_task()` for a briefing).\n",
             "- Mode: Workspace is read-write with shell execution enabled."
         ),
         (false, false) => concat!(
-            " Note: `verify_command` in `apply_transaction` is unavailable under `--no-exec`.\n",
-            "- Search: Use `find_files` and `search_text` for native glob/text discovery across the workspace.\n",
-            "- Mode: Workspace is read-write; shell execution is disabled (`--no-exec`). ",
-            "Do not call `run_command`, `collect_task`, or `stop_task`."
+            " (`verify_command`/`fast_rmeta` unavailable under `--no-exec`; `git_inspect` and `impact_check` work normally.)\n",
+            "- Search: Use `find_files` and `search_text`.\n",
+            "- Mode: Read-write with `--no-exec` (`run_command`, `collect_task`, `stop_task` disabled)."
         ),
         (true, true) => concat!(
             "\n- Mode: Workspace is read-only; mutations (`write_file`, `edit_file`, `move_path`, `delete_path`, `apply_transaction`) are blocked. ",
-            "Use `outline_symbols`, `pack_context`, `read_file`, `find_files`, `search_text`, and `list_dir`."
+            "Use `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
         ),
         (true, false) => concat!(
             "\n- Mode: Workspace is read-only and shell execution is disabled (`--no-exec`). ",
-            "Only read/search tools (`outline_symbols`, `pack_context`, `read_file`, `find_files`, `search_text`, `list_dir`) are permitted."
+            "Only `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
         ),
     };
     format!("{base}{tail}")
@@ -793,6 +791,8 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         ),
         outline_symbols_tool_def(),
         pack_context_tool_def(),
+        impact_check_tool_def(),
+        git_inspect_tool_def(),
         tool_def(
             "write_file",
             "Create or overwrite a UTF-8 text file inside a writable workspace mount, with optional CAS sha256 guard against concurrent edits.",
@@ -1197,6 +1197,8 @@ pub(crate) fn handle_tools_call(
         "search_text" => tool_search_text_ctx(args, config, ctx).map(ToolOutcome::Text),
         "outline_symbols" => tool_outline_symbols_ctx(args, config, ctx).map(ToolOutcome::Text),
         "pack_context" => tool_pack_context_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "impact_check" => tool_impact_check_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "git_inspect" => tool_git_inspect_ctx(args, config, ctx).map(ToolOutcome::Text),
         "write_file" => tool_write_file(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),

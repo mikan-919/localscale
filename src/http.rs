@@ -34,6 +34,7 @@ impl Drop for ConnectionSlot<'_> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct HttpRequest {
     pub(crate) method: String,
     pub(crate) path: String,

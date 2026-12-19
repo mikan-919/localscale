@@ -16,8 +16,10 @@
 
 mod config;
 mod crypto;
+mod git;
 mod gpu;
 mod http;
+mod impact;
 mod json;
 mod logging;
 mod mcp;
@@ -501,7 +503,7 @@ fn handle_single_request(
     if req.path == "/oauth/authorize" {
         return match req.method.as_str() {
             "GET" => handle_oauth_authorize_get(stream, req, state),
-            "POST" => handle_oauth_authorize_post(stream, req, &base_url, state),
+            "POST" => handle_oauth_authorize_post(stream, peer_addr, req, &base_url, state),
             _ => write_http_response(
                 stream,
                 405,
@@ -2783,7 +2785,10 @@ mod tests {
         for needle in [
             "outline_symbols",
             "pack_context",
+            "impact_check",
+            "git_inspect",
             "apply_transaction",
+            "cleanroom",
             "partial_promote",
             "gpu_budget_secs",
             "collect_task()",
@@ -2815,13 +2820,13 @@ mod tests {
             .expect("initialize(read-only) must return instructions");
         assert!(inst_ro.contains("read-only"), "{inst_ro}");
 
-        // 4. tools/list: 14 tools with exec, 11 tools with --no-exec; verify strict non-empty inputSchema
+        // 4. tools/list: 16 tools with exec, 13 tools with --no-exec; verify strict non-empty inputSchema
         let list_req = JsonValue::object(vec![
             ("jsonrpc", JsonValue::str("2.0")),
             ("id", JsonValue::int(2)),
             ("method", JsonValue::str("tools/list")),
         ]);
-        for (cfg, expected_len) in [(&cfg_rw, 14usize), (&cfg_noexec, 11usize)] {
+        for (cfg, expected_len) in [(&cfg_rw, 16usize), (&cfg_noexec, 13usize)] {
             let list_resp = dispatch_json_rpc_payload(&list_req, cfg, &tasks).unwrap();
             let tools = list_resp
                 .get("result")
@@ -2858,12 +2863,18 @@ mod tests {
                     "tool {name} inputSchema.additionalProperties"
                 );
             }
-            for p0 in ["outline_symbols", "pack_context", "apply_transaction"] {
+            for core_tool in [
+                "outline_symbols",
+                "pack_context",
+                "impact_check",
+                "git_inspect",
+                "apply_transaction",
+            ] {
                 assert!(
                     tools
                         .iter()
-                        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(p0)),
-                    "missing P0 tool {p0}"
+                        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(core_tool)),
+                    "missing tool {core_tool}"
                 );
             }
         }
@@ -3252,6 +3263,507 @@ export const formatTag = (name: string): string => {
             "broken beta must stay at original:\n{after_pp}"
         );
         assert!(!after_pp.contains("undefined_symbol_xyz"), "{after_pp}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cleanroom_isolation_and_per_ip_rate_limiter() {
+        use crate::oauth::{MAX_RATE_LIMIT_BUCKETS, extract_rate_limit_key};
+        use crate::tx::{
+            CleanroomWorkspace, FastRmetaOutcome, TxIsolation, detect_zero_dep_crate,
+            run_fast_rmeta,
+        };
+        use std::collections::{HashMap, HashSet};
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Part A: Backward-compatible global API
+        let mut rl = AuthRateLimiter::default();
+        let t = 1_000;
+        for _ in 0..(AUTH_FAIL_THRESHOLD - 1) {
+            assert_eq!(rl.record_failure(t), None);
+            assert_eq!(rl.check_locked(t), None);
+        }
+        assert_eq!(rl.record_failure(t), Some(AUTH_LOCKOUT_BASE_SECS));
+        assert_eq!(rl.check_locked(t + 5), Some(AUTH_LOCKOUT_BASE_SECS - 5));
+        rl.record_success();
+        assert_eq!(rl.check_locked(t), None);
+
+        // Part A: Per-client bucket isolation
+        let client_a = "ip:203.0.113.99";
+        let client_b = "ts:alice@example.com";
+        for _ in 0..AUTH_FAIL_THRESHOLD {
+            rl.record_failure_key(client_a, t);
+        }
+        assert_eq!(
+            rl.check_locked_key(client_a, t),
+            Some(AUTH_LOCKOUT_BASE_SECS)
+        );
+        assert_eq!(rl.check_locked_key(client_b, t), None);
+        assert_eq!(rl.check_locked_key("loopback", t), None);
+
+        // Part A: Header trust boundary (only trust proxy headers when TCP peer is loopback)
+        let mut req_headers = HttpRequest::default();
+        req_headers
+            .headers
+            .insert("x-forwarded-for".into(), "1.2.3.4, 5.6.7.8".into());
+        req_headers
+            .headers
+            .insert("tailscale-user-login".into(), "User@Example.com".into());
+
+        let direct_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 43210));
+        assert_eq!(
+            extract_rate_limit_key(Some(direct_peer), &req_headers),
+            "198.51.100.7"
+        );
+
+        let loopback_v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50000));
+        assert_eq!(
+            extract_rate_limit_key(Some(loopback_v4), &req_headers),
+            "ts:user@example.com"
+        );
+
+        let loopback_v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 50001, 0, 0));
+        let mut req_xff = HttpRequest::default();
+        req_xff.headers.insert(
+            "x-forwarded-for".into(),
+            "[2001:0db8::0001]:443, 10.0.0.1".into(),
+        );
+        assert_eq!(
+            extract_rate_limit_key(Some(loopback_v6), &req_xff),
+            "ip:2001:db8::1"
+        );
+
+        assert_eq!(
+            extract_rate_limit_key(Some(loopback_v4), &HttpRequest::default()),
+            "loopback"
+        );
+
+        // Part A: Bounded 256-bucket LRU eviction preserves active locked buckets
+        let mut lru = AuthRateLimiter::default();
+        let locked_key = "ip:10.0.0.1";
+        for _ in 0..AUTH_FAIL_THRESHOLD {
+            lru.record_failure_key(locked_key, 100);
+        }
+        for i in 1..MAX_RATE_LIMIT_BUCKETS {
+            lru.record_failure_key(&format!("ip:192.0.2.{i}"), 100);
+        }
+        assert_eq!(lru.bucket_count(), MAX_RATE_LIMIT_BUCKETS);
+        lru.record_failure_key("ip:198.51.100.250", 110);
+        assert_eq!(lru.bucket_count(), MAX_RATE_LIMIT_BUCKETS);
+        assert!(lru.check_locked_key(locked_key, 110).is_some());
+        assert!(!lru.buckets.contains_key("ip:192.0.2.1"));
+
+        // Part B: Cleanroom staging & fast_rmeta + full apply_transaction E2E
+        let base = env::temp_dir().join(format!(
+            "localscale_tx_cleanroom_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("target/debug")).unwrap();
+        fs::write(base.join("target/debug/should_skip"), b"skip").unwrap();
+        let root = fs::canonicalize(&base).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+        let orig_lib = b"pub fn greet() -> &'static str {\n    \"ok\"\n}\n\npub fn add_one(v: i32) -> i32 {\n    v + 1\n}\n";
+        let orig_main = b"fn main() {\n    let _ = (demo_app::greet(), demo_app::add_one(1));\n}\n";
+        fs::write(root.join("src/lib.rs"), orig_lib).unwrap();
+        fs::write(root.join("src/main.rs"), orig_main).unwrap();
+
+        let mut bad_writes = HashMap::new();
+        bad_writes.insert(
+            root.join("src/lib.rs"),
+            b"pub fn greet() -> u32 { \"not_a_u32\" }\n".to_vec(),
+        );
+        let cleanroom_path;
+        {
+            let ws = CleanroomWorkspace::create(&root, &bad_writes, &HashSet::new()).unwrap();
+            cleanroom_path = ws.root.clone();
+            assert!(!ws.root.join("target").exists());
+            assert_eq!(ws.staged_count, 1);
+            match run_fast_rmeta(&ws.root) {
+                FastRmetaOutcome::Executed(res) => assert_ne!(res.exit_code, 0),
+                FastRmetaOutcome::Ineligible(r) => panic!("expected eligible, got: {r}"),
+            }
+        }
+        assert!(!cleanroom_path.exists());
+        assert_eq!(fs::read(root.join("src/lib.rs")).unwrap(), orig_lib);
+
+        // E2E apply_transaction in cleanroom + fast_rmeta mode:
+        // 1) Failed edit never touches live src/lib.rs (mtime & bytes unchanged)
+        let mtime_before = fs::metadata(root.join("src/lib.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let cfg = test_config(root.clone(), true);
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+
+        let fail_req = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(1)),
+            ("method", JsonValue::str("tools/call")),
+            (
+                "params",
+                JsonValue::object(vec![
+                    ("name", JsonValue::str("apply_transaction")),
+                    (
+                        "arguments",
+                        JsonValue::object(vec![
+                            (
+                                "operations",
+                                JsonValue::Array(vec![JsonValue::object(vec![
+                                    ("op", JsonValue::str("replace_symbol")),
+                                    ("path", JsonValue::str("src/lib.rs")),
+                                    ("symbol", JsonValue::str("greet")),
+                                    (
+                                        "new_code",
+                                        JsonValue::str("pub fn greet() -> u32 {\n    \"bad\"\n}"),
+                                    ),
+                                ])]),
+                            ),
+                            ("isolation", JsonValue::str("cleanroom")),
+                            ("fast_rmeta", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let fail_resp = dispatch_json_rpc_payload(&fail_req, &cfg, &tasks).unwrap();
+        let fail_res = fail_resp.get("result").unwrap();
+        assert_eq!(
+            fail_res.get("isError").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let mtime_after = fs::metadata(root.join("src/lib.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "cleanroom failure must not touch live file mtime"
+        );
+        assert_eq!(fs::read(root.join("src/lib.rs")).unwrap(), orig_lib);
+
+        // 2) Cleanroom + fast_rmeta + partial_promote: healthy add_one promoted, broken greet quarantined
+        let pp_req = JsonValue::object(vec![
+            ("jsonrpc", JsonValue::str("2.0")),
+            ("id", JsonValue::int(2)),
+            ("method", JsonValue::str("tools/call")),
+            (
+                "params",
+                JsonValue::object(vec![
+                    ("name", JsonValue::str("apply_transaction")),
+                    (
+                        "arguments",
+                        JsonValue::object(vec![
+                            (
+                                "operations",
+                                JsonValue::Array(vec![
+                                    JsonValue::object(vec![
+                                        ("op", JsonValue::str("replace_symbol")),
+                                        ("agent_id", JsonValue::str("bad_greet")),
+                                        ("path", JsonValue::str("src/lib.rs")),
+                                        ("symbol", JsonValue::str("greet")),
+                                        (
+                                            "new_code",
+                                            JsonValue::str(
+                                                "pub fn greet() -> &'static str {\n    missing_ident_999\n}",
+                                            ),
+                                        ),
+                                    ]),
+                                    JsonValue::object(vec![
+                                        ("op", JsonValue::str("replace_symbol")),
+                                        ("agent_id", JsonValue::str("good_add")),
+                                        ("path", JsonValue::str("src/lib.rs")),
+                                        ("symbol", JsonValue::str("add_one")),
+                                        (
+                                            "new_code",
+                                            JsonValue::str(
+                                                "pub fn add_one(v: i32) -> i32 {\n    v + 10\n}",
+                                            ),
+                                        ),
+                                    ]),
+                                ]),
+                            ),
+                            ("isolation", JsonValue::str("cleanroom")),
+                            ("fast_rmeta", JsonValue::Bool(true)),
+                            ("partial_promote", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let pp_resp = dispatch_json_rpc_payload(&pp_req, &cfg, &tasks).unwrap();
+        let pp_res = pp_resp.get("result").unwrap();
+        assert_eq!(
+            pp_res.get("isError").and_then(|v| v.as_bool()),
+            Some(false),
+            "cleanroom partial_promote failed: {:?}",
+            pp_res
+        );
+        let updated_lib = fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        assert!(updated_lib.contains("v + 10"), "{updated_lib}");
+        assert!(updated_lib.contains("\"ok\""), "{updated_lib}");
+        assert!(!updated_lib.contains("missing_ident_999"), "{updated_lib}");
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nedition = \"2024\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        assert!(detect_zero_dep_crate(&root).is_err());
+        assert_eq!(TxIsolation::parse(None).unwrap(), TxIsolation::InPlace);
+        assert_eq!(
+            TxIsolation::parse(Some("in_place")).unwrap(),
+            TxIsolation::InPlace
+        );
+        assert_eq!(
+            TxIsolation::parse(Some("cleanroom")).unwrap(),
+            TxIsolation::Cleanroom
+        );
+        assert!(TxIsolation::parse(Some("bogus")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_git_inspect_and_impact_check_e2e() {
+        use std::process::Command;
+
+        let tmp = env::temp_dir().join(format!("localscale_p1_e2e_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo_a = tmp.join("repo_a");
+        let repo_b = tmp.join("repo_b");
+        fs::create_dir_all(repo_a.join("src")).unwrap();
+        fs::create_dir_all(repo_b.join("src")).unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let repo_a = root.join("repo_a");
+        let repo_b = root.join("repo_b");
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git must be installed");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&repo_a, &["init", "-b", "main"]);
+        fs::write(
+            repo_a.join("src/core.rs"),
+            "pub fn compute_score(x: i32) -> i32 {\n    x + 1\n}\n\npub fn helper_tag() -> &'static str {\n    \"v1\"\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_a.join("src/service.rs"),
+            "use crate::core::compute_score;\n\n// Mention compute_score in a doc comment\npub fn run_pipeline(v: i32) -> i32 {\n    compute_score(v) * 2\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_a.join("src/api.rs"),
+            "use crate::service::run_pipeline;\n\npub fn dispatch_request(input: i32) -> i32 {\n    run_pipeline(input)\n}\n\n#[cfg(test)]\nmod tests {\n    use crate::core::compute_score;\n    #[test]\n    fn test_score() {\n        assert_eq!(compute_score(3), 4);\n    }\n}\n",
+        )
+        .unwrap();
+        run_git(&repo_a, &["add", "."]);
+        run_git(&repo_a, &["commit", "-m", "initial commit"]);
+
+        // Second commit modifying compute_score so symbol_history has 2 commits
+        fs::write(
+            repo_a.join("src/core.rs"),
+            "pub fn compute_score(x: i32) -> i32 {\n    x + 10\n}\n\npub fn helper_tag() -> &'static str {\n    \"v1\"\n}\n",
+        )
+        .unwrap();
+        run_git(&repo_a, &["add", "src/core.rs"]);
+        run_git(&repo_a, &["commit", "-m", "bump compute_score offset"]);
+
+        // Unstaged working tree modification + untracked file
+        fs::write(
+            repo_a.join("src/core.rs"),
+            "pub fn compute_score(x: i32) -> i32 {\n    x + 20\n}\n\npub fn helper_tag() -> &'static str {\n    \"v2\"\n}\n",
+        )
+        .unwrap();
+        fs::write(repo_a.join("NOTES.txt"), "scratch\n").unwrap();
+
+        // Sibling repo_b with same symbol name to verify .git auto-scoping isolation
+        run_git(&repo_b, &["init", "-b", "main"]);
+        fs::write(
+            repo_b.join("src/other.rs"),
+            "pub fn unrelated_repo_b() -> i32 {\n    compute_score(999)\n}\n",
+        )
+        .unwrap();
+
+        // Configure read-only + --no-exec to prove both tools work safely under maximum lockdown
+        let mut cfg_ro_noexec = test_config(root.clone(), false);
+        cfg_ro_noexec.mounts =
+            vec![WorkspaceMount::parse_spec(&root.to_string_lossy(), true).unwrap()];
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+
+        let call_tool = |id: i64, name: &str, args: JsonValue| -> (bool, String) {
+            let req = JsonValue::object(vec![
+                ("jsonrpc", JsonValue::str("2.0")),
+                ("id", JsonValue::int(id)),
+                ("method", JsonValue::str("tools/call")),
+                (
+                    "params",
+                    JsonValue::object(vec![("name", JsonValue::str(name)), ("arguments", args)]),
+                ),
+            ]);
+            let resp = dispatch_json_rpc_payload(&req, &cfg_ro_noexec, &tasks).unwrap();
+            let res = resp.get("result").expect("expected JSON-RPC result");
+            let is_err = res
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = res
+                .get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (is_err, text)
+        };
+
+        // 1. git_inspect brief under --no-exec + read-only mount
+        let (is_err, brief) = call_tool(
+            1,
+            "git_inspect",
+            JsonValue::object(vec![
+                ("mode", JsonValue::str("brief")),
+                ("cwd", JsonValue::str("repo_a")),
+            ]),
+        );
+        assert!(!is_err, "git_inspect brief failed: {brief}");
+        assert!(brief.contains("branch: main"), "{brief}");
+        assert!(brief.contains("bump compute_score offset"), "{brief}");
+        assert!(brief.contains("unstaged=1"), "{brief}");
+        assert!(brief.contains("untracked=1"), "{brief}");
+
+        // 2. git_inspect diff
+        let (is_err, diff) = call_tool(
+            2,
+            "git_inspect",
+            JsonValue::object(vec![
+                ("mode", JsonValue::str("diff")),
+                ("cwd", JsonValue::str("repo_a")),
+                ("path", JsonValue::str("repo_a/src/core.rs")),
+            ]),
+        );
+        assert!(!is_err, "git_inspect diff failed: {diff}");
+        assert!(diff.contains("+    x + 20"), "{diff}");
+
+        // 3. git_inspect symbol_history by symbol name (auto-resolves compute_score lines -> git log -L)
+        let (is_err, hist) = call_tool(
+            3,
+            "git_inspect",
+            JsonValue::object(vec![
+                ("mode", JsonValue::str("symbol_history")),
+                ("cwd", JsonValue::str("repo_a")),
+                ("path", JsonValue::str("repo_a/src/core.rs")),
+                ("symbol", JsonValue::str("compute_score")),
+            ]),
+        );
+        assert!(!is_err, "git_inspect symbol_history failed: {hist}");
+        assert!(hist.contains("fn compute_score"), "{hist}");
+        assert!(hist.contains("bump compute_score offset"), "{hist}");
+        assert!(hist.contains("initial commit"), "{hist}");
+
+        // 4. git_inspect blame by symbol name
+        let (is_err, blame) = call_tool(
+            4,
+            "git_inspect",
+            JsonValue::object(vec![
+                ("mode", JsonValue::str("blame")),
+                ("cwd", JsonValue::str("repo_a")),
+                ("path", JsonValue::str("repo_a/src/core.rs")),
+                ("symbol", JsonValue::str("helper_tag")),
+            ]),
+        );
+        assert!(!is_err, "git_inspect blame failed: {blame}");
+        assert!(blame.contains("fn helper_tag"), "{blame}");
+
+        // 5. git_inspect rejects option injection on base_ref
+        let (is_err, bad_ref) = call_tool(
+            5,
+            "git_inspect",
+            JsonValue::object(vec![
+                ("mode", JsonValue::str("log")),
+                ("cwd", JsonValue::str("repo_a")),
+                ("base_ref", JsonValue::str("--output=/tmp/pwn")),
+            ]),
+        );
+        assert!(
+            is_err,
+            "leading '-' in base_ref must be rejected: {bad_ref}"
+        );
+        assert!(bad_ref.contains("leading '-' is forbidden"), "{bad_ref}");
+
+        // 6. impact_check 2-hop blast radius + .git auto-scoping + signature arity warning
+        let (is_err, impact) = call_tool(
+            6,
+            "impact_check",
+            JsonValue::object(vec![
+                (
+                    "targets",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("path", JsonValue::str("repo_a/src/core.rs")),
+                        ("symbol", JsonValue::str("compute_score")),
+                        (
+                            "proposed_signature",
+                            JsonValue::str("pub fn compute_score(x: i32, weight: i32) -> i32"),
+                        ),
+                    ])]),
+                ),
+                ("hops", JsonValue::int(2)),
+            ]),
+        );
+        assert!(!is_err, "impact_check failed: {impact}");
+        assert!(
+            impact.contains("Signature Warning"),
+            "expected parameter count change warning:\n{impact}"
+        );
+        assert!(
+            impact.contains("run_pipeline"),
+            "expected Hop 1 caller run_pipeline:\n{impact}"
+        );
+        assert!(
+            impact.contains("[Imports]"),
+            "expected Imports classification:\n{impact}"
+        );
+        assert!(
+            impact.contains("[Test Callers]") && impact.contains("mod tests"),
+            "expected Test Callers classification:\n{impact}"
+        );
+        assert!(
+            impact.contains("[Transitive Impact (Hop 2)]") && impact.contains("dispatch_request"),
+            "expected Hop 2 transitive caller dispatch_request:\n{impact}"
+        );
+        assert!(
+            !impact.contains("unrelated_repo_b"),
+            "auto-scoping to repo_a/.git must exclude sibling repo_b:\n{impact}"
+        );
+        assert!(
+            impact.contains("[Recommended pack_context / apply_transaction Targets]"),
+            "{impact}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -218,6 +218,14 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 .and_then(|v| v.as_str())
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
+            let isolation = args
+                .get("isolation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("in_place");
+            let fast_rmeta = args
+                .get("fast_rmeta")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let partial = args
                 .get("partial_promote")
                 .and_then(|v| v.as_bool())
@@ -226,7 +234,52 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 .get("dry_run")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            format!("operations={ops} verify={has_verify} partial={partial} dry_run={dry}")
+            format!(
+                "operations={ops} isolation={} verify={has_verify} fast_rmeta={fast_rmeta} partial={partial} dry_run={dry}",
+                truncate_log_val(isolation, 16)
+            )
+        }
+        "git_inspect" => {
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("brief");
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");
+            match (
+                args.get("path").and_then(|v| v.as_str()),
+                args.get("symbol").and_then(|v| v.as_str()),
+            ) {
+                (Some(p), Some(s)) => format!(
+                    "mode={} cwd={} path={} symbol={:?}",
+                    truncate_log_val(mode, 24),
+                    truncate_log_val(cwd, 60),
+                    truncate_log_val(p, 80),
+                    truncate_log_val(s, 64)
+                ),
+                (Some(p), None) => format!(
+                    "mode={} cwd={} path={}",
+                    truncate_log_val(mode, 24),
+                    truncate_log_val(cwd, 60),
+                    truncate_log_val(p, 80)
+                ),
+                _ => format!(
+                    "mode={} cwd={}",
+                    truncate_log_val(mode, 24),
+                    truncate_log_val(cwd, 80)
+                ),
+            }
+        }
+        "impact_check" => {
+            let targets = match args.get("targets") {
+                Some(JsonValue::Array(a)) => a.len(),
+                _ => 0,
+            };
+            let hops = args.get("hops").and_then(|v| v.as_u64()).unwrap_or(1);
+            let scope = args
+                .get("scope_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            format!(
+                "targets={targets} hops={hops} scope={}",
+                truncate_log_val(scope, 80)
+            )
         }
         _ => String::new(),
     }

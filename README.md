@@ -142,11 +142,13 @@ localscale --ephemeral
 | `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / `include_hidden` / `context_lines` / バイナリ自動スキップ） |
 | `outline_symbols` | ファイル・ディレクトリの高速シンボル＆行番号・`sha256` マップ抽出（Rust / CUDA / C++ / TypeScript / Python 対応、最大16パス一括指定可） |
 | `pack_context` | 複数ファイル・複数シンボルのコード本文＋ファイル先頭 `use`/`import`＋同一ファイル内の型・兄弟シグネチャ＋1-hop 呼び出し箇所を 1 RTT で高密度抽出 |
+| `impact_check` | シグネチャ・型変更前の 1〜2 hop 影響範囲（Blast-Radius）解析（直接呼び出し・`use`/`import`・テスト呼び出し・推移的呼び出し元の分類と編集チェックリスト生成、`.git` ルート自動スコープ対応） |
+| `git_inspect` | シェル不要（`--no-exec`・読み取り専用マウント対応）の構造化 Git インスペクタ（`brief` / `diff` / `log` / シンボル名自動解決付き `symbol_history` (`git log -L`) / `blame`） |
 | `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成・`expected_sha256` CAS ガード対応） |
 | `edit_file` | 一意一致・全置換・行範囲置換または `edits` 配列による複数箇所アトミック編集（`expected_sha256` CAS ガード対応） |
 | `move_path` | ワークスペース内でのファイル・ディレクトリの移動・リネーム（`overwrite` / `create_dirs` 対応） |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
-| `apply_transaction` | 複数ファイル編集および同一ファイル並列シンボル置換（`replace_symbol`）の 1 RTT 原子的適用（`verify_command` 検証・失敗時自動ロールバック・`partial_promote` による故障シンボル隔離＆部分昇格対応） |
+| `apply_transaction` | 複数ファイル編集および同一ファイル並列シンボル置換（`replace_symbol`）の 1 RTT 原子的適用（`isolation: "cleanroom"` RAM/一時領域ステージング検証・ゼロ依存 Rust 用 `fast_rmeta` 高速検証・失敗時自動ロールバック・`partial_promote` 故障シンボル隔離対応） |
 | `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、`--no-exec` で無効化可） |
 | `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・UTF-8 境界保護付き増分オフセット読取・省略で一覧表示） |
 | `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |
@@ -154,7 +156,7 @@ localscale --ephemeral
 ## 状態永続化とセキュリティ
 
 - **パーミッション**: 状態ディレクトリは `0700`、状態ファイル（`secret`, `oauth_state.json`）は `0600` で一時ファイル経由の原子的リネーム書き込みを行います。
-- **認証保護**: OAuth 承認フォームは単回使用の CSRF トークンを検証し、パスフレーズの連続失敗（5回〜）で指数バックオフのロックアウト（30s〜300s / HTTP `429`）が発動します。
+- **認証保護**: OAuth 承認フォームは単回使用の CSRF トークンを検証し、クライアントバケット別（Loopback プロキシ経由時は `Tailscale-User-Login` / `X-Forwarded-For`、直接接続時は接続元 IP、256 LRU バケット）でパスフレーズの連続失敗（5回〜）に対する指数バックオフロックアウト（30s〜300s / HTTP `429`）が発動するため、外部からの試行で正規ユーザーが巻き添えロックアウトされません。
 - **DoS 緩和**: 最大同時接続数（64）、DCR クライアント登録数（128）、保留中コード/CSRF トークン数（各 256）に上限を設けています。
 - **監査ログ**: ツール実行・OAuth 操作・認証拒否・レート制限を `[YYYY-MM-DDTHH:MM:SSZ] [audit]` / `[security]` 形式で標準エラー出力へ記録します（シークレット・トークン本体は記録しません）。
 
@@ -165,7 +167,12 @@ localscale --ephemeral
 - `tailscale.rs`: `tailscale status --json` 解析・子プロセス管理・シグナル処理
 - `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
 - `http.rs`: HTTP/1.1 パーサ（chunked 対応）・レスポンス生成・Host 検証・同時接続制御
-- `mcp.rs`: JSON-RPC 2.0 ディスパッチャ・MCP ツール定義
+- `mcp.rs`: JSON-RPC 2.0 ディスパッチャ・MCP ツール定義・Turn-0 `instructions`
+- `symbols.rs`: 多言語パーサレスシンボル・行範囲スキャナ（`outline_symbols`）
+- `pack.rs`: 複数ファイル・複数シンボル高密度コンテキスト抽出（`pack_context`）
+- `impact.rs`: 1〜2 hop シンボル影響範囲解析・編集対象チェックリスト生成（`impact_check`）
+- `git.rs`: シェル不要の読み取り専用構造化 Git インスペクタ（`git_inspect`）
+- `tx.rs`: 原子的マルチファイル／並列シンボルマージ・クリーンルーム／`fast_rmeta` 検証・部分昇格エンジン（`apply_transaction`）
 - `tools.rs`: パスサンドボックス・ファイル操作・ネイティブ検索・同期コマンド実行
 - `tasks.rs`: バックグラウンドタスク管理・差分出力バッファ・停止・シャットダウン時一括終了
 - `logging.rs`: 監査ログ・セキュリティログ・引数要約

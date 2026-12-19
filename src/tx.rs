@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{Config, MAX_CMD_OUTPUT_BYTES};
 use crate::crypto::{sha256_hex_full, sha256_hex_short};
@@ -27,6 +29,457 @@ const MAX_DIAGNOSTIC_LINES: usize = 64;
 /// Process-wide serializer so concurrent HTTP requests cannot race while
 /// applying, verifying, or rolling back workspace transactions.
 static TX_MUTEX: Mutex<()> = Mutex::new(());
+static CLEANROOM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxIsolation {
+    InPlace,
+    Cleanroom,
+}
+
+impl TxIsolation {
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("in_place") => Ok(Self::InPlace),
+            Some("cleanroom") => Ok(Self::Cleanroom),
+            Some(other) => Err(format!(
+                "invalid isolation mode '{other}' (expected 'in_place' or 'cleanroom')"
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ZeroDepCrateInfo {
+    pub(crate) crate_name: String,
+    pub(crate) edition: String,
+    pub(crate) has_lib: bool,
+    pub(crate) has_main: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FastRmetaResult {
+    pub(crate) exit_code: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) duration_ms: u128,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FastRmetaOutcome {
+    Executed(FastRmetaResult),
+    Ineligible(String),
+}
+
+pub(crate) struct CleanroomWorkspace {
+    pub(crate) root: PathBuf,
+    pub(crate) staged_count: usize,
+}
+
+impl Drop for CleanroomWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl CleanroomWorkspace {
+    pub(crate) fn create(
+        source_root: &Path,
+        staged_writes: &HashMap<PathBuf, Vec<u8>>,
+        deleted_paths: &HashSet<PathBuf>,
+    ) -> Result<Self, String> {
+        let canon_source =
+            fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+        let root = allocate_cleanroom_dir()?;
+        let mut guard = Self {
+            root,
+            staged_count: 0,
+        };
+
+        let mut rel_writes: HashMap<PathBuf, &[u8]> = HashMap::with_capacity(staged_writes.len());
+        for (k, bytes) in staged_writes {
+            let rel = strip_root_flexible(k, source_root, &canon_source).ok_or_else(|| {
+                format!(
+                    "cleanroom staging error: modified path '{}' is outside verification root '{}'",
+                    k.display(),
+                    source_root.display()
+                )
+            })?;
+            rel_writes.insert(rel, bytes.as_slice());
+        }
+
+        let mut rel_deletes: HashSet<PathBuf> = HashSet::with_capacity(deleted_paths.len());
+        for k in deleted_paths {
+            let rel = strip_root_flexible(k, source_root, &canon_source).ok_or_else(|| {
+                format!(
+                    "cleanroom staging error: deleted path '{}' is outside verification root '{}'",
+                    k.display(),
+                    source_root.display()
+                )
+            })?;
+            rel_deletes.insert(rel);
+        }
+
+        mirror_cleanroom_tree(
+            &canon_source,
+            &canon_source,
+            &guard.root,
+            &rel_writes,
+            &rel_deletes,
+        )?;
+
+        let mut staged_count = 0usize;
+        for (rel, bytes) in &rel_writes {
+            let dst = guard.root.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "cleanroom create_dir_all failed for '{}': {e}",
+                        dst.display()
+                    )
+                })?;
+            }
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+            fs::write(&dst, bytes)
+                .map_err(|e| format!("cleanroom write failed for '{}': {e}", dst.display()))?;
+            staged_count += 1;
+        }
+        guard.staged_count = staged_count;
+        Ok(guard)
+    }
+}
+
+fn allocate_cleanroom_dir() -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = CLEANROOM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir_name = format!("localscale_cleanroom_{pid}_{nanos}_{seq}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            let candidate = shm.join(&dir_name);
+            if fs::create_dir(&candidate).is_ok() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    let fallback = env::temp_dir().join(&dir_name);
+    fs::create_dir_all(&fallback)
+        .map_err(|e| format!("failed to create cleanroom temp directory: {e}"))?;
+    Ok(fallback)
+}
+
+fn strip_root_flexible(path: &Path, raw_root: &Path, canon_root: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(raw_root) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(rel) = path.strip_prefix(canon_root) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(canon_p) = fs::canonicalize(path)
+        && let Ok(rel) = canon_p.strip_prefix(canon_root)
+    {
+        return Some(rel.to_path_buf());
+    }
+    let mut suffix_parts = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        suffix_parts.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+    let canon_existing = fs::canonicalize(cur).ok()?;
+    let mut rel = canon_existing.strip_prefix(canon_root).ok()?.to_path_buf();
+    for part in suffix_parts.into_iter().rev() {
+        rel.push(part);
+    }
+    Some(rel)
+}
+
+fn is_skipped_cleanroom_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | ".venv"
+            | "__pycache__"
+            | ".direnv"
+            | ".rmeta_out"
+            | ".mypy_cache"
+            | ".pytest_cache"
+    )
+}
+
+fn mirror_cleanroom_tree(
+    base_root: &Path,
+    cur_src: &Path,
+    dst_root: &Path,
+    rel_writes: &HashMap<PathBuf, &[u8]>,
+    rel_deletes: &HashSet<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur_src)
+        .map_err(|e| format!("cleanroom read_dir failed on '{}': {e}", cur_src.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("cleanroom dir entry error: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("cleanroom file_type error: {e}"))?;
+        let src_path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+
+        if file_type.is_dir() {
+            if is_skipped_cleanroom_dir(&name_str) {
+                continue;
+            }
+            mirror_cleanroom_tree(base_root, &src_path, dst_root, rel_writes, rel_deletes)?;
+        } else if file_type.is_file() {
+            let Ok(rel) = src_path.strip_prefix(base_root) else {
+                continue;
+            };
+            let rel_buf = rel.to_path_buf();
+            if rel_deletes.contains(&rel_buf) || rel_writes.contains_key(&rel_buf) {
+                continue;
+            }
+            let dst_path = dst_root.join(&rel_buf);
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "cleanroom create_dir_all failed for '{}': {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            if fs::hard_link(&src_path, &dst_path).is_err() {
+                fs::copy(&src_path, &dst_path).map_err(|e| {
+                    format!(
+                        "cleanroom copy fallback failed '{}' -> '{}': {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_escape = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '\\' if in_double && !prev_escape => {
+                prev_escape = true;
+                continue;
+            }
+            '"' if !in_single && !prev_escape => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+        prev_escape = false;
+    }
+    line
+}
+
+fn unquote_toml_value(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(inner.to_string());
+    }
+    None
+}
+
+pub(crate) fn detect_zero_dep_crate(root: &Path) -> Result<ZeroDepCrateInfo, String> {
+    let cargo_toml_path = root.join("Cargo.toml");
+    if !cargo_toml_path.is_file() {
+        return Err("missing Cargo.toml".to_string());
+    }
+    if root.join("build.rs").is_file() {
+        return Err("has build.rs".to_string());
+    }
+    let content = fs::read_to_string(&cargo_toml_path)
+        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+
+    let mut section = String::new();
+    let mut package_name: Option<String> = None;
+    let mut edition = "2021".to_string();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim().to_string();
+            if section == "workspace" {
+                return Err("workspace manifest not eligible for fast_rmeta".to_string());
+            }
+            if section.starts_with("dependencies.")
+                || section.starts_with("build-dependencies.")
+                || section.starts_with("target.")
+            {
+                return Err(format!("non-empty dependency table [{section}]"));
+            }
+            continue;
+        }
+
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            match section.as_str() {
+                "package" => match key {
+                    "name" => package_name = unquote_toml_value(val),
+                    "edition" => {
+                        if let Some(ed) = unquote_toml_value(val) {
+                            edition = ed;
+                        } else {
+                            return Err(
+                                "non-literal edition (e.g. workspace inheritance)".to_string()
+                            );
+                        }
+                    }
+                    "build" => return Err("custom build script declared".to_string()),
+                    _ => {}
+                },
+                "dependencies" | "build-dependencies" => {
+                    return Err(format!("has entry in [{section}]: {key}"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let package_name =
+        package_name.ok_or_else(|| "missing package.name in Cargo.toml".to_string())?;
+    if !matches!(edition.as_str(), "2015" | "2018" | "2021" | "2024") {
+        return Err(format!("unsupported rust edition: {edition}"));
+    }
+    let has_lib = root.join("src/lib.rs").is_file();
+    let has_main = root.join("src/main.rs").is_file();
+    if !has_lib && !has_main {
+        return Err("neither src/lib.rs nor src/main.rs found".to_string());
+    }
+    let crate_name = package_name.replace('-', "_");
+
+    Ok(ZeroDepCrateInfo {
+        crate_name,
+        edition,
+        has_lib,
+        has_main,
+    })
+}
+
+pub(crate) fn run_fast_rmeta(cleanroom_root: &Path) -> FastRmetaOutcome {
+    let info = match detect_zero_dep_crate(cleanroom_root) {
+        Ok(i) => i,
+        Err(reason) => return FastRmetaOutcome::Ineligible(reason),
+    };
+
+    let out_dir = cleanroom_root.join(".rmeta_out");
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        return FastRmetaOutcome::Ineligible(format!("failed to create .rmeta_out: {e}"));
+    }
+
+    let start = Instant::now();
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut last_code = 0;
+
+    let lib_rmeta = out_dir.join(format!("lib{}.rmeta", info.crate_name));
+    if info.has_lib {
+        let output = Command::new("rustc")
+            .arg("--edition")
+            .arg(&info.edition)
+            .arg("--crate-name")
+            .arg(&info.crate_name)
+            .arg("--crate-type")
+            .arg("lib")
+            .arg("--error-format=json")
+            .arg("--emit=metadata")
+            .arg("-o")
+            .arg(&lib_rmeta)
+            .arg(cleanroom_root.join("src/lib.rs"))
+            .current_dir(cleanroom_root)
+            .output();
+        match output {
+            Ok(out) => {
+                combined_stdout.push_str(&String::from_utf8_lossy(&out.stdout));
+                combined_stderr.push_str(&String::from_utf8_lossy(&out.stderr));
+                last_code = out.status.code().unwrap_or(1);
+                if last_code != 0 {
+                    let _ = fs::remove_dir_all(&out_dir);
+                    return FastRmetaOutcome::Executed(FastRmetaResult {
+                        exit_code: last_code,
+                        stdout: combined_stdout,
+                        stderr: combined_stderr,
+                        duration_ms: start.elapsed().as_millis(),
+                    });
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&out_dir);
+                return FastRmetaOutcome::Ineligible(format!("failed to spawn rustc: {e}"));
+            }
+        }
+    }
+
+    if info.has_main {
+        let bin_rmeta = out_dir.join(format!("{}.rmeta", info.crate_name));
+        let mut cmd = Command::new("rustc");
+        cmd.arg("--edition")
+            .arg(&info.edition)
+            .arg("--crate-name")
+            .arg(&info.crate_name)
+            .arg("--crate-type")
+            .arg("bin")
+            .arg("--error-format=json")
+            .arg("--emit=metadata");
+        if info.has_lib {
+            cmd.arg("--extern")
+                .arg(format!("{}={}", info.crate_name, lib_rmeta.display()));
+        }
+        cmd.arg("-o")
+            .arg(&bin_rmeta)
+            .arg(cleanroom_root.join("src/main.rs"))
+            .current_dir(cleanroom_root);
+        match cmd.output() {
+            Ok(out) => {
+                combined_stdout.push_str(&String::from_utf8_lossy(&out.stdout));
+                combined_stderr.push_str(&String::from_utf8_lossy(&out.stderr));
+                last_code = out.status.code().unwrap_or(1);
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&out_dir);
+                return FastRmetaOutcome::Ineligible(format!("failed to spawn rustc: {e}"));
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&out_dir);
+    FastRmetaOutcome::Executed(FastRmetaResult {
+        exit_code: last_code,
+        stdout: combined_stdout,
+        stderr: combined_stderr,
+        duration_ms: start.elapsed().as_millis(),
+    })
+}
 
 #[derive(Clone, Debug)]
 struct EditHunk {
@@ -134,6 +587,8 @@ struct ParsedTxRequest {
     verify_command: Option<String>,
     verify_cwd: String,
     verify_timeout_secs: u64,
+    isolation: TxIsolation,
+    fast_rmeta: bool,
     isolate_cargo_target: bool,
     rollback_on_failure: bool,
     partial_promote: bool,
@@ -323,6 +778,32 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                             int_prop("Timeout in seconds for verify_command"),
                         ),
                         (
+                            "isolation",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("string")),
+                                (
+                                    "enum",
+                                    JsonValue::Array(vec![
+                                        JsonValue::str("in_place"),
+                                        JsonValue::str("cleanroom"),
+                                    ]),
+                                ),
+                                ("default", JsonValue::str("in_place")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Verification isolation mode: 'in_place' (default) or 'cleanroom' (stages hardlinks + edits in /dev/shm or temp_dir so live workspace files are untouched until verification succeeds).",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "fast_rmeta",
+                            bool_prop(
+                                "For zero-dependency Rust crates, run direct 'rustc --emit=metadata' without Cargo lock contention (auto-falls back to verify_command or 'cargo check --offline' if ineligible; default: false)",
+                            ),
+                        ),
+                        (
                             "isolate_cargo_target",
                             bool_prop(
                                 "Inject an isolated CARGO_TARGET_DIR to avoid cargo build-dir lock contention (default: false)",
@@ -369,14 +850,19 @@ pub(crate) fn tool_apply_transaction_ctx(
     }
 
     let req = parse_request(args, config).map_err(ToolError::Message)?;
+    let effective_verify = match req.verify_command.as_deref() {
+        Some(cmd) => Some(cmd),
+        None if req.fast_rmeta => Some("auto_rust"),
+        None => None,
+    };
 
-    if req.verify_command.is_some() && !config.allow_exec {
+    if effective_verify.is_some() && !config.allow_exec {
         return Err(ToolError::Message(
             "verify_command is disabled by --no-exec".to_string(),
         ));
     }
 
-    let verify_cwd = if req.verify_command.is_some() {
+    let verify_cwd = if effective_verify.is_some() {
         Some(resolve_command_cwd(config, &req.verify_cwd).map_err(ToolError::Message)?)
     } else {
         None
@@ -393,6 +879,17 @@ pub(crate) fn tool_apply_transaction_ctx(
         return Err(ToolError::Cancelled(ctx.cancel_reason()));
     }
 
+    if req.isolation == TxIsolation::Cleanroom {
+        return execute_cleanroom_transaction(
+            &req,
+            effective_verify,
+            verify_cwd.as_deref(),
+            config,
+            tasks,
+            ctx,
+        );
+    }
+
     let mut plan = synthesize_plan(config, &req.ops).map_err(ToolError::Message)?;
     apply_plan(&mut plan).map_err(|err| {
         let rb_err = rollback_plan(&plan);
@@ -403,21 +900,23 @@ pub(crate) fn tool_apply_transaction_ctx(
         ToolError::Message(format!("apply failed: {err}{suffix}"))
     })?;
 
-    let Some(verify_cmd) = req.verify_command.as_deref() else {
+    let Some(verify_cmd) = effective_verify else {
         return Ok(format_commit_report(&plan, None, &[]));
     };
     let cwd = verify_cwd
         .as_deref()
         .ok_or_else(|| ToolError::Message("internal error: missing verify_cwd".to_string()))?;
 
-    let outcome = match run_verify_command(
+    let outcome = match run_verify_with_fast_rmeta(
         verify_cmd,
         &req.verify_cwd,
+        cwd,
         cwd,
         config,
         tasks,
         req.verify_timeout_secs,
         req.isolate_cargo_target,
+        req.fast_rmeta,
         ctx,
     ) {
         Ok(o) => o,
@@ -538,14 +1037,16 @@ fn try_partial_promote(
         )));
     }
 
-    let pass2_outcome = match run_verify_command(
+    let pass2_outcome = match run_verify_with_fast_rmeta(
         verify_cmd,
         &req.verify_cwd,
+        cwd,
         cwd,
         config,
         tasks,
         req.verify_timeout_secs,
         req.isolate_cargo_target,
+        req.fast_rmeta,
         ctx,
     ) {
         Ok(o) => o,
@@ -648,6 +1149,19 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
         .unwrap_or(config.default_timeout_secs)
         .clamp(1, config.max_timeout_secs.max(1));
 
+    let isolation = match args.get("isolation") {
+        None | Some(JsonValue::Null) => TxIsolation::InPlace,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                "isolation must be a string ('in_place' or 'cleanroom')".to_string()
+            })?;
+            TxIsolation::parse(Some(s))?
+        }
+    };
+    let fast_rmeta = args
+        .get("fast_rmeta")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let isolate_cargo_target = args
         .get("isolate_cargo_target")
         .and_then(JsonValue::as_bool)
@@ -670,11 +1184,250 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
         verify_command,
         verify_cwd,
         verify_timeout_secs,
+        isolation,
+        fast_rmeta,
         isolate_cargo_target,
         rollback_on_failure,
         partial_promote,
         dry_run,
     })
+}
+
+fn commit_plan_or_rollback(plan: &mut TxPlan) -> Result<(), ToolError> {
+    apply_plan(plan).map_err(|err| {
+        let rb_err = rollback_plan(plan);
+        let suffix = match rb_err {
+            Ok(()) => " (rolled back cleanly)".to_string(),
+            Err(e) => format!(" (rollback errors: {e})"),
+        };
+        ToolError::Message(format!("apply failed: {err}{suffix}"))
+    })
+}
+
+fn extract_cleanroom_mutations(plan: &TxPlan) -> (HashMap<PathBuf, Vec<u8>>, HashSet<PathBuf>) {
+    let mut writes = HashMap::new();
+    let mut deletes = HashSet::new();
+    for f in &plan.files {
+        match &f.action {
+            PlannedAction::Write { bytes, .. } => {
+                writes.insert(f.canon_path.clone(), bytes.clone());
+            }
+            PlannedAction::Delete => {
+                deletes.insert(f.canon_path.clone());
+            }
+        }
+    }
+    (writes, deletes)
+}
+
+fn resolve_cleanroom_source_root(
+    config: &Config,
+    verify_cwd: &Path,
+    plan: &TxPlan,
+) -> Result<(PathBuf, PathBuf), ToolError> {
+    let canon_cwd = fs::canonicalize(verify_cwd).unwrap_or_else(|_| verify_cwd.to_path_buf());
+    let mount_bound = config
+        .effective_mounts()
+        .into_iter()
+        .filter_map(|m| fs::canonicalize(&m.path).ok().or(Some(m.path)))
+        .filter(|mp| canon_cwd.starts_with(mp))
+        .max_by_key(|mp| mp.as_os_str().len())
+        .unwrap_or_else(|| canon_cwd.clone());
+
+    let mut source_root = canon_cwd.clone();
+    let mut probe = canon_cwd.as_path();
+    loop {
+        if probe.join("Cargo.toml").is_file() || probe.join(".git").exists() {
+            source_root = probe.to_path_buf();
+            break;
+        }
+        if probe == mount_bound {
+            break;
+        }
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+
+    for f in &plan.files {
+        while strip_root_flexible(&f.canon_path, &source_root, &source_root).is_none() {
+            if source_root == mount_bound {
+                return Err(ToolError::Message(format!(
+                    "cleanroom isolation requires all transaction files ('{}') to share a common workspace mount with verify_cwd ('{}')",
+                    f.raw_path,
+                    verify_cwd.display()
+                )));
+            }
+            let Some(parent) = source_root.parent() else {
+                return Err(ToolError::Message(format!(
+                    "cleanroom isolation could not find common ancestor for '{}'",
+                    f.raw_path
+                )));
+            };
+            source_root = parent.to_path_buf();
+        }
+    }
+
+    let rel_cwd = canon_cwd
+        .strip_prefix(&source_root)
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    Ok((source_root, rel_cwd))
+}
+
+fn execute_cleanroom_transaction(
+    req: &ParsedTxRequest,
+    effective_verify: Option<&str>,
+    verify_cwd: Option<&Path>,
+    config: &Config,
+    tasks: Option<&Arc<TaskManager>>,
+    ctx: &mut ExecContext<'_>,
+) -> Result<String, ToolError> {
+    let mut plan = synthesize_plan(config, &req.ops).map_err(ToolError::Message)?;
+
+    let Some(verify_cmd) = effective_verify else {
+        commit_plan_or_rollback(&mut plan)?;
+        return Ok(format_commit_report(&plan, None, &[]));
+    };
+    let cwd = verify_cwd
+        .ok_or_else(|| ToolError::Message("internal error: missing verify_cwd".to_string()))?;
+
+    let (source_root, rel_cwd) = resolve_cleanroom_source_root(config, cwd, &plan)?;
+    let (writes, deletes) = extract_cleanroom_mutations(&plan);
+    let ws =
+        CleanroomWorkspace::create(&source_root, &writes, &deletes).map_err(ToolError::Message)?;
+    let cleanroom_cwd = if rel_cwd.as_os_str().is_empty() {
+        ws.root.clone()
+    } else {
+        ws.root.join(&rel_cwd)
+    };
+
+    let outcome = run_verify_with_fast_rmeta(
+        verify_cmd,
+        &req.verify_cwd,
+        &cleanroom_cwd,
+        cwd,
+        config,
+        tasks,
+        req.verify_timeout_secs,
+        true,
+        req.fast_rmeta,
+        ctx,
+    )?;
+
+    if is_verify_success(&outcome) {
+        drop(ws);
+        commit_plan_or_rollback(&mut plan)?;
+        return Ok(format_commit_report(&plan, Some(&outcome), &[]));
+    }
+
+    let diagnostics = parse_diagnostics_multi_root(
+        &outcome.stdout,
+        &outcome.stderr,
+        &[&cleanroom_cwd, &ws.root, cwd],
+    );
+    let culprits = find_culprit_ops(&diagnostics, &plan.attributions);
+    drop(ws);
+
+    if req.partial_promote
+        && req.ops.len() > 1
+        && !culprits.is_empty()
+        && culprits.len() < req.ops.len()
+    {
+        let healthy_ops: Vec<TxOp> = req
+            .ops
+            .iter()
+            .filter(|op| !culprits.contains(&op.index))
+            .cloned()
+            .collect();
+
+        let mut pass2_plan = synthesize_plan(config, &healthy_ops).map_err(|e| {
+            ToolError::Message(format_failure_report(
+                "partial_promote_pass2_synthesis_failed",
+                "rolled_back: true (cleanroom: live workspace untouched)",
+                &outcome,
+                &diagnostics,
+                &culprits,
+                &plan.attributions,
+                Some(&format!("Pass 2 synthesis failed: {e}")),
+            ))
+        })?;
+
+        let (p2_root, p2_rel_cwd) = resolve_cleanroom_source_root(config, cwd, &pass2_plan)?;
+        let (p2_writes, p2_deletes) = extract_cleanroom_mutations(&pass2_plan);
+        let ws2 = CleanroomWorkspace::create(&p2_root, &p2_writes, &p2_deletes)
+            .map_err(ToolError::Message)?;
+        let p2_cleanroom_cwd = if p2_rel_cwd.as_os_str().is_empty() {
+            ws2.root.clone()
+        } else {
+            ws2.root.join(&p2_rel_cwd)
+        };
+
+        let pass2_outcome = run_verify_with_fast_rmeta(
+            verify_cmd,
+            &req.verify_cwd,
+            &p2_cleanroom_cwd,
+            cwd,
+            config,
+            tasks,
+            req.verify_timeout_secs,
+            true,
+            req.fast_rmeta,
+            ctx,
+        )?;
+        drop(ws2);
+
+        if is_verify_success(&pass2_outcome) {
+            commit_plan_or_rollback(&mut pass2_plan)?;
+            let quarantined: Vec<QuarantinedOp> = culprits
+                .iter()
+                .filter_map(|idx| req.ops.iter().find(|op| op.index == *idx))
+                .map(|op| {
+                    let reasons =
+                        collect_op_diagnostics(op.index, &diagnostics, &plan.attributions);
+                    QuarantinedOp {
+                        index: op.index,
+                        agent_id: op.agent_id.clone(),
+                        raw_path: op.raw_path.clone(),
+                        reasons,
+                    }
+                })
+                .collect();
+            return Ok(format_commit_report(
+                &pass2_plan,
+                Some(&pass2_outcome),
+                &quarantined,
+            ));
+        }
+
+        return Err(ToolError::Message(format_failure_report(
+            "partial_promote_pass2_failed",
+            "rolled_back: true (cleanroom: live workspace untouched)",
+            &pass2_outcome,
+            &diagnostics,
+            &culprits,
+            &plan.attributions,
+            Some("Pass 2 cleanroom verification also failed; live workspace untouched"),
+        )));
+    }
+
+    let rb_line = if req.rollback_on_failure {
+        "rolled_back: true (cleanroom: live workspace untouched)"
+    } else {
+        commit_plan_or_rollback(&mut plan)?;
+        "rolled_back: false (rollback_on_failure=false)"
+    };
+
+    Err(ToolError::Message(format_failure_report(
+        "verify_failed",
+        rb_line,
+        &outcome,
+        &diagnostics,
+        &culprits,
+        &plan.attributions,
+        None,
+    )))
 }
 
 fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
@@ -1420,10 +2173,64 @@ fn is_verify_success(outcome: &VerifyOutcome) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_verify_command(
+fn run_verify_with_fast_rmeta(
+    cmd_str: &str,
+    cwd_raw: &str,
+    exec_cwd: &Path,
+    target_hash_cwd: &Path,
+    config: &Config,
+    tasks: Option<&Arc<TaskManager>>,
+    timeout_secs: u64,
+    isolate_cargo_target: bool,
+    fast_rmeta: bool,
+    ctx: &mut ExecContext<'_>,
+) -> Result<VerifyOutcome, ToolError> {
+    if ctx.is_cancelled() {
+        return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
+
+    if fast_rmeta || cmd_str == "auto_rust" {
+        match run_fast_rmeta(exec_cwd) {
+            FastRmetaOutcome::Executed(res) => {
+                return Ok(VerifyOutcome {
+                    exit_code: Some(res.exit_code),
+                    timed_out: false,
+                    elapsed_ms: res.duration_ms as u64,
+                    stdout: res.stdout,
+                    stdout_truncated: false,
+                    stderr: res.stderr,
+                    stderr_truncated: false,
+                });
+            }
+            FastRmetaOutcome::Ineligible(_reason) => {}
+        }
+    }
+
+    let fallback_cmd = if cmd_str == "auto_rust" {
+        "cargo check --offline --message-format=json"
+    } else {
+        cmd_str
+    };
+
+    run_verify_command_with_hash_key(
+        fallback_cmd,
+        cwd_raw,
+        exec_cwd,
+        target_hash_cwd,
+        config,
+        tasks,
+        timeout_secs,
+        isolate_cargo_target,
+        ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_verify_command_with_hash_key(
     cmd_str: &str,
     cwd_raw: &str,
     cwd: &Path,
+    target_hash_cwd: &Path,
     config: &Config,
     tasks: Option<&Arc<TaskManager>>,
     timeout_secs: u64,
@@ -1456,7 +2263,7 @@ fn run_verify_command(
     };
 
     if isolate_cargo_target {
-        let root_hash = sha256_hex_short(cwd.to_string_lossy().as_bytes());
+        let root_hash = sha256_hex_short(target_hash_cwd.to_string_lossy().as_bytes());
         let base_dir = config.state_dir.clone().unwrap_or_else(std::env::temp_dir);
         let target_dir = base_dir.join(format!("localscale_verify_target_{root_hash}"));
         command.env("CARGO_TARGET_DIR", target_dir);
@@ -1555,8 +2362,16 @@ fn run_verify_command(
 }
 
 fn parse_diagnostics(stdout: &str, stderr: &str, root: &Path) -> Vec<DiagnosticLoc> {
+    parse_diagnostics_multi_root(stdout, stderr, &[root])
+}
+
+fn parse_diagnostics_multi_root(stdout: &str, stderr: &str, roots: &[&Path]) -> Vec<DiagnosticLoc> {
     let mut diags = Vec::new();
     let mut seen: BTreeSet<(String, usize, String)> = BTreeSet::new();
+    let root_strs: Vec<String> = roots
+        .iter()
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .collect();
 
     let mut push_diag = |raw_path: &str, line: usize, message: &str| {
         if line == 0 || diags.len() >= MAX_DIAGNOSTIC_LINES {
@@ -1567,11 +2382,13 @@ fn parse_diagnostics(stdout: &str, stderr: &str, root: &Path) -> Vec<DiagnosticL
             .trim_start_matches("-->")
             .trim()
             .replace('\\', "/");
-        let root_str = root.to_string_lossy().replace('\\', "/");
-        let rel = cleaned
-            .strip_prefix(&root_str)
-            .map(|s| s.trim_start_matches('/').to_string())
-            .unwrap_or(cleaned);
+        let mut rel = cleaned.clone();
+        for root_str in &root_strs {
+            if let Some(stripped) = cleaned.strip_prefix(root_str) {
+                rel = stripped.trim_start_matches('/').to_string();
+                break;
+            }
+        }
         let msg = message.trim().to_string();
         if seen.insert((rel.clone(), line, msg.clone())) {
             diags.push(DiagnosticLoc {

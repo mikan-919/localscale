@@ -381,9 +381,10 @@ pub(crate) fn check_gpu_dashboard_auth(
         let (_user, pass_opt) = parse_basic_auth(req.headers.get("authorization"));
         if let Some(pass) = pass_opt {
             let now = now_unix();
+            let rl_key = crate::oauth::extract_rate_limit_key(peer, req);
             {
                 let limiter = state.rate_limiter.lock().unwrap();
-                if limiter.check_locked(now).is_some() {
+                if limiter.check_locked_key(&rl_key, now).is_some() {
                     return Err((
                         429,
                         "Too Many Requests",
@@ -393,7 +394,11 @@ pub(crate) fn check_gpu_dashboard_auth(
                 }
             }
             if constant_time_eq(pass.as_bytes(), state.config.secret.as_bytes()) {
-                state.rate_limiter.lock().unwrap().record_success();
+                state
+                    .rate_limiter
+                    .lock()
+                    .unwrap()
+                    .record_success_key(&rl_key);
                 if !state.config.allow_ts_users.is_empty() {
                     let login = req
                         .headers
@@ -406,7 +411,11 @@ pub(crate) fn check_gpu_dashboard_auth(
                 }
                 return Ok(());
             }
-            state.rate_limiter.lock().unwrap().record_failure(now);
+            state
+                .rate_limiter
+                .lock()
+                .unwrap()
+                .record_failure_key(&rl_key, now);
         }
     }
 

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -55,38 +56,144 @@ pub(crate) struct OAuthStore {
     pub(crate) refresh_tokens: HashMap<String, TokenEntry>,
 }
 
-#[derive(Default)]
-pub(crate) struct AuthRateLimiter {
+pub(crate) const MAX_RATE_LIMIT_BUCKETS: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RateLimitBucket {
     pub(crate) consecutive_failures: u32,
     pub(crate) locked_until: u64,
+    last_touch_seq: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct AuthRateLimiter {
+    pub(crate) buckets: HashMap<String, RateLimitBucket>,
+    touch_seq: u64,
 }
 
 impl AuthRateLimiter {
-    pub(crate) fn check_locked(&self, now: u64) -> Option<u64> {
-        if self.locked_until > now {
-            Some(self.locked_until - now)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    pub(crate) fn check_locked_key(&self, key: &str, now: u64) -> Option<u64> {
+        let bucket = self.buckets.get(key)?;
+        if bucket.locked_until > now {
+            Some(bucket.locked_until - now)
         } else {
             None
         }
     }
 
-    pub(crate) fn record_failure(&mut self, now: u64) -> Option<u64> {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= AUTH_FAIL_THRESHOLD {
-            let exp = (self.consecutive_failures - AUTH_FAIL_THRESHOLD).min(4);
+    pub(crate) fn record_failure_key(&mut self, key: &str, now: u64) -> Option<u64> {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        let seq = self.touch_seq;
+
+        if !self.buckets.contains_key(key) && self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            let unlocked_victim = self
+                .buckets
+                .iter()
+                .filter(|(_, b)| b.locked_until <= now)
+                .min_by(|(ka, ba), (kb, bb)| {
+                    ba.last_touch_seq
+                        .cmp(&bb.last_touch_seq)
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(k, _)| k.clone());
+
+            let victim = unlocked_victim.or_else(|| {
+                self.buckets
+                    .iter()
+                    .min_by(|(ka, ba), (kb, bb)| {
+                        ba.last_touch_seq
+                            .cmp(&bb.last_touch_seq)
+                            .then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone())
+            });
+
+            if let Some(v) = victim {
+                self.buckets.remove(&v);
+            }
+        }
+
+        let bucket = self.buckets.entry(key.to_string()).or_default();
+        bucket.last_touch_seq = seq;
+        bucket.consecutive_failures = bucket.consecutive_failures.saturating_add(1);
+        if bucket.consecutive_failures >= AUTH_FAIL_THRESHOLD {
+            let exp = (bucket.consecutive_failures - AUTH_FAIL_THRESHOLD).min(4);
             let secs =
                 (AUTH_LOCKOUT_BASE_SECS.saturating_mul(1u64 << exp)).min(AUTH_LOCKOUT_MAX_SECS);
-            self.locked_until = now.saturating_add(secs);
+            bucket.locked_until = now.saturating_add(secs);
             Some(secs)
         } else {
             None
         }
     }
 
-    pub(crate) fn record_success(&mut self) {
-        self.consecutive_failures = 0;
-        self.locked_until = 0;
+    pub(crate) fn record_success_key(&mut self, key: &str) {
+        self.buckets.remove(key);
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn check_locked(&self, now: u64) -> Option<u64> {
+        self.check_locked_key("global", now)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_failure(&mut self, now: u64) -> Option<u64> {
+        self.record_failure_key("global", now)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_success(&mut self) {
+        self.record_success_key("global");
+    }
+}
+
+/// Extracts a spoofing-resistant per-client rate-limit bucket key.
+///
+/// Proxy-injected headers (`Tailscale-User-Login`, `X-Forwarded-For`) are trusted
+/// **only** when the direct TCP peer is loopback (`127.0.0.1` / `::1`), i.e.,
+/// forwarded by the local `tailscale funnel` / `tailscale serve` daemon.
+pub(crate) fn extract_rate_limit_key(peer: Option<SocketAddr>, req: &HttpRequest) -> String {
+    let Some(addr) = peer else {
+        return "unknown".to_string();
+    };
+    if !addr.ip().is_loopback() {
+        return addr.ip().to_string();
+    }
+    if let Some(login) = req
+        .headers
+        .get("tailscale-user-login")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return format!("ts:{}", truncate_log_val(&login.to_ascii_lowercase(), 96));
+    }
+    if let Some(xff) = req.headers.get("x-forwarded-for")
+        && let Some(ip) = parse_xff_first_ip(xff)
+    {
+        return format!("ip:{ip}");
+    }
+    "loopback".to_string()
+}
+
+fn parse_xff_first_ip(xff: &str) -> Option<IpAddr> {
+    let first = xff.split(',').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = first.parse::<SocketAddr>() {
+        return Some(sa.ip());
+    }
+    if let Some(inner) = first.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<IpAddr>()
+    {
+        return Some(ip);
+    }
+    first.parse::<IpAddr>().ok()
 }
 
 pub(crate) struct AppState {
@@ -796,6 +903,7 @@ pub(crate) fn handle_oauth_authorize_get(
 
 pub(crate) fn handle_oauth_authorize_post(
     stream: &mut HttpConn<'_>,
+    peer: Option<SocketAddr>,
     req: &HttpRequest,
     base_url: &str,
     state: &AppState,
@@ -882,12 +990,14 @@ pub(crate) fn handle_oauth_authorize_post(
         );
     }
 
-    // Rate-limit passphrase verification against brute-force attacks
+    // Rate-limit passphrase verification per client bucket against brute-force & Self-DoS
+    let rl_key = extract_rate_limit_key(peer, req);
     {
         let limiter = state.rate_limiter.lock().unwrap();
-        if let Some(retry_after) = limiter.check_locked(now) {
+        if let Some(retry_after) = limiter.check_locked_key(&rl_key, now) {
             security_log(&format!(
-                "rate_limited /oauth/authorize retry_after={retry_after}s client_id={}",
+                "rate_limited /oauth/authorize key={} retry_after={retry_after}s client_id={}",
+                truncate_log_val(&rl_key, 64),
                 truncate_log_val(client_id, 64)
             ));
             let retry_hdr = retry_after.to_string();
@@ -908,15 +1018,17 @@ pub(crate) fn handle_oauth_authorize_post(
     if !constant_time_eq(secret.as_bytes(), state.config.secret.as_bytes()) {
         let lockout = {
             let mut limiter = state.rate_limiter.lock().unwrap();
-            limiter.record_failure(now)
+            limiter.record_failure_key(&rl_key, now)
         };
         match lockout {
             Some(secs) => security_log(&format!(
-                "invalid passphrase on /oauth/authorize (locked for {secs}s) client_id={}",
+                "invalid passphrase on /oauth/authorize key={} (locked for {secs}s) client_id={}",
+                truncate_log_val(&rl_key, 64),
                 truncate_log_val(client_id, 64)
             )),
             None => security_log(&format!(
-                "invalid passphrase on /oauth/authorize client_id={}",
+                "invalid passphrase on /oauth/authorize key={} client_id={}",
+                truncate_log_val(&rl_key, 64),
                 truncate_log_val(client_id, 64)
             )),
         }
@@ -925,7 +1037,7 @@ pub(crate) fn handle_oauth_authorize_post(
 
     {
         let mut limiter = state.rate_limiter.lock().unwrap();
-        limiter.record_success();
+        limiter.record_success_key(&rl_key);
     }
 
     if code_challenge.is_empty() {
