@@ -214,3 +214,11 @@ localscale dfa-mask --root ~/projects --json
 ```bash
 cargo test
 ```
+
+## 謝辞・着想元 (Acknowledgments)
+
+Localscale の一部の設計は以下の先行プロジェクト・公開記事のアイデアに着想を得ています。いずれも公開仕様・概念をもとに Localscale のライセンス（`MIT OR Apache-2.0`）下でゼロから独自にクリーンルーム実装したものであり、外部プロジェクトのソースコードは含まれていません。
+
+- [deshihito/Lunasense](https://github.com/deshihito/Lunasense) / [Babelea](https://github.com/Babelea/Babelea): 同一ファイル並列シンボル合成・ウォームクリーンルーム検証・Epistemic Push-MTP および先読み木接ぎ木の概念設計
+- Cloudflare "Code Mode": 複数 MCP ツール呼び出しを単一サンドボックス実行へ圧縮する 1-RTT ツール合成パターン
+
