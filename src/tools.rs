@@ -786,9 +786,17 @@ pub(crate) fn tool_write_file(args: &JsonValue, config: &Config) -> Result<Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     let expected_sha = args.get("expected_sha256").and_then(|v| v.as_str());
+    let lease_token = args
+        .get("lease_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let path = resolve_config_real_path(config, raw, false)?;
     config.check_writable(&path)?;
+    config
+        .ownership
+        .check_path_write(&path, false, lease_token, config.require_lease)?;
     if let Some(exp) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) {
         let existing = fs::read(&path).map_err(|e| {
             format!("expected_sha256 provided for '{raw}', but reading existing file failed: {e}")
@@ -826,8 +834,17 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
         return Err("both start_line and end_line must be provided together".to_string());
     }
 
+    let lease_token = args
+        .get("lease_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let path = resolve_config_real_path(config, raw, true)?;
     config.check_writable(&path)?;
+    config
+        .ownership
+        .check_path_write(&path, false, lease_token, config.require_lease)?;
     let raw_bytes = fs::read(&path).map_err(|e| format!("read failed: {e}"))?;
     verify_expected_sha256(expected_sha, &raw_bytes, raw)?;
     let mut updated =
@@ -971,14 +988,26 @@ pub(crate) fn tool_move_path(args: &JsonValue, config: &Config) -> Result<String
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
+    let lease_token = args
+        .get("lease_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let src = resolve_config_path_no_follow(config, from_raw)?;
     config.check_deletable_or_movable(&src)?;
+    config
+        .ownership
+        .check_path_write(&src, true, lease_token, config.require_lease)?;
 
     let dst = resolve_config_real_path(config, to_raw, false)?;
     if config.effective_mounts().iter().any(|m| m.path == dst) {
         return Err("refusing to overwrite workspace mount root".to_string());
     }
     config.check_writable(&dst)?;
+    config
+        .ownership
+        .check_path_write(&dst, false, lease_token, config.require_lease)?;
 
     if src == dst {
         return Ok(format!(
@@ -1013,10 +1042,19 @@ pub(crate) fn tool_delete_path(args: &JsonValue, config: &Config) -> Result<Stri
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let lease_token = args
+        .get("lease_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let path = resolve_config_path_no_follow(config, raw)?;
     config.check_deletable_or_movable(&path)?;
 
     let meta = fs::symlink_metadata(&path).map_err(|e| format!("metadata failed: {e}"))?;
+    config
+        .ownership
+        .check_path_write(&path, meta.is_dir(), lease_token, config.require_lease)?;
     if meta.is_symlink() {
         fs::remove_file(&path).map_err(|e| format!("remove_file failed: {e}"))?;
     } else if meta.is_dir() {

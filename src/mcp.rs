@@ -14,6 +14,7 @@ use crate::instructions::{
 };
 use crate::json::JsonValue;
 use crate::logging::{audit_log, summarize_tool_args, truncate_log_val};
+use crate::ownership::{claim_scope_tool_def, tool_claim_scope};
 use crate::pack::{pack_context_tool_def, tool_pack_context_ctx};
 use crate::symbols::{outline_symbols_tool_def, tool_outline_symbols_ctx};
 #[cfg(unix)]
@@ -621,6 +622,13 @@ fn build_instructions(config: &Config) -> String {
     } else {
         "- Instructions: Call `get_instructions` (optionally with `path`) to load host, workspace, or project `AGENTS.md` rules in 1 RTT.\n"
     };
+    let own_line = if all_ro {
+        ""
+    } else if config.require_lease {
+        "- Ownership (`--require-lease`): Call `claim_scope` first and pass `lease_token` to every write/edit/delete/tx (`parent_token` subdivides).\n"
+    } else {
+        "- Ownership: For multi-thread/subagent work, call `claim_scope` (dir/file/`file::symbol`, `parent_token`) and pass `lease_token` for fencing.\n"
+    };
     let base = concat!(
         "- Explore & Git: Use `outline_symbols` first for a 1-RTT symbol/line map, then `pack_context` for target symbols + sibling signatures (or batch `read_file` with newline-separated paths). Use shell-free `git_inspect` (`brief`, `diff`, `log`, `symbol_history`, `blame`) for Git status/history.\n",
         "- Impact & Edit: Run `impact_check` before breaking signature/type edits. Batch multi-file or parallel symbol edits in `apply_transaction` (`replace_symbol`, `edit`, `replace_lines`, `write`, `delete`; atomic rollback)."
@@ -638,15 +646,15 @@ fn build_instructions(config: &Config) -> String {
         ),
         (true, true) => concat!(
             "\n- Mode: Workspace is read-only; mutations (`write_file`, `edit_file`, `move_path`, `delete_path`, `apply_transaction`) are blocked. ",
-            "Use `get_instructions`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
+            "Use `get_instructions`, `claim_scope`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir`."
         ),
         (true, false) => concat!(
             "\n- Mode: Workspace is read-only and shell execution is disabled (`--no-exec`). ",
-            "Only `get_instructions`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
+            "Only `get_instructions`, `claim_scope`, `outline_symbols`, `pack_context`, `impact_check`, `git_inspect`, `read_file`, `find_files`, `search_text`, and `list_dir` are permitted."
         ),
     };
     format!(
-        "Localscale workspace MCP server. Minimize HTTP roundtrips by batching:\n{first_line}{base}{tail}"
+        "Localscale workspace MCP server. Minimize HTTP roundtrips by batching:\n{first_line}{own_line}{base}{tail}"
     )
 }
 
@@ -688,6 +696,7 @@ pub(crate) fn handle_initialize(params: Option<&JsonValue>, config: &Config) -> 
 pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
     let mut tools = vec![
         get_instructions_tool_def(),
+        claim_scope_tool_def(),
         tool_def(
             "list_dir",
             "List files and directories inside the workspace root (or list mounted roots at '.' in multi-root mode).",
@@ -819,6 +828,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "string",
                     "Optional sha256 hex prefix (from read_file) to prevent overwriting concurrent edits on disk",
                 ),
+                (
+                    "lease_token",
+                    "string",
+                    "Optional capability lease_token from claim_scope for exclusive scope ownership & fencing",
+                ),
             ],
             &["path", "content"],
         ),
@@ -839,6 +853,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "boolean",
                     "Create missing parent directories of destination (default: true)",
                 ),
+                (
+                    "lease_token",
+                    "string",
+                    "Optional capability lease_token from claim_scope for exclusive scope ownership & fencing",
+                ),
             ],
             &["from", "to"],
         ),
@@ -851,6 +870,11 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
                     "recursive",
                     "boolean",
                     "Required to delete a non-empty directory (default: false)",
+                ),
+                (
+                    "lease_token",
+                    "string",
+                    "Optional capability lease_token from claim_scope for exclusive scope ownership & fencing",
                 ),
             ],
             &["path"],
@@ -1072,6 +1096,18 @@ pub(crate) fn edit_file_tool_def() -> JsonValue {
                             ]),
                         ),
                         (
+                            "lease_token",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("string")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional capability lease_token from claim_scope for exclusive scope ownership & fencing",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
                             "edits",
                             JsonValue::object(vec![
                                 ("type", JsonValue::str("array")),
@@ -1200,6 +1236,9 @@ pub(crate) fn handle_tools_call(
 
     let outcome: Result<ToolOutcome, ToolError> = match name {
         "get_instructions" => tool_get_instructions(args, config)
+            .map(ToolOutcome::Text)
+            .map_err(ToolError::Message),
+        "claim_scope" => tool_claim_scope(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),
         "list_dir" => tool_list_dir(args, config)

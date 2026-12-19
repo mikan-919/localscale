@@ -25,6 +25,7 @@ mod json;
 mod logging;
 mod mcp;
 mod oauth;
+mod ownership;
 mod pack;
 mod symbols;
 mod tailscale;
@@ -202,6 +203,9 @@ fn main() {
     eprintln!("  oauth 2.1      : enabled (RFC 9728 / RFC 8414 / RFC 7591 / PKCE S256)");
     if let Some(p) = crate::instructions::resolve_global_instructions_path(&config) {
         eprintln!("  instructions   : {}", p.display());
+    }
+    if config.require_lease {
+        eprintln!("  ownership      : strict (--require-lease)");
     }
     match &config.secret_source {
         SecretSource::CliOrEnv => {
@@ -962,6 +966,8 @@ mod tests {
             tailscale_bin: "tailscale".to_string(),
             instructions_file: None,
             load_global_instructions: false,
+            require_lease: false,
+            ownership: std::sync::Arc::new(crate::ownership::OwnershipRegistry::new_in_memory()),
         }
     }
 
@@ -2790,6 +2796,7 @@ mod tests {
         );
         for needle in [
             "get_instructions",
+            "claim_scope",
             "outline_symbols",
             "pack_context",
             "impact_check",
@@ -2827,13 +2834,13 @@ mod tests {
             .expect("initialize(read-only) must return instructions");
         assert!(inst_ro.contains("read-only"), "{inst_ro}");
 
-        // 4. tools/list: 17 tools with exec, 14 tools with --no-exec; verify strict non-empty inputSchema
+        // 4. tools/list: 18 tools with exec, 15 tools with --no-exec; verify strict non-empty inputSchema
         let list_req = JsonValue::object(vec![
             ("jsonrpc", JsonValue::str("2.0")),
             ("id", JsonValue::int(2)),
             ("method", JsonValue::str("tools/list")),
         ]);
-        for (cfg, expected_len) in [(&cfg_rw, 17usize), (&cfg_noexec, 14usize)] {
+        for (cfg, expected_len) in [(&cfg_rw, 18usize), (&cfg_noexec, 15usize)] {
             let list_resp = dispatch_json_rpc_payload(&list_req, cfg, &tasks).unwrap();
             let tools = list_resp
                 .get("result")
@@ -2848,6 +2855,11 @@ mod tests {
                 tools[0].get("name").and_then(|v| v.as_str()),
                 Some("get_instructions"),
                 "get_instructions must be listed first in tools/list"
+            );
+            assert_eq!(
+                tools[1].get("name").and_then(|v| v.as_str()),
+                Some("claim_scope"),
+                "claim_scope must be listed second in tools/list"
             );
             for t in tools {
                 let name = t.get("name").and_then(|v| v.as_str()).unwrap();
@@ -2877,6 +2889,7 @@ mod tests {
             }
             for core_tool in [
                 "get_instructions",
+                "claim_scope",
                 "outline_symbols",
                 "pack_context",
                 "impact_check",
@@ -3928,6 +3941,373 @@ export const formatTag = (name: string): string => {
         assert_ne!(old_proj_sha, new_proj_sha);
         assert!(text3.contains(&new_proj_sha), "{text3}");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scope_ownership_fencing_subdivide_and_disjoint_symbol_leases_e2e() {
+        let tmp = env::temp_dir().join(format!("localscale_ownership_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("pkg_a")).unwrap();
+        fs::create_dir_all(tmp.join("pkg_b")).unwrap();
+        fs::write(
+            tmp.join("shared.rs"),
+            "pub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let root = fs::canonicalize(&tmp).unwrap();
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+        let mut cfg = test_config(root.clone(), true);
+
+        let rpc_call = |name: &str, args: JsonValue, cfg_ref: &Config| -> (bool, String) {
+            let req = JsonValue::object(vec![
+                ("jsonrpc", JsonValue::str("2.0")),
+                ("id", JsonValue::int(1)),
+                ("method", JsonValue::str("tools/call")),
+                (
+                    "params",
+                    JsonValue::object(vec![("name", JsonValue::str(name)), ("arguments", args)]),
+                ),
+            ]);
+            let resp = dispatch_json_rpc_payload(&req, cfg_ref, &tasks).unwrap();
+            let res = resp.get("result").expect("missing tool result");
+            let is_err = res
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let text = res
+                .get("content")
+                .and_then(|v| match v {
+                    JsonValue::Array(a) => a.first(),
+                    _ => None,
+                })
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (is_err, text)
+        };
+
+        // 1. Thread A claims directory pkg_a/
+        let (err_a, claim_a_txt) = rpc_call(
+            "claim_scope",
+            JsonValue::parse(
+                r#"{"action":"claim","owner":"thread-a","scopes":["pkg_a/"],"note":"refactoring pkg_a"}"#,
+            )
+            .unwrap(),
+            &cfg,
+        );
+        assert!(!err_a, "claim_a failed: {claim_a_txt}");
+        let claim_a_json = JsonValue::parse(&claim_a_txt).unwrap();
+        let tok_a = claim_a_json
+            .get("lease_token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            claim_a_json.get("lease_id").and_then(|v| v.as_str()),
+            Some("L1")
+        );
+
+        // Audit log summarizer must redact lease_token and parent_token
+        let log_sum = crate::logging::summarize_tool_args(
+            "claim_scope",
+            &JsonValue::object(vec![
+                ("action", JsonValue::str("claim")),
+                ("owner", JsonValue::str("sub-1")),
+                ("lease_token", JsonValue::str(&tok_a)),
+                ("parent_token", JsonValue::str(&tok_a)),
+            ]),
+        );
+        assert!(log_sum.contains("[REDACTED]"), "{log_sum}");
+        assert!(!log_sum.contains(&tok_a), "token leaked in log: {log_sum}");
+
+        // Thread B (no token) blocked on pkg_a/lib.rs, allowed on disjoint pkg_b/lib.rs
+        let (err_b_blocked, msg_b_blocked) = rpc_call(
+            "write_file",
+            JsonValue::parse(r#"{"path":"pkg_a/lib.rs","content":"// intrude\n"}"#).unwrap(),
+            &cfg,
+        );
+        assert!(
+            err_b_blocked && msg_b_blocked.contains("Ownership conflict"),
+            "{msg_b_blocked}"
+        );
+
+        let (err_b_ok, _) = rpc_call(
+            "write_file",
+            JsonValue::parse(r#"{"path":"pkg_b/lib.rs","content":"// disjoint ok\n"}"#).unwrap(),
+            &cfg,
+        );
+        assert!(!err_b_ok);
+
+        // 2. get_instructions and collect_task() surface Active Scope Leases WITHOUT leaking tok_a
+        let (err_inst, inst_txt) = rpc_call("get_instructions", JsonValue::object(vec![]), &cfg);
+        assert!(!err_inst);
+        assert!(inst_txt.contains("## Active Scope Leases"), "{inst_txt}");
+        assert!(
+            inst_txt.contains("L1") && inst_txt.contains("thread-a"),
+            "{inst_txt}"
+        );
+        assert!(
+            !inst_txt.contains(&tok_a),
+            "secret token leaked in get_instructions"
+        );
+
+        let (err_brief, brief_txt) = rpc_call("collect_task", JsonValue::object(vec![]), &cfg);
+        assert!(!err_brief);
+        assert!(brief_txt.contains("## Active Scope Leases"), "{brief_txt}");
+        assert!(
+            !brief_txt.contains(&tok_a),
+            "secret token leaked in collect_task"
+        );
+
+        // 3. Subdivide pkg_a/ via parent_token into pkg_a/m1.rs and pkg_a/m2.rs
+        let (err_sub1, sub1_txt) = rpc_call(
+            "claim_scope",
+            JsonValue::object(vec![
+                ("action", JsonValue::str("claim")),
+                ("owner", JsonValue::str("subagent-1")),
+                ("parent_token", JsonValue::str(&tok_a)),
+                (
+                    "scopes",
+                    JsonValue::Array(vec![JsonValue::str("pkg_a/m1.rs")]),
+                ),
+            ]),
+            &cfg,
+        );
+        assert!(!err_sub1, "{sub1_txt}");
+        let tok_sub1 = JsonValue::parse(&sub1_txt)
+            .unwrap()
+            .get("lease_token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let (err_sub2, sub2_txt) = rpc_call(
+            "claim_scope",
+            JsonValue::object(vec![
+                ("action", JsonValue::str("claim")),
+                ("owner", JsonValue::str("subagent-2")),
+                ("parent_token", JsonValue::str(&tok_a)),
+                (
+                    "scopes",
+                    JsonValue::Array(vec![JsonValue::str("pkg_a/m2.rs")]),
+                ),
+            ]),
+            &cfg,
+        );
+        assert!(!err_sub2, "{sub2_txt}");
+
+        // Subagent 1 can write pkg_a/m1.rs, cannot write pkg_a/m2.rs, and parent cannot clobber delegated m1.rs
+        let (err_m1, m1_msg) = rpc_call(
+            "write_file",
+            JsonValue::object(vec![
+                ("path", JsonValue::str("pkg_a/m1.rs")),
+                ("content", JsonValue::str("pub fn m1() {}\n")),
+                ("lease_token", JsonValue::str(&tok_sub1)),
+            ]),
+            &cfg,
+        );
+        assert!(!err_m1, "{m1_msg}");
+
+        let (err_cross, cross_msg) = rpc_call(
+            "write_file",
+            JsonValue::object(vec![
+                ("path", JsonValue::str("pkg_a/m2.rs")),
+                ("content", JsonValue::str("pub fn clobber() {}\n")),
+                ("lease_token", JsonValue::str(&tok_sub1)),
+            ]),
+            &cfg,
+        );
+        assert!(
+            err_cross && cross_msg.contains("Ownership scope violation"),
+            "{cross_msg}"
+        );
+
+        let (err_parent_clobber, pclob_msg) = rpc_call(
+            "write_file",
+            JsonValue::object(vec![
+                ("path", JsonValue::str("pkg_a/m1.rs")),
+                ("content", JsonValue::str("pub fn parent_overwrite() {}\n")),
+                ("lease_token", JsonValue::str(&tok_a)),
+            ]),
+            &cfg,
+        );
+        assert!(
+            err_parent_clobber && pclob_msg.contains("Ownership conflict"),
+            "{pclob_msg}"
+        );
+
+        // Recursive directory delete without ownership is blocked
+        let (err_del_dir, del_msg) = rpc_call(
+            "delete_path",
+            JsonValue::parse(r#"{"path":"pkg_a","recursive":true}"#).unwrap(),
+            &cfg,
+        );
+        assert!(
+            err_del_dir && del_msg.contains("Ownership conflict"),
+            "{del_msg}"
+        );
+
+        // 4. Disjoint symbol leases on the SAME file (shared.rs::alpha vs shared.rs::beta)
+        let (err_w1, w1_txt) = rpc_call(
+            "claim_scope",
+            JsonValue::parse(
+                r#"{"action":"claim","owner":"worker-alpha","scopes":["shared.rs::alpha"]}"#,
+            )
+            .unwrap(),
+            &cfg,
+        );
+        assert!(!err_w1, "{w1_txt}");
+        let tok_w1 = JsonValue::parse(&w1_txt)
+            .unwrap()
+            .get("lease_token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let (err_w2, w2_txt) = rpc_call(
+            "claim_scope",
+            JsonValue::parse(
+                r#"{"action":"claim","owner":"worker-beta","scopes":["shared.rs::beta"]}"#,
+            )
+            .unwrap(),
+            &cfg,
+        );
+        assert!(!err_w2, "{w2_txt}");
+        let tok_w2 = JsonValue::parse(&w2_txt)
+            .unwrap()
+            .get("lease_token")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        // Whole-file edit_file on shared.rs is blocked even with symbol-only token tok_w1
+        let (err_whole_edit, whole_msg) = rpc_call(
+            "edit_file",
+            JsonValue::object(vec![
+                ("path", JsonValue::str("shared.rs")),
+                ("old_text", JsonValue::str("1")),
+                ("new_text", JsonValue::str("99")),
+                ("lease_token", JsonValue::str(&tok_w1)),
+            ]),
+            &cfg,
+        );
+        assert!(err_whole_edit, "{whole_msg}");
+
+        // Both workers commit replace_symbol with release_lease_on_commit = true
+        let (err_tx1, tx1_msg) = rpc_call(
+            "apply_transaction",
+            JsonValue::object(vec![
+                ("lease_token", JsonValue::str(&tok_w1)),
+                ("release_lease_on_commit", JsonValue::Bool(true)),
+                (
+                    "operations",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("op", JsonValue::str("replace_symbol")),
+                        ("path", JsonValue::str("shared.rs")),
+                        ("symbol", JsonValue::str("alpha")),
+                        (
+                            "new_code",
+                            JsonValue::str("pub fn alpha() -> i32 {\n    10\n}"),
+                        ),
+                    ])]),
+                ),
+            ]),
+            &cfg,
+        );
+        assert!(!err_tx1, "{tx1_msg}");
+
+        let (err_tx2, tx2_msg) = rpc_call(
+            "apply_transaction",
+            JsonValue::object(vec![
+                ("lease_token", JsonValue::str(&tok_w2)),
+                ("release_lease_on_commit", JsonValue::Bool(true)),
+                (
+                    "operations",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("op", JsonValue::str("replace_symbol")),
+                        ("path", JsonValue::str("shared.rs")),
+                        ("symbol", JsonValue::str("beta")),
+                        (
+                            "new_code",
+                            JsonValue::str("pub fn beta() -> i32 {\n    20\n}"),
+                        ),
+                    ])]),
+                ),
+            ]),
+            &cfg,
+        );
+        assert!(!err_tx2, "{tx2_msg}");
+
+        let merged_shared = fs::read_to_string(root.join("shared.rs")).unwrap();
+        assert!(
+            merged_shared.contains("10") && merged_shared.contains("20"),
+            "{merged_shared}"
+        );
+
+        // Reusing released tok_w1 must fail with Fencing error!
+        let (err_stale_w1, stale_w1_msg) = rpc_call(
+            "apply_transaction",
+            JsonValue::object(vec![
+                ("lease_token", JsonValue::str(&tok_w1)),
+                (
+                    "operations",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("op", JsonValue::str("replace_symbol")),
+                        ("path", JsonValue::str("shared.rs")),
+                        ("symbol", JsonValue::str("alpha")),
+                        (
+                            "new_code",
+                            JsonValue::str("pub fn alpha() -> i32 {\n    999\n}"),
+                        ),
+                    ])]),
+                ),
+            ]),
+            &cfg,
+        );
+        assert!(
+            err_stale_w1 && stale_w1_msg.contains("Fencing error"),
+            "{stale_w1_msg}"
+        );
+
+        // 5. force_break on L1 cascades to child sub-leases and fences stale tokens; --require-lease enforces lease
+        let (err_fb, fb_txt) = rpc_call(
+            "claim_scope",
+            JsonValue::parse(
+                r#"{"action":"force_break","lease_id":"L1","confirm_force":true,"reason":"test cascade"}"#,
+            )
+            .unwrap(),
+            &cfg,
+        );
+        assert!(!err_fb, "{fb_txt}");
+
+        let (err_fenced_child, fenced_msg) = rpc_call(
+            "write_file",
+            JsonValue::object(vec![
+                ("path", JsonValue::str("pkg_a/m1.rs")),
+                ("content", JsonValue::str("stale zombie write\n")),
+                ("lease_token", JsonValue::str(&tok_sub1)),
+            ]),
+            &cfg,
+        );
+        assert!(
+            err_fenced_child && fenced_msg.contains("Fencing error"),
+            "{fenced_msg}"
+        );
+
+        cfg.require_lease = true;
+        let (err_strict, strict_msg) = rpc_call(
+            "write_file",
+            JsonValue::parse(r#"{"path":"pkg_b/unleased.rs","content":"blocked\n"}"#).unwrap(),
+            &cfg,
+        );
+        assert!(
+            err_strict && strict_msg.contains("--require-lease"),
+            "{strict_msg}"
+        );
+
+        tasks.shutdown_all();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

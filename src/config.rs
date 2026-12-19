@@ -5,9 +5,11 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::random_hex;
+use crate::ownership::OwnershipRegistry;
 
 pub(crate) const SERVER_NAME: &str = "localscale";
 pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -173,6 +175,8 @@ pub(crate) struct Config {
     pub(crate) tailscale_bin: String,
     pub(crate) instructions_file: Option<PathBuf>,
     pub(crate) load_global_instructions: bool,
+    pub(crate) require_lease: bool,
+    pub(crate) ownership: Arc<OwnershipRegistry>,
 }
 
 impl Config {
@@ -439,6 +443,7 @@ pub(crate) fn print_usage() {
          \x20 --no-exec                    Disable run_command tool (file tools only)\n\
          \x20 --instructions-file <PATH>   Path to global AGENTS.md instructions (env: LOCALSCALE_INSTRUCTIONS_FILE)\n\
          \x20 --no-instructions-file       Disable automatic ~/.config/localscale/AGENTS.md loading\n\
+         \x20 --require-lease              Require a valid claim_scope lease_token on every write/edit/delete/tx (env: LOCALSCALE_REQUIRE_LEASE)\n\
          \x20 -V, --version                Show version information\n\
          \x20 -h, --help                   Show this help"
     );
@@ -484,6 +489,9 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut no_instructions_file = false;
+    let mut require_lease = env::var("LOCALSCALE_REQUIRE_LEASE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -555,6 +563,9 @@ pub(crate) fn parse_args() -> Result<Config, String> {
             "--no-instructions-file" => {
                 no_instructions_file = true;
             }
+            "--require-lease" => {
+                require_lease = true;
+            }
             "-V" | "--version" => {
                 println!("{}", format_version_line());
                 std::process::exit(0);
@@ -609,6 +620,17 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         default_timeout_secs = max_timeout_secs;
     }
 
+    let ownership_path = state_dir.as_ref().map(|d| d.join("ownership.json"));
+    let ownership_reg = match OwnershipRegistry::load_or_new(ownership_path) {
+        Ok((reg, _restored)) => reg,
+        Err(err) => {
+            eprintln!(
+                "[warn] failed to load ownership lease store ({err}); starting with empty registry"
+            );
+            OwnershipRegistry::new_in_memory()
+        }
+    };
+
     Ok(Config {
         bind,
         root,
@@ -629,5 +651,7 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         tailscale_bin,
         instructions_file,
         load_global_instructions,
+        require_lease,
+        ownership: Arc::new(ownership_reg),
     })
 }

@@ -515,6 +515,7 @@ struct TxOp {
     agent_id: Option<String>,
     raw_path: String,
     expected_sha256: Option<String>,
+    lease_token: Option<String>,
     kind: TxOpKind,
 }
 
@@ -593,6 +594,8 @@ struct ParsedTxRequest {
     rollback_on_failure: bool,
     partial_promote: bool,
     dry_run: bool,
+    lease_token: Option<String>,
+    release_lease_on_commit: bool,
 }
 
 struct QuarantinedOp {
@@ -724,6 +727,12 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                     "agent_id",
                     str_prop("Optional subagent label used in fault-isolation reports"),
                 ),
+                (
+                    "lease_token",
+                    str_prop(
+                        "Optional per-operation capability lease_token from claim_scope (overrides top-level lease_token)",
+                    ),
+                ),
             ]),
         ),
         (
@@ -827,6 +836,18 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                                 "Validate paths, CAS, symbol matches, and in-memory merge without writing to disk (default: false)",
                             ),
                         ),
+                        (
+                            "lease_token",
+                            str_prop(
+                                "Optional capability lease_token from claim_scope applied to operations that omit per-operation lease_token",
+                            ),
+                        ),
+                        (
+                            "release_lease_on_commit",
+                            bool_prop(
+                                "Release provided lease_token(s) automatically once the transaction commits (kept on dry_run or rollback; default: false)",
+                            ),
+                        ),
                     ]),
                 ),
                 (
@@ -869,7 +890,8 @@ pub(crate) fn tool_apply_transaction_ctx(
     };
 
     if req.dry_run {
-        let plan = synthesize_plan(config, &req.ops).map_err(ToolError::Message)?;
+        let plan = synthesize_plan(config, &req.ops, req.lease_token.as_deref())
+            .map_err(ToolError::Message)?;
         return Ok(format_dry_run_report(&plan, &req.ops));
     }
 
@@ -890,7 +912,8 @@ pub(crate) fn tool_apply_transaction_ctx(
         );
     }
 
-    let mut plan = synthesize_plan(config, &req.ops).map_err(ToolError::Message)?;
+    let mut plan = synthesize_plan(config, &req.ops, req.lease_token.as_deref())
+        .map_err(ToolError::Message)?;
     apply_plan(&mut plan).map_err(|err| {
         let rb_err = rollback_plan(&plan);
         let suffix = match rb_err {
@@ -901,6 +924,7 @@ pub(crate) fn tool_apply_transaction_ctx(
     })?;
 
     let Some(verify_cmd) = effective_verify else {
+        let _ = release_committed_leases(config, &req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, None, &[]));
     };
     let cwd = verify_cwd
@@ -935,6 +959,7 @@ pub(crate) fn tool_apply_transaction_ctx(
     };
 
     if is_verify_success(&outcome) {
+        let _ = release_committed_leases(config, &req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, Some(&outcome), &[]));
     }
 
@@ -1009,7 +1034,7 @@ fn try_partial_promote(
         .cloned()
         .collect();
 
-    let mut pass2_plan = match synthesize_plan(config, &healthy_ops) {
+    let mut pass2_plan = match synthesize_plan(config, &healthy_ops, req.lease_token.as_deref()) {
         Ok(p) => p,
         Err(e) => {
             return Err(ToolError::Message(format_failure_report(
@@ -1057,6 +1082,7 @@ fn try_partial_promote(
     };
 
     if is_verify_success(&pass2_outcome) {
+        let _ = release_committed_leases(config, req, &healthy_ops, culprits);
         let quarantined: Vec<QuarantinedOp> = culprits
             .iter()
             .filter_map(|idx| req.ops.iter().find(|op| op.index == *idx))
@@ -1178,6 +1204,16 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
         .get("dry_run")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let lease_token = args
+        .get("lease_token")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let release_lease_on_commit = args
+        .get("release_lease_on_commit")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
 
     Ok(ParsedTxRequest {
         ops,
@@ -1190,7 +1226,46 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
         rollback_on_failure,
         partial_promote,
         dry_run,
+        lease_token,
+        release_lease_on_commit,
     })
+}
+
+fn release_committed_leases(
+    config: &Config,
+    req: &ParsedTxRequest,
+    committed_ops: &[TxOp],
+    culprits: &BTreeSet<usize>,
+) -> usize {
+    if !req.release_lease_on_commit {
+        return 0;
+    }
+    let is_full_commit = culprits.is_empty();
+    let culprit_tokens: BTreeSet<&str> = req
+        .ops
+        .iter()
+        .filter(|op| culprits.contains(&op.index))
+        .filter_map(|op| op.lease_token.as_deref())
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut released = 0usize;
+    for op in committed_ops {
+        if let Some(tok) = op.lease_token.as_deref()
+            && !culprit_tokens.contains(tok)
+            && seen.insert(tok)
+            && let Ok(n) = config.ownership.release_token(tok)
+        {
+            released += n;
+        }
+    }
+    if is_full_commit
+        && let Some(tok) = req.lease_token.as_deref()
+        && seen.insert(tok)
+        && let Ok(n) = config.ownership.release_token(tok)
+    {
+        released += n;
+    }
+    released
 }
 
 fn commit_plan_or_rollback(plan: &mut TxPlan) -> Result<(), ToolError> {
@@ -1284,10 +1359,12 @@ fn execute_cleanroom_transaction(
     tasks: Option<&Arc<TaskManager>>,
     ctx: &mut ExecContext<'_>,
 ) -> Result<String, ToolError> {
-    let mut plan = synthesize_plan(config, &req.ops).map_err(ToolError::Message)?;
+    let mut plan = synthesize_plan(config, &req.ops, req.lease_token.as_deref())
+        .map_err(ToolError::Message)?;
 
     let Some(verify_cmd) = effective_verify else {
         commit_plan_or_rollback(&mut plan)?;
+        let _ = release_committed_leases(config, req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, None, &[]));
     };
     let cwd = verify_cwd
@@ -1319,6 +1396,7 @@ fn execute_cleanroom_transaction(
     if is_verify_success(&outcome) {
         drop(ws);
         commit_plan_or_rollback(&mut plan)?;
+        let _ = release_committed_leases(config, req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, Some(&outcome), &[]));
     }
 
@@ -1342,17 +1420,18 @@ fn execute_cleanroom_transaction(
             .cloned()
             .collect();
 
-        let mut pass2_plan = synthesize_plan(config, &healthy_ops).map_err(|e| {
-            ToolError::Message(format_failure_report(
-                "partial_promote_pass2_synthesis_failed",
-                "rolled_back: true (cleanroom: live workspace untouched)",
-                &outcome,
-                &diagnostics,
-                &culprits,
-                &plan.attributions,
-                Some(&format!("Pass 2 synthesis failed: {e}")),
-            ))
-        })?;
+        let mut pass2_plan = synthesize_plan(config, &healthy_ops, req.lease_token.as_deref())
+            .map_err(|e| {
+                ToolError::Message(format_failure_report(
+                    "partial_promote_pass2_synthesis_failed",
+                    "rolled_back: true (cleanroom: live workspace untouched)",
+                    &outcome,
+                    &diagnostics,
+                    &culprits,
+                    &plan.attributions,
+                    Some(&format!("Pass 2 synthesis failed: {e}")),
+                ))
+            })?;
 
         let (p2_root, p2_rel_cwd) = resolve_cleanroom_source_root(config, cwd, &pass2_plan)?;
         let (p2_writes, p2_deletes) = extract_cleanroom_mutations(&pass2_plan);
@@ -1380,6 +1459,7 @@ fn execute_cleanroom_transaction(
 
         if is_verify_success(&pass2_outcome) {
             commit_plan_or_rollback(&mut pass2_plan)?;
+            let _ = release_committed_leases(config, req, &healthy_ops, &culprits);
             let quarantined: Vec<QuarantinedOp> = culprits
                 .iter()
                 .filter_map(|idx| req.ops.iter().find(|op| op.index == *idx))
@@ -1471,6 +1551,12 @@ fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let lease_token = item
+        .get("lease_token")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
     let kind = match op_name {
         "replace_symbol" => {
@@ -1557,6 +1643,7 @@ fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
         agent_id,
         raw_path: raw_path.to_string(),
         expected_sha256,
+        lease_token,
         kind,
     })
 }
@@ -1701,7 +1788,11 @@ fn line_number_at_byte(text: &str, byte_offset: usize) -> usize {
         + 1
 }
 
-fn synthesize_plan(config: &Config, ops: &[TxOp]) -> Result<TxPlan, String> {
+fn synthesize_plan(
+    config: &Config,
+    ops: &[TxOp],
+    default_lease_token: Option<&str>,
+) -> Result<TxPlan, String> {
     struct GroupedFile<'a> {
         raw_path: String,
         canon_path: PathBuf,
@@ -1712,10 +1803,15 @@ fn synthesize_plan(config: &Config, ops: &[TxOp]) -> Result<TxPlan, String> {
     let mut group_idx_by_path: HashMap<PathBuf, usize> = HashMap::new();
 
     for op in ops {
+        let eff_token = op.lease_token.as_deref().or(default_lease_token);
         let (canon_path, raw_path) = match &op.kind {
             TxOpKind::Write { .. } => {
                 let p = resolve_config_real_path(config, &op.raw_path, false)?;
                 config.check_writable(&p)?;
+                config
+                    .ownership
+                    .check_path_write(&p, false, eff_token, config.require_lease)
+                    .map_err(|e| format!("operations[{}]: {e}", op.index))?;
                 (p, op.raw_path.clone())
             }
             TxOpKind::Delete => {
@@ -1733,13 +1829,28 @@ fn synthesize_plan(config: &Config, ops: &[TxOp]) -> Result<TxPlan, String> {
                     ));
                 }
                 config.check_deletable_or_movable(&p)?;
+                config
+                    .ownership
+                    .check_path_write(&p, false, eff_token, config.require_lease)
+                    .map_err(|e| format!("operations[{}]: {e}", op.index))?;
                 (p, op.raw_path.clone())
             }
-            TxOpKind::ReplaceSymbol { .. }
-            | TxOpKind::Edit { .. }
-            | TxOpKind::ReplaceLines { .. } => {
+            TxOpKind::ReplaceSymbol { symbol, .. } => {
                 let p = resolve_config_real_path(config, &op.raw_path, true)?;
                 config.check_writable(&p)?;
+                config
+                    .ownership
+                    .check_symbol_write(&p, symbol, eff_token, config.require_lease)
+                    .map_err(|e| format!("operations[{}]: {e}", op.index))?;
+                (p, op.raw_path.clone())
+            }
+            TxOpKind::Edit { .. } | TxOpKind::ReplaceLines { .. } => {
+                let p = resolve_config_real_path(config, &op.raw_path, true)?;
+                config.check_writable(&p)?;
+                config
+                    .ownership
+                    .check_path_write(&p, false, eff_token, config.require_lease)
+                    .map_err(|e| format!("operations[{}]: {e}", op.index))?;
                 (p, op.raw_path.clone())
             }
         };

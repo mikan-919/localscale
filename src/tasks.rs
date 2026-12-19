@@ -2085,6 +2085,10 @@ impl TaskManager {
                 })
                 .collect();
             out.push_str(&format!("[Workspace] mounts: {}\n", mount_desc.join(", ")));
+            if let Some(leases_md) = cfg.ownership.format_active_leases_section(cfg) {
+                out.push_str(&leases_md);
+                out.push('\n');
+            }
         }
 
         let probe = crate::gpu::probe_nvidia_smi();

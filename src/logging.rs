@@ -52,6 +52,32 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
             Some(p) if !p.is_empty() => format!("path={}", truncate_log_val(p, 120)),
             _ => "scope=global".to_string(),
         },
+        "claim_scope" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("claim");
+            let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("-");
+            let scopes_count = match args.get("scopes") {
+                Some(JsonValue::Array(a)) => a.len(),
+                _ => 0,
+            };
+            let has_tok = args
+                .get("lease_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            let has_parent = args
+                .get("parent_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            format!(
+                "action={} owner={} scopes={scopes_count} lease_token={} parent_token={}",
+                truncate_log_val(action, 24),
+                truncate_log_val(owner, 64),
+                if has_tok { "[REDACTED]" } else { "none" },
+                if has_parent { "[REDACTED]" } else { "none" }
+            )
+        }
         "list_dir" => {
             let p = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             format!("path={}", truncate_log_val(p, 120))

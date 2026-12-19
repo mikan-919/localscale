@@ -214,6 +214,12 @@ pub(crate) fn tool_get_instructions(args: &JsonValue, config: &Config) -> Result
     if include_runtime {
         output.push_str(&format_runtime_header(config, loaded.len()));
     }
+    if let Some(leases_md) = config.ownership.format_active_leases_section(config) {
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        output.push_str(&leases_md);
+    }
 
     if loaded.is_empty() {
         if !output.is_empty() {
@@ -412,6 +418,7 @@ fn read_bounded_utf8_bytes(path: &Path) -> Result<Vec<u8>, String> {
 fn format_runtime_header(config: &Config, loaded_files: usize) -> String {
     let mut out = String::from("## Runtime Environment\n");
     out.push_str(&format!("- exec_enabled: {}\n", config.allow_exec));
+    out.push_str(&format!("- require_lease: {}\n", config.require_lease));
     out.push_str(&format!(
         "- timeouts: default={}s, max={}s\n",
         config.default_timeout_secs, config.max_timeout_secs
