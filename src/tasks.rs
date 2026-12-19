@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -16,8 +18,7 @@ use crate::gpu::{GpuJobPlan, LiveGpuProbe, resolve_gpu_job_plan};
 use crate::json::JsonValue;
 use crate::logging::truncate_log_val;
 use crate::mcp::{CancelToken, ExecContext, ToolError};
-#[cfg(unix)]
-use crate::tailscale::{kill, kill_process_group, terminate_process_group};
+use crate::tailscale::{kill_process_group, terminate_process_group};
 use crate::tools::{ExecEnvOpts, parse_exec_env_opts, resolve_command_cwd};
 
 const MAX_RUNNING_TASKS: usize = 16;
@@ -317,17 +318,29 @@ fn read_task_file_slice(
 
 #[cfg(unix)]
 fn is_pid_or_pgid_alive(pid: u32) -> bool {
-    const ESRCH: i32 = 3;
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
-    let p = pid as i32;
-    let rc_pg = unsafe { kill(-p, 0) };
-    if rc_pg == 0 || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH) {
-        return true;
+    #[cfg(target_os = "linux")]
+    {
+        let stat_path = format!("/proc/{pid}/stat");
+        if let Ok(stat_raw) = fs::read_to_string(&stat_path)
+            && let Some(rparen) = stat_raw.rfind(')')
+        {
+            let after = stat_raw[rparen + 1..].trim_start();
+            if !after.starts_with('Z') {
+                return true;
+            }
+        }
     }
-    let rc_p = unsafe { kill(p, 0) };
-    rc_p == 0 || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+    let cmd = format!("kill -0 -{pid} 2>/dev/null || kill -0 {pid} 2>/dev/null");
+    Command::new("sh")
+        .args(["-c", &cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(not(unix))]

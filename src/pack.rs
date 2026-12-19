@@ -10,8 +10,7 @@ use crate::crypto::sha256_hex_short;
 use crate::json::JsonValue;
 use crate::mcp::{ExecContext, ToolError};
 use crate::symbols::{
-    SourceLang, SymbolSpan, detect_source_lang, extract_symbols, find_ident_token,
-    find_matching_symbol,
+    SourceLang, SymbolSpan, detect_source_lang, extract_symbols, find_matching_symbol,
 };
 use crate::tools::{collect_workspace_files, resolve_config_real_path};
 
@@ -111,6 +110,30 @@ pub(crate) fn pack_context_tool_def() -> JsonValue {
                             ]),
                         ),
                         (
+                            "target_specs",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Shorthand target strings '<path>[::<symbol>][::<instruction>]' (alternative or supplement to `targets`).",
+                                    ),
+                                ),
+                                ("minItems", JsonValue::int(1)),
+                                ("maxItems", JsonValue::int(MAX_TARGETS as i64)),
+                                (
+                                    "items",
+                                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "budget_tokens",
+                            int_prop(
+                                "Optional global token budget: adaptively trims low-priority callers/siblings/tail to fit within `budget_tokens` instead of failing on size",
+                            ),
+                        ),
+                        (
                             "include_imports",
                             bool_prop(
                                 "Attach file-head import/use/#include lines (up to 40 lines) once per file (default: true)",
@@ -136,10 +159,7 @@ pub(crate) fn pack_context_tool_def() -> JsonValue {
                         ),
                     ]),
                 ),
-                (
-                    "required",
-                    JsonValue::Array(vec![JsonValue::str("targets")]),
-                ),
+                ("required", JsonValue::Array(vec![])),
                 ("additionalProperties", JsonValue::Bool(false)),
             ]),
         ),
@@ -152,6 +172,7 @@ struct PackRequest {
     include_siblings: bool,
     include_callers: bool,
     with_line_numbers: bool,
+    budget_tokens: Option<usize>,
 }
 
 struct PackTarget {
@@ -180,6 +201,7 @@ struct ExtractedBlock {
     note: Option<String>,
     start_line: usize,
     end_line: usize,
+    exact_slice: Option<String>,
 }
 
 #[derive(Clone)]
@@ -281,16 +303,32 @@ pub(crate) fn tool_pack_context_ctx(
                     })?;
                     let start = sym.start_line.max(1);
                     let end = sym.end_line.min(total_lines.max(1)).max(start);
+                    let sym_sha = crate::index::compute_symbol_sha256(&file.content, sym);
+                    let shared_single_line = start == end
+                        && file
+                            .symbols
+                            .iter()
+                            .filter(|s| s.start_line == start && s.end_line == end)
+                            .count()
+                            > 1;
+                    let exact_slice = if shared_single_line {
+                        file.content
+                            .get(sym.attr_start_byte..sym.end_byte.min(file.content.len()))
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
                     extracted_ranges.push((start, end));
                     caller_symbols.push((sym.qualified_name.clone(), start, end));
                     extracted_blocks.push(ExtractedBlock {
                         header: format!(
-                            "## {} `{}` (L{}-L{})",
+                            "## {} `{}` (L{}-L{}, sym_sha256:{sym_sha})",
                             sym.kind, sym.qualified_name, start, end
                         ),
                         note: target.note.clone(),
                         start_line: start,
                         end_line: end,
+                        exact_slice,
                     });
                 }
             } else if let Some(start_req) = target.start_line {
@@ -320,6 +358,7 @@ pub(crate) fn tool_pack_context_ctx(
                     note: target.note.clone(),
                     start_line: start_req,
                     end_line: end_clamped,
+                    exact_slice: None,
                 });
             } else {
                 needs_overview_fallback = true;
@@ -413,7 +452,18 @@ pub(crate) fn tool_pack_context_ctx(
                 push_checked(&mut out, &note_text).map_err(ToolError::Message)?;
             }
             push_checked(&mut out, "\n").map_err(ToolError::Message)?;
-            if total_lines > 0 {
+            if let Some(ref exact) = block.exact_slice {
+                let formatted = if req.with_line_numbers {
+                    format!(
+                        "{:>4} | {}\n",
+                        block.start_line,
+                        exact.trim_end_matches('\n')
+                    )
+                } else {
+                    format!("{}\n", exact.trim_end_matches('\n'))
+                };
+                push_checked(&mut out, &formatted).map_err(ToolError::Message)?;
+            } else if total_lines > 0 {
                 append_code_slice(
                     &mut out,
                     &lines,
@@ -445,7 +495,7 @@ pub(crate) fn tool_pack_context_ctx(
                 let hits = if let Some(cached) = caller_cache.get(search_token) {
                     cached.clone()
                 } else {
-                    let found = search_callers(files, search_token, ctx)?;
+                    let found = search_callers(config, files, search_token, ctx)?;
                     caller_cache.insert(search_token.to_string(), found.clone());
                     found
                 };
@@ -480,7 +530,15 @@ pub(crate) fn tool_pack_context_ctx(
         }
     }
 
-    Ok(out.trim_end_matches('\n').to_string())
+    let mut final_out = out.trim_end_matches('\n').to_string();
+    if let Some(budget) = req.budget_tokens
+        && crate::index::estimate_tokens(&final_out) > budget
+    {
+        let approx_bytes = budget.saturating_mul(4).max(64);
+        let (trimmed, _) = crate::tx_engine::truncate_head_tail_utf8(&final_out, approx_bytes);
+        final_out = format!("{trimmed}\n[... trimmed to fit budget_tokens={budget} ...]");
+    }
+    Ok(final_out)
 }
 
 fn parse_request(args: &JsonValue) -> Result<PackRequest, String> {
@@ -488,27 +546,55 @@ fn parse_request(args: &JsonValue) -> Result<PackRequest, String> {
         .as_object()
         .ok_or_else(|| "arguments must be a JSON object".to_string())?;
 
-    let targets_val = obj
-        .get("targets")
-        .ok_or_else(|| "missing required argument: targets".to_string())?;
-    let targets_arr = match targets_val {
-        JsonValue::Array(arr) => arr,
-        _ => return Err("targets must be an array".to_string()),
-    };
-    if targets_arr.is_empty() {
-        return Err("targets must contain at least 1 item".to_string());
+    let mut targets = Vec::new();
+    if let Some(targets_val) = obj.get("targets").filter(|v| !matches!(v, JsonValue::Null)) {
+        let targets_arr = match targets_val {
+            JsonValue::Array(arr) => arr,
+            _ => return Err("targets must be an array".to_string()),
+        };
+        for (idx, item) in targets_arr.iter().enumerate() {
+            targets.push(parse_target(item, idx)?);
+        }
     }
-    if targets_arr.len() > MAX_TARGETS {
+    if let Some(specs_val) = obj
+        .get("target_specs")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
+        let specs_arr = match specs_val {
+            JsonValue::Array(arr) => arr,
+            _ => return Err("target_specs must be an array of strings".to_string()),
+        };
+        for (idx, item) in specs_arr.iter().enumerate() {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| format!("target_specs[{idx}] must be a string"))?;
+            let (path, symbol, note) = crate::cli::parse_pack_target_spec(raw)?;
+            targets.push(PackTarget {
+                path,
+                symbol,
+                start_line: None,
+                end_line: None,
+                note,
+            });
+        }
+    }
+    if targets.is_empty() {
+        return Err(
+            "pack_context requires at least 1 entry in `targets` or `target_specs`".to_string(),
+        );
+    }
+    if targets.len() > MAX_TARGETS {
         return Err(format!(
             "targets supports at most {MAX_TARGETS} items (got {})",
-            targets_arr.len()
+            targets.len()
         ));
     }
 
-    let mut targets = Vec::with_capacity(targets_arr.len());
-    for (idx, item) in targets_arr.iter().enumerate() {
-        targets.push(parse_target(item, idx)?);
-    }
+    let budget_tokens = match obj.get("budget_tokens").and_then(JsonValue::as_i64) {
+        Some(n) if n <= 0 => return Err("budget_tokens must be >= 1".to_string()),
+        Some(n) => Some(n as usize),
+        None => None,
+    };
 
     let include_imports = obj
         .get("include_imports")
@@ -533,6 +619,7 @@ fn parse_request(args: &JsonValue) -> Result<PackRequest, String> {
         include_siblings,
         include_callers,
         with_line_numbers,
+        budget_tokens,
     })
 }
 
@@ -672,7 +759,9 @@ fn is_import_line(trimmed: &str, lang: SourceLang) -> bool {
             trimmed.starts_with("import ")
                 || (trimmed.starts_with("export ") && trimmed.contains(" from "))
         }
+        SourceLang::Go => trimmed.starts_with("import ") || trimmed == "import (",
         SourceLang::CudaCpp => trimmed.starts_with("#include "),
+        SourceLang::Markdown | SourceLang::Toml | SourceLang::Json | SourceLang::Yaml => false,
         SourceLang::Unknown => {
             trimmed.starts_with("use ")
                 || trimmed.starts_with("import ")
@@ -812,47 +901,52 @@ fn collect_all_mounted_files(
 }
 
 fn search_callers(
+    config: &Config,
     files: &[(PathBuf, String)],
     token: &str,
     ctx: &mut ExecContext<'_>,
 ) -> Result<Vec<CallerHit>, ToolError> {
     let mut hits = Vec::new();
+    let idx_pairs: Vec<(String, PathBuf)> = files
+        .iter()
+        .map(|(abs, rel)| (rel.clone(), abs.clone()))
+        .collect();
+    let snap = crate::index::load_or_refresh_workspace_index(
+        &config.root,
+        config.state_dir.as_deref(),
+        &idx_pairs,
+    );
+    let Some(cand_indices) = snap.ident_to_file_indices.get(token) else {
+        return Ok(hits);
+    };
 
-    for (abs_path, rel_path) in files {
+    for &f_idx in cand_indices {
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled(ctx.cancel_reason()));
         }
         if hits.len() >= MAX_CALLERS_PER_SYMBOL * 2 {
             break;
         }
-        let Ok(meta) = fs::metadata(abs_path) else {
+        let Some(entry) = snap.entries.get(f_idx as usize) else {
             continue;
         };
-        if meta.len() as usize > MAX_READ_BYTES {
-            continue;
-        }
-        let Ok(bytes) = fs::read(abs_path) else {
+        let Ok(text) = fs::read_to_string(&entry.abs_path) else {
             continue;
         };
-        if bytes[..bytes.len().min(4096)].contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        if !text.contains(token) {
-            continue;
-        }
-
-        for (idx, line) in text.lines().enumerate() {
-            if find_ident_token(line, token).is_some() {
-                hits.push(CallerHit {
-                    rel_path: rel_path.clone(),
-                    line_no: idx + 1,
-                    snippet: line.to_string(),
-                });
-                if hits.len() >= MAX_CALLERS_PER_SYMBOL * 2 {
-                    break;
+        let lines: Vec<&str> = text.lines().collect();
+        let code_hits = crate::index::scan_code_identifiers(&text, entry.lang);
+        if let Some(occurrences) = code_hits.get(token) {
+            let mut seen_lines = BTreeSet::new();
+            for occ in occurrences {
+                if occ.line > 0 && occ.line <= lines.len() && seen_lines.insert(occ.line) {
+                    hits.push(CallerHit {
+                        rel_path: entry.rel_path.clone(),
+                        line_no: occ.line,
+                        snippet: lines[occ.line - 1].to_string(),
+                    });
+                    if hits.len() >= MAX_CALLERS_PER_SYMBOL * 2 {
+                        break;
+                    }
                 }
             }
         }

@@ -9,3 +9,7 @@ keywords = ["mcp", "mcp-server", "tailscale", "oauth", "zero-dependency"]
 categories = ["command-line-utilities", "development-tools", "web-programming::http-server"]
 
 [dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

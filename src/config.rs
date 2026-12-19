@@ -427,6 +427,7 @@ pub(crate) fn print_usage() {
          \x20 --root <[NAME=]DIR>          Read-write workspace root mount (repeatable; default: current dir)\n\
          \x20 --ro-root <[NAME=]DIR>       Read-only workspace root or sub-directory mount (repeatable)\n\
          \x20 --read-only                  Mount workspace root(s) in read-only mode\n\
+         \x20 --stdio                      Run MCP over stdin/stdout (newline JSON-RPC & Content-Length framing; disables Tailscale/TCP)\n\
          \x20 --tailscale <MODE>           Built-in Tailscale mode: funnel | serve | off (default: funnel, env: LOCALSCALE_TAILSCALE)\n\
          \x20 --tailscale-https-port <N>   External HTTPS port for Tailscale (default: 443)\n\
          \x20 --tailscale-bg               Use `tailscale funnel/serve --bg` (keep active after exit)\n\
@@ -445,7 +446,13 @@ pub(crate) fn print_usage() {
          \x20 --no-instructions-file       Disable automatic ~/.config/localscale/AGENTS.md loading\n\
          \x20 --require-lease              Require a valid claim_scope lease_token on every write/edit/delete/tx (env: LOCALSCALE_REQUIRE_LEASE)\n\
          \x20 -V, --version                Show version information\n\
-         \x20 -h, --help                   Show this help"
+         \x20 -h, --help                   Show this help\n\n\
+         Subcommands:\n\
+         \x20 localscale setup [--repo <DIR>] [--stdio | --url <URL>] [--force]\n\
+         \x20 localscale outline [<PATH>...] [--root <DIR>] [--query <Q>] [--budget-tokens <N>]\n\
+         \x20 localscale pack <PATH[::SYMBOL][::NOTE]>... [--root <DIR>] [--budget-tokens <N>] [--include-callers]\n\
+         \x20 localscale impact <PATH::SYMBOL>... [--root <DIR>] [--proposed-sig <SIG>] [--hops <1|2>]\n\
+         \x20 localscale tx (--spec <JSON|-> | --patch <PATCH|->) [--cleanroom] [--fast-rmeta] [--partial] [--dry-run]"
     );
 }
 
@@ -493,9 +500,15 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("mcp") {
+        let _ = args.next();
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--stdio" => {
+                tailscale_mode = TailscaleMode::Off;
+            }
             "--bind" => bind = args.next().ok_or("--bind requires a value")?,
             "--root" => {
                 let spec = args.next().ok_or("--root requires a value")?;
@@ -652,6 +665,51 @@ pub(crate) fn parse_args() -> Result<Config, String> {
         instructions_file,
         load_global_instructions,
         require_lease,
+        ownership: Arc::new(ownership_reg),
+    })
+}
+
+pub(crate) fn is_stdio_flag_present(raw_args: &[String]) -> bool {
+    raw_args.iter().any(|a| a == "--stdio")
+}
+
+pub(crate) fn build_local_cli_config(
+    root_opt: Option<&Path>,
+    allow_exec: bool,
+) -> Result<Config, String> {
+    let base_dir = match root_opt {
+        Some(p) => p.to_path_buf(),
+        None => env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?,
+    };
+    let mount = WorkspaceMount::parse_spec(&base_dir.to_string_lossy(), false)?;
+    let (root, mounts) = finalize_mounts(vec![mount])?;
+    let state_dir = Some(default_state_dir());
+    let ownership_path = state_dir.as_ref().map(|d| d.join("ownership.json"));
+    let ownership_reg = match OwnershipRegistry::load_or_new(ownership_path) {
+        Ok((reg, _)) => reg,
+        Err(_) => OwnershipRegistry::new_in_memory(),
+    };
+    Ok(Config {
+        bind: "127.0.0.1:0".to_string(),
+        root,
+        mounts,
+        public_url: None,
+        secret: "cli-local".to_string(),
+        secret_source: SecretSource::CliOrEnv,
+        state_dir,
+        kill_tasks_on_exit: true,
+        allow_ts_users: Vec::new(),
+        default_timeout_secs: 30,
+        max_timeout_secs: 120,
+        allow_exec,
+        allow_static_bearer: false,
+        tailscale_mode: TailscaleMode::Off,
+        tailscale_https_port: 443,
+        tailscale_bg: false,
+        tailscale_bin: "tailscale".to_string(),
+        instructions_file: None,
+        load_global_instructions: true,
+        require_lease: false,
         ownership: Arc::new(ownership_reg),
     })
 }

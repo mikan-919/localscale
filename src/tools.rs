@@ -845,10 +845,15 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
     config
         .ownership
         .check_path_write(&path, false, lease_token, config.require_lease)?;
+    let dry_run = args
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let raw_bytes = fs::read(&path).map_err(|e| format!("read failed: {e}"))?;
     verify_expected_sha256(expected_sha, &raw_bytes, raw)?;
-    let mut updated =
+    let original_text =
         String::from_utf8(raw_bytes).map_err(|e| format!("invalid UTF-8 file: {e}"))?;
+    let mut updated = original_text.clone();
 
     if let (Some(s_line), Some(e_line)) = (start_line_opt, end_line_opt) {
         let new_text = args
@@ -861,8 +866,16 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
             e_line as usize,
             new_text,
         )?;
-        fs::write(&path, replaced.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
         let new_sha = sha256_hex_short(replaced.as_bytes());
+        if dry_run {
+            let diff =
+                crate::tx_engine::render_unified_diff(raw, &original_text, &replaced, 3, 200);
+            return Ok(format!(
+                "[dry_run] would replace lines {s_line}-{e_line} in {raw} (sha256:{new_sha})\n{diff}"
+            ));
+        }
+        crate::tx_engine::atomic_write_file_bytes(&path, replaced.as_bytes())
+            .map_err(|e| format!("write failed: {e}"))?;
         return Ok(format!(
             "replaced lines {s_line}-{e_line} in {raw} (sha256:{new_sha})"
         ));
@@ -956,8 +969,15 @@ pub(crate) fn tool_edit_file(args: &JsonValue, config: &Config) -> Result<String
         };
     }
 
-    fs::write(&path, updated.as_bytes()).map_err(|e| format!("write failed: {e}"))?;
     let new_sha = sha256_hex_short(updated.as_bytes());
+    if dry_run {
+        let diff = crate::tx_engine::render_unified_diff(raw, &original_text, &updated, 3, 200);
+        return Ok(format!(
+            "[dry_run] would replace {total_replaced} occurrence(s) in {raw} (sha256:{new_sha})\n{diff}"
+        ));
+    }
+    crate::tx_engine::atomic_write_file_bytes(&path, updated.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
     if hunks.len() > 1 {
         Ok(format!(
             "applied {} edit hunks ({total_replaced} occurrence(s)) in {raw} (sha256:{new_sha})",
@@ -1289,17 +1309,7 @@ pub(crate) fn tool_run_command_ctx(
 }
 
 pub(crate) fn read_capped<R: Read>(pipe: Option<R>, max_bytes: usize) -> (String, bool) {
-    let Some(reader) = pipe else {
-        return (String::new(), false);
-    };
-    let mut buf = Vec::new();
-    let mut limited = reader.take((max_bytes + 1) as u64);
-    let _ = limited.read_to_end(&mut buf);
-    let truncated = buf.len() > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes);
-    }
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    crate::tx_engine::read_capped_head_tail(pipe, max_bytes)
 }
 
 // ============================================================================

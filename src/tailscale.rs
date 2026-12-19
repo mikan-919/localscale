@@ -1,7 +1,9 @@
+#![forbid(unsafe_code)]
+
 use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, SocketAddr};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,44 +12,89 @@ use crate::json::JsonValue;
 
 pub(crate) static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-#[cfg(unix)]
-unsafe extern "C" {
-    pub(crate) fn signal(sig: i32, handler: usize) -> usize;
-    pub(crate) fn kill(pid: i32, sig: i32) -> i32;
-}
-
-#[cfg(unix)]
+#[cfg(not(unix))]
 pub(crate) fn terminate_process_group(pgid: i32) {
-    const SIGTERM: i32 = 15;
-    unsafe {
-        kill(-pgid, SIGTERM);
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn kill_process_group(pgid: i32) {
-    const SIGKILL: i32 = 9;
-    unsafe {
-        kill(-pgid, SIGKILL);
-    }
-}
-
-#[cfg(unix)]
-extern "C" fn handle_shutdown_signal(_sig: i32) {
-    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-#[cfg(unix)]
-pub(crate) fn install_signal_handlers() {
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
-    unsafe {
-        signal(SIGINT, handle_shutdown_signal as *const () as usize);
-        signal(SIGTERM, handle_shutdown_signal as *const () as usize);
+    if pgid > 0 {
+        terminate_pid(pgid as u32);
     }
 }
 
 #[cfg(not(unix))]
+pub(crate) fn kill_process_group(pgid: i32) {
+    if pgid > 0 {
+        kill_pid_tree(pgid as u32);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn terminate_process_group(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    let cmd = format!("kill -TERM -{pgid} 2>/dev/null || kill -TERM {pgid} 2>/dev/null");
+    let _ = Command::new("sh")
+        .args(["-c", &cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+pub(crate) fn kill_process_group(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    let cmd = format!("kill -KILL -{pgid} 2>/dev/null || kill -KILL {pgid} 2>/dev/null");
+    let _ = Command::new("sh")
+        .args(["-c", &cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub(crate) fn terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let cmd = format!("kill -TERM {pid} 2>/dev/null");
+        let _ = Command::new("sh")
+            .args(["-c", &cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_pid_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 pub(crate) fn install_signal_handlers() {}
 
 #[derive(Debug, PartialEq, Eq)]
@@ -259,14 +306,7 @@ impl TailscaleGuard {
             return;
         }
         eprintln!("[tailscale] stopping managed tailscale process...");
-        #[cfg(unix)]
-        {
-            const SIGTERM: i32 = 15;
-            let pid = child.id() as i32;
-            unsafe {
-                kill(pid, SIGTERM);
-            }
-        }
+        terminate_pid(child.id());
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             match child.try_wait() {

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::config::MAX_JSON_DEPTH;
 use std::collections::HashMap;
 
@@ -29,6 +31,13 @@ impl JsonValue {
     }
 
     pub(crate) fn as_object(&self) -> Option<&HashMap<String, JsonValue>> {
+        match self {
+            JsonValue::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_object_mut(&mut self) -> Option<&mut HashMap<String, JsonValue>> {
         match self {
             JsonValue::Object(m) => Some(m),
             _ => None,

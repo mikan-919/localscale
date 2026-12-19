@@ -1,6 +1,17 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
+#[cfg(not(unix))]
+use std::collections::hash_map::RandomState;
 use std::fs;
+#[cfg(not(unix))]
+use std::hash::{BuildHasher, Hasher};
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(not(unix))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(unix))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -13,12 +24,50 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(unix)]
 pub(crate) fn random_hex(num_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; num_bytes];
     let mut f = fs::File::open("/dev/urandom")
         .map_err(|e| format!("failed to open /dev/urandom for CSPRNG: {e}"))?;
     f.read_exact(&mut buf)
         .map_err(|e| format!("failed to read random bytes: {e}"))?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn random_hex(num_bytes: usize) -> Result<String, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut buf = Vec::with_capacity(num_bytes);
+    let pid = std::process::id();
+    while buf.len() < num_bytes {
+        // RandomState::new() draws fresh OS CSPRNG key material (BCryptGenRandom on Windows).
+        let rs1 = RandomState::new();
+        let rs2 = RandomState::new();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h1 = rs1.build_hasher();
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        let mut h2 = rs2.build_hasher();
+        h2.write_u32(pid);
+        h2.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut seed_block = Vec::with_capacity(44);
+        seed_block.extend_from_slice(&h1.finish().to_le_bytes());
+        seed_block.extend_from_slice(&h2.finish().to_le_bytes());
+        seed_block.extend_from_slice(&nanos.to_le_bytes());
+        seed_block.extend_from_slice(&seq.to_le_bytes());
+        seed_block.extend_from_slice(&pid.to_le_bytes());
+        let digest = sha256(&seed_block);
+        let take = (num_bytes - buf.len()).min(digest.len());
+        buf.extend_from_slice(&digest[..take]);
+    }
     let mut out = String::with_capacity(num_bytes * 2);
     for b in buf {
         out.push_str(&format!("{b:02x}"));

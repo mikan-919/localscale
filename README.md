@@ -24,7 +24,8 @@
 
 ## 主な特徴
 
-- **ゼロ依存・単一静的バイナリ**: `Cargo.toml` の外部依存はゼロ。HTTP/1.1・JSON・SHA-256・PKCE S256・OAuth 2.1 をすべて `std` のみで実装。
+- **ゼロ依存・`#![forbid(unsafe_code)]`・単一静的バイナリ**: `Cargo.toml` の外部依存はゼロ、クレート全体で `unsafe` ブロック 0 個（`#![forbid(unsafe_code)]` 強制）。HTTP/1.1・JSON・SHA-256・PKCE S256・OAuth 2.1・`stdio` MCP・バイナリインデクサをすべて安全な `std` のみで実装（Linux / macOS / Windows 3 OS 対応）。
+- **デュアル MCP トランスポート (`--stdio` + Streamable HTTP/Tailscale) & 直叩き CLI**: Tailscale Funnel/Serve 経由のクラウドエージェント接続に加え、`localscale --stdio`（改行区切り JSON-RPC と LSP `Content-Length` フレーミング自動判別）によるローカル IDE / Claude Code / Gemini CLI / Codex 直結、およびデーモン不要の直叩きサブコマンド（`localscale setup`, `outline`, `pack`, `impact`, `tx` / `blitz`）を単一バイナリに統合。
 - **Tailscale 内蔵ライフサイクル管理**: `tailscale status --json` から MagicDNS ホスト名を自動検出し、`tailscale funnel` / `serve` をフォアグラウンド子プロセスとして管理。終了時に公開ルートも自動で閉じます。
 - **OAuth 2.1 自己完結実装**: RFC 9728（Protected Resource Metadata）、RFC 8414（Authorization Server Metadata）、RFC 7591（Dynamic Client Registration）、PKCE S256、RFC 8707（Resource Indicators）に対応。
 - **Streamable HTTP SSE & キャンセル対応**: `Mcp-Session-Id` セッション管理、`GET /mcp` / `POST /mcp` の `Transfer-Encoding: chunked` リアルタイム SSE ストリーミング（`_meta.progressToken` による `notifications/progress` 進捗通知）、`DELETE /mcp` セッション終了、`notifications/cancelled` による実行中リクエスト・サブプロセスツリー即時キャンセルに対応。
@@ -106,6 +107,18 @@ localscale --root ~/projects --tailscale off
 
 # 状態をディスクに保存しないインメモリ実行
 localscale --ephemeral
+
+# ローカル MCP クライアント（Claude Code / Gemini CLI / Cursor 等）向け stdio トランスポート
+localscale --stdio --root ~/projects
+
+# ゼロショット初期セットアップ（.mcp.json / .gemini/settings.json 非破壊マージ + AGENTS.md / CLAUDE.md 生成）
+localscale setup ~/projects
+
+# デーモン不要の直叩き CLI（Repo-Map / コンテキスト抽出 / 影響解析 / Blitz パッチ適用）
+localscale outline --root ~/projects --budget 1500
+localscale pack --root ~/projects "src/lib.rs::run_from_env::エントリ確認" --budget 2000
+localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub
+localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rmeta
 ```
 
 ## CLI オプション・環境変数
@@ -132,6 +145,7 @@ localscale --ephemeral
 | `--no-exec` | - | `false` | `run_command` ツールを無効化 |
 | `--instructions-file <PATH>` | `LOCALSCALE_INSTRUCTIONS_FILE` | `~/.config/localscale/AGENTS.md`（存在時） | グローバル `AGENTS.md` 指示ファイルの明示指定 |
 | `--no-instructions-file` | - | `false` | グローバル `~/.config/localscale/AGENTS.md` の自動読込を無効化（`--ephemeral` 時は暗黙で無効） |
+| `--stdio` | - | `false` | Tailscale / TCP 待受を起動せず標準入出力（改行 JSON-RPC & `Content-Length` 自動判別）で MCP サーバーを実行 |
 | `--require-lease` | `LOCALSCALE_REQUIRE_LEASE` | `false` | すべての書き込み・編集・移動・削除・トランザクションで事前の `claim_scope` リース取得と `lease_token` 提示を必須化 |
 | `-V`, `--version` | - | - | バージョン情報を表示して終了 |
 
@@ -145,17 +159,17 @@ localscale --ephemeral
 | `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応、1 MiB 超ファイルのストリーミング部分読取対応） |
 | `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
 | `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / `include_hidden` / `context_lines` / バイナリ自動スキップ） |
-| `outline_symbols` | ファイル・ディレクトリの高速シンボル＆行番号・`sha256` マップ抽出（Rust / CUDA / C++ / TypeScript / Python 対応、最大16パス一括指定可） |
-| `pack_context` | 複数ファイル・複数シンボルのコード本文＋ファイル先頭 `use`/`import`＋同一ファイル内の型・兄弟シグネチャ＋1-hop 呼び出し箇所を 1 RTT で高密度抽出 |
-| `impact_check` | シグネチャ・型変更前の 1〜2 hop 影響範囲（Blast-Radius）解析（直接呼び出し・`use`/`import`・テスト呼び出し・推移的呼び出し元の分類と編集チェックリスト生成、`.git` ルート自動スコープ対応） |
+| `outline_symbols` | 9言語対応（Rust / CUDA / C++ / TypeScript / Python / Go / Markdown / TOML / JSON / YAML）のシンボル＆行番号・`[sym_sha]` 抽出、および `budget_tokens` 指定時の中心性ランク付きワークスペース Repo-Map 自動縮退 |
+| `pack_context` | `targets` または簡潔な `target_specs`（`<path>[::<symbol>][::<instruction>]`）と `budget_tokens` 適応トークン予算により、複数シンボルのコード本文（`sym_sha256` 付き）＋`use`/`import`＋兄弟シグネチャ＋コメント除外済み 1-hop 呼び出し箇所を 1 RTT で高密度抽出 |
+| `impact_check` | 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）とコメント／文字列リテラル除外スキャナによる高速・偽陽性ゼロの 1〜2 hop 影響範囲（Blast-Radius）解析（`budget_tokens` 対応） |
 | `git_inspect` | シェル不要（`--no-exec`・読み取り専用マウント対応）の構造化 Git インスペクタ（`brief` / `diff` / `log` / シンボル名自動解決付き `symbol_history` (`git log -L`) / `blame`） |
 | `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成・`expected_sha256` CAS ガード対応） |
-| `edit_file` | 一意一致・全置換・行範囲置換または `edits` 配列による複数箇所アトミック編集（`expected_sha256` CAS ガード対応） |
+| `edit_file` | 一意一致・全置換・行範囲置換または `edits` 配列による複数箇所アトミック原子的編集（`expected_sha256` CAS ガード・`dry_run: true` Unified Diff プレビュー対応） |
 | `move_path` | ワークスペース内でのファイル・ディレクトリの移動・リネーム（`overwrite` / `create_dirs` 対応） |
 | `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
-| `apply_transaction` | 複数ファイル編集および同一ファイル並列シンボル置換（`replace_symbol`）の 1 RTT 原子的適用（`isolation: "cleanroom"` RAM/一時領域ステージング検証・ゼロ依存 Rust 用 `fast_rmeta` 高速検証・失敗時自動ロールバック・`partial_promote` 故障シンボル隔離・`release_lease_on_commit` 対応） |
-| `code_mode` | ゼロ依存インプロセス JS サブセット VM（`code`、`tools.<name>(args)`・`await`・ループ・フィルタ・Gas/出力上限付き）または宣言的 JSON パイプライン（`steps`、`${step_id.field}` 展開）による 1 RTT マルチツール合成（`--no-exec`・`--ro-root`・`claim_scope` 所有権ガードを100%強制し中間出力のコンテキスト汚染を防止） |
-| `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、`--no-exec` で無効化可） |
+| `apply_transaction` | パス単位の細粒度ロック・シンボル単位 CAS（`expected_symbol_sha256`）・`replace_symbol` / `insert_after_symbol` / `insert_before_symbol`（自動インデント整合）・純テキスト Blitz `patch_text`（`@replace` / `@insert_after` / `@insert_before` / `@new_file`）・永続ウォーム差分クリーンルーム＆128-bit Rust 意味トークン検証キャッシュ・複数候補一括検証 `verify_mux_candidates`・`dry_run` Unified Diff・失敗時 `MicroRepairPacket`（前後文脈＋修正候補）を備えた 1 RTT 原子的トランザクションエンジン |
+| `code_mode` | ゼロ依存インプロセス JS サブセット VM（`code`、`tools.<name>(args)`・`await`・ループ・フィルタ・Gas/Head+Tail 出力上限付き）または宣言的 JSON パイプライン（`steps`、`${step_id.field}` 展開）による 1 RTT マルチツール合成（`--no-exec`・`--ro-root`・`claim_scope` 所有権ガードを100%強制し中間出力のコンテキスト汚染を防止） |
+| `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、Head 40% + Tail 60% UTF-8 ストリーム保持、単一 GPU FIFO キュー連携、`--no-exec` で無効化可） |
 | `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・UTF-8 境界保護付き増分オフセット読取・省略で一覧表示） |
 | `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |
 
@@ -168,19 +182,21 @@ localscale --ephemeral
 
 ## モジュール構成 (`src/`)
 
-- `main.rs`: エントリポイント・HTTP ルーティング・ユニットテスト
+- `main.rs` / `lib.rs`: バイナリ・ライブラリ分離エントリポイント（`#![forbid(unsafe_code)]`）・HTTP ルーティング・統合テスト
+- `cli.rs`: `stdio` MCP トランスポート（改行 JSON-RPC & `Content-Length` 自動判別）・直叩き CLI（`setup` / `outline` / `pack` / `impact` / `tx`）
 - `config.rs`: CLI 引数解析・定数・シークレット永続化
-- `tailscale.rs`: `tailscale status --json` 解析・子プロセス管理・シグナル処理
+- `tailscale.rs`: `tailscale status --json` 解析・子プロセス管理・安全なクロスプラットフォームプロセス終了処理
 - `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
 - `http.rs`: HTTP/1.1 パーサ（chunked 対応）・レスポンス生成・Host 検証・同時接続制御
 - `mcp.rs`: JSON-RPC 2.0 ディスパッチャ・MCP ツール定義・Turn-0 `instructions`
 - `instructions.rs`: 階層化 `AGENTS.md` 解決・重複排除・ホットリロード・`get_instructions` ツール実装
 - `ownership.rs`: 階層型スコープ排他所有権リース・Capability Fencing Token・`claim_scope` ツール実装
-- `symbols.rs`: 多言語パーサレスシンボル・行範囲スキャナ（`outline_symbols`）
-- `pack.rs`: 複数ファイル・複数シンボル高密度コンテキスト抽出（`pack_context`）
-- `impact.rs`: 1〜2 hop シンボル影響範囲解析・編集対象チェックリスト生成（`impact_check`）
+- `index.rs`: 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）・コメント／文字列除外識別子スキャナ・`budget_tokens` Repo-Map・Go / Markdown / TOML / JSON / YAML シンボルスキャナ
+- `symbols.rs`: 9言語パーサレスシンボル・行範囲・`[sym_sha]` スキャナ（`outline_symbols`）
+- `pack.rs`: `target_specs`・`budget_tokens` 対応の高密度コンテキスト抽出（`pack_context`）
+- `impact.rs`: `LSI1` インデックス連携 1〜2 hop シンボル影響範囲解析（`impact_check`）
 - `git.rs`: シェル不要の読み取り専用構造化 Git インスペクタ（`git_inspect`）
-- `tx.rs`: 原子的マルチファイル／並列シンボルマージ・クリーンルーム／`fast_rmeta` 検証・部分昇格エンジン（`apply_transaction`）
+- `tx.rs` / `tx_engine.rs`: パス単位ロック・`expected_symbol_sha256`・自動インデント・Blitz `patch_text`・原子的書き込み・Unified Diff・永続ウォーム差分クリーンルーム・128-bit Rust 意味トークン検証キャッシュ・`verify_mux_candidates`・Head+Tail リングバッファ・`MicroRepairPacket` エンジン（`apply_transaction`）
 - `codemode.rs`: Gas 制限付きインプロセス JS サブセット VM・宣言的 `steps` パイプラインエンジン（`code_mode`）
 - `tools.rs`: パスサンドボックス・ファイル操作・ネイティブ検索・同期コマンド実行
 - `tasks.rs`: バックグラウンドタスク管理・差分出力バッファ・停止・シャットダウン時一括終了

@@ -135,18 +135,8 @@ pub(crate) fn tool_code_mode_ctx(
     }
 }
 
-fn cap_utf8(mut s: String, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let suffix = "\n...[truncated]";
-    let mut end = max_bytes.saturating_sub(suffix.len()).min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
-    s.push_str(suffix);
-    s
+fn cap_utf8(s: String, max_bytes: usize) -> String {
+    crate::tx_engine::truncate_head_tail_utf8(&s, max_bytes).0
 }
 
 // ---------- Mode A: Declarative JSON pipeline ----------

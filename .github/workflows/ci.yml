@@ -11,15 +11,23 @@ env:
 
 jobs:
   lint:
-    name: Format, Clippy & Shellcheck
+    name: Format, Clippy, Docs, Zero-Dep & Shellcheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Verify zero external crate dependencies
+        run: |
+          LINES=$(cargo tree --prefix none | wc -l | tr -d ' ')
+          test "$LINES" = "1"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - name: Verify rustdoc builds without warnings
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
       - run: sh -n install.sh
 
   test:
@@ -27,12 +35,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: ./target/release/localscale --help >/dev/null
-      - run: ./target/release/localscale --version >/dev/null

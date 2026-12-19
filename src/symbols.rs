@@ -23,6 +23,11 @@ pub(crate) enum SourceLang {
     CudaCpp,
     TypeScript,
     Python,
+    Go,
+    Markdown,
+    Toml,
+    Json,
+    Yaml,
     Unknown,
 }
 
@@ -33,6 +38,11 @@ impl SourceLang {
             SourceLang::CudaCpp => "cuda/cpp",
             SourceLang::TypeScript => "typescript",
             SourceLang::Python => "python",
+            SourceLang::Go => "go",
+            SourceLang::Markdown => "markdown",
+            SourceLang::Toml => "toml",
+            SourceLang::Json => "json",
+            SourceLang::Yaml => "yaml",
             SourceLang::Unknown => "unknown",
         }
     }
@@ -63,6 +73,11 @@ pub(crate) fn detect_source_lang(path: &Path) -> SourceLang {
         "cu" | "cuh" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "hxx" => SourceLang::CudaCpp,
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => SourceLang::TypeScript,
         "py" | "pyi" => SourceLang::Python,
+        "go" => SourceLang::Go,
+        "md" | "markdown" => SourceLang::Markdown,
+        "toml" => SourceLang::Toml,
+        "json" | "jsonc" => SourceLang::Json,
+        "yaml" | "yml" => SourceLang::Yaml,
         _ => SourceLang::Unknown,
     }
 }
@@ -77,6 +92,11 @@ pub(crate) fn extract_symbols(source: &str, lang: SourceLang) -> Vec<SymbolSpan>
         SourceLang::CudaCpp => extract_cudacpp_symbols(source, &lines),
         SourceLang::TypeScript => extract_typescript_symbols(source, &lines),
         SourceLang::Python => extract_python_symbols(source, &lines),
+        SourceLang::Go => crate::index::extract_go_symbols(source),
+        SourceLang::Markdown => crate::index::extract_markdown_symbols(source),
+        SourceLang::Toml => crate::index::extract_toml_symbols(source),
+        SourceLang::Json => crate::index::extract_json_symbols(source),
+        SourceLang::Yaml => crate::index::extract_yaml_symbols(source),
         SourceLang::Unknown => Vec::new(),
     };
     symbols.sort_by_key(|s| (s.start_line, s.attr_start_byte, s.end_byte));
@@ -212,14 +232,19 @@ pub(crate) fn find_matching_symbol<'a>(
 }
 
 pub(crate) fn outline_symbols_tool_def() -> JsonValue {
-    crate::mcp::tool_def(
+    let mut def = crate::mcp::tool_def(
         "outline_symbols",
-        "Extract a compact symbol outline (line ranges, sha256, and normalized signatures) across Rust, CUDA/C/C++, TypeScript/JS, and Python source files in 1 RTT.",
+        "Extract a compact symbol outline (line ranges, file & per-symbol sha256, and normalized signatures) across Rust, CUDA/C/C++, TypeScript/JS, Python, Go, Markdown, TOML, JSON, and YAML files in 1 RTT, with optional centrality-ranked `budget_tokens` Repo-Map compression.",
         vec![
             (
                 "path",
                 "string",
                 "Single file, directory, or newline-separated list of up to 16 relative paths (default: '.')",
+            ),
+            (
+                "query",
+                "string",
+                "Optional case-insensitive substring filter on symbol names, signatures, or file paths",
             ),
             (
                 "glob",
@@ -232,13 +257,38 @@ pub(crate) fn outline_symbols_tool_def() -> JsonValue {
                 "When true, only show public/exported symbols (and impl/class blocks containing public methods) (default: false)",
             ),
             (
+                "budget_tokens",
+                "integer",
+                "Optional token budget: builds/refreshes the persistent LSI1 workspace index and renders a centrality-ranked Repo-Map guaranteed to fit within `budget_tokens`",
+            ),
+            (
                 "max_files",
                 "integer",
-                "Maximum number of source files to inspect (default: 50, max: 200)",
+                "Maximum number of source files to inspect (default: 50, max: 200; raised to 2000 when budget_tokens is set)",
             ),
         ],
         &[],
-    )
+    );
+    if let Some(JsonValue::Object(schema)) =
+        def.as_object_mut().and_then(|m| m.get_mut("inputSchema"))
+        && let Some(JsonValue::Object(props)) = schema.get_mut("properties")
+    {
+        props.insert(
+            "paths".to_string(),
+            JsonValue::object(vec![
+                ("type", JsonValue::str("array")),
+                (
+                    "description",
+                    JsonValue::str("Optional array of up to 16 relative file or directory paths"),
+                ),
+                (
+                    "items",
+                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                ),
+            ]),
+        );
+    }
+    def
 }
 
 pub(crate) fn tool_outline_symbols_ctx(
@@ -250,6 +300,18 @@ pub(crate) fn tool_outline_symbols_ctx(
         return Err(ToolError::Cancelled(ctx.cancel_reason()));
     }
     let raw_path = args.get("path").and_then(JsonValue::as_str).unwrap_or(".");
+    let query_filter = args
+        .get("query")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let budget_tokens = match args.get("budget_tokens").and_then(JsonValue::as_i64) {
+        Some(n) if n <= 0 => {
+            return Err(ToolError::Message("budget_tokens must be >= 1".to_string()));
+        }
+        Some(n) => Some(n as usize),
+        None => None,
+    };
     let glob_pattern = args
         .get("glob")
         .and_then(JsonValue::as_str)
@@ -258,19 +320,39 @@ pub(crate) fn tool_outline_symbols_ctx(
         .get("public_only")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let hard_cap = if budget_tokens.is_some() {
+        2_000usize
+    } else {
+        HARD_MAX_FILES
+    };
+    let default_cap = if budget_tokens.is_some() {
+        2_000usize
+    } else {
+        DEFAULT_MAX_FILES
+    };
     let max_files = match args.get("max_files").and_then(JsonValue::as_u64) {
         Some(0) => {
             return Err(ToolError::Message("max_files must be >= 1".to_string()));
         }
-        Some(n) => (n as usize).min(HARD_MAX_FILES),
-        None => DEFAULT_MAX_FILES,
+        Some(n) => (n as usize).min(hard_cap),
+        None => default_cap,
     };
 
-    let requested_paths: Vec<&str> = raw_path
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
+    let requested_paths: Vec<String> = if let Some(JsonValue::Array(arr)) = args.get("paths") {
+        arr.iter()
+            .filter_map(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    } else {
+        raw_path
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    };
     if requested_paths.is_empty() {
         return Err(ToolError::Message("path must not be empty".to_string()));
     }
@@ -285,7 +367,8 @@ pub(crate) fn tool_outline_symbols_ctx(
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut truncated = false;
 
-    for req in requested_paths {
+    for req in &requested_paths {
+        let req = req.as_str();
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled(ctx.cancel_reason()));
         }
@@ -389,8 +472,28 @@ pub(crate) fn tool_outline_symbols_ctx(
         return Ok("(no supported source files matched)\n".to_string());
     }
 
+    if let Some(budget) = budget_tokens {
+        let idx_files: Vec<(String, PathBuf)> = targets
+            .iter()
+            .map(|(abs, disp)| (disp.clone(), abs.clone()))
+            .collect();
+        let snap = crate::index::load_or_refresh_workspace_index(
+            &config.root,
+            config.state_dir.as_deref(),
+            &idx_files,
+        );
+        let rendered = crate::index::format_budgeted_repo_map(&snap, budget, query_filter);
+        return Ok(if rendered.is_empty() {
+            "(no symbols matched within budget_tokens)\n".to_string()
+        } else {
+            format!("{rendered}\n")
+        });
+    }
+
+    let query_lower = query_filter.map(str::to_ascii_lowercase);
     let mut out = String::new();
-    for (idx, (abs_path, display_path)) in targets.iter().enumerate() {
+    let mut emitted_files = 0usize;
+    for (abs_path, display_path) in &targets {
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled(ctx.cancel_reason()));
         }
@@ -398,34 +501,50 @@ pub(crate) fn tool_outline_symbols_ctx(
             continue;
         };
         if meta.len() as usize > MAX_READ_BYTES * 4 {
-            if idx > 0 {
+            if emitted_files > 0 {
                 out.push('\n');
             }
             out.push_str(&format!(
                 "# {display_path} (skipped: {} bytes exceeds 4 MiB outline cap)\n",
                 meta.len()
             ));
+            emitted_files += 1;
             continue;
         }
         let content = match fs::read_to_string(abs_path) {
             Ok(s) => s,
             Err(err) => {
-                if idx > 0 {
+                if emitted_files > 0 {
                     out.push('\n');
                 }
                 out.push_str(&format!("# {display_path} (error reading file: {err})\n"));
+                emitted_files += 1;
                 continue;
             }
         };
         let lang = detect_source_lang(abs_path);
         let all_symbols = extract_symbols(&content, lang);
-        let display_symbols = filter_symbols_for_outline(&all_symbols, public_only);
+        let mut display_symbols = filter_symbols_for_outline(&all_symbols, public_only);
+        if let Some(ref ql) = query_lower {
+            let path_matches = display_path.to_ascii_lowercase().contains(ql);
+            if !path_matches {
+                display_symbols.retain(|s| {
+                    s.name.to_ascii_lowercase().contains(ql)
+                        || s.qualified_name.to_ascii_lowercase().contains(ql)
+                        || s.signature.to_ascii_lowercase().contains(ql)
+                });
+                if display_symbols.is_empty() {
+                    continue;
+                }
+            }
+        }
         let line_count = count_lines(&content);
         let hash = sha256_hex_short(content.as_bytes());
 
-        if idx > 0 {
+        if emitted_files > 0 {
             out.push('\n');
         }
+        emitted_files += 1;
         out.push_str(&format!(
             "# {display_path} ({line_count} lines, sha256:{hash}, {}, {} symbols)\n",
             lang.as_label(),
@@ -433,8 +552,9 @@ pub(crate) fn tool_outline_symbols_ctx(
         ));
         for sym in display_symbols {
             let range = format!("{}..{}", sym.start_line, sym.end_line);
+            let sym_sha = crate::index::compute_symbol_sha256(&content, sym);
             let line_sig = format_outline_signature(sym);
-            out.push_str(&format!("  {range:<10} {line_sig}\n"));
+            out.push_str(&format!("  {range:<10} [{sym_sha}] {line_sig}\n"));
         }
     }
 
@@ -2326,15 +2446,55 @@ fn extract_python_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
                 Some((p_ind, _)) if p_ind == indent => {}
                 _ => pending_attr = Some((indent, line_start)),
             }
-            scan_py_triple_quotes_in_line(bytes, line_start, line_end, &mut in_triple);
-            pos = next_pos;
+            // Advance across multiline `@decorator(\n  arg=1\n)` arguments if needed
+            let mut dec_end = line_end;
+            let mut dec_next = next_pos;
+            let mut p_bal = 0isize;
+            let mut sp = line_start + (raw_line.len() - raw_line.trim_start().len());
+            while sp < bytes.len() {
+                let b = bytes[sp];
+                if b == b'#' {
+                    while sp < bytes.len() && bytes[sp] != b'\n' {
+                        sp += 1;
+                    }
+                    continue;
+                }
+                if b == b'(' || b == b'[' || b == b'{' {
+                    p_bal += 1;
+                } else if b == b')' || b == b']' || b == b'}' {
+                    p_bal -= 1;
+                } else if b == b'\n' && p_bal <= 0 {
+                    dec_end = sp;
+                    dec_next = sp + 1;
+                    break;
+                }
+                sp += 1;
+                if sp == bytes.len() {
+                    dec_end = sp;
+                    dec_next = sp;
+                }
+            }
+            for frame in &mut stack {
+                frame.last_body_end = dec_end;
+            }
+            scan_py_triple_quotes_in_line(bytes, line_start, dec_end, &mut in_triple);
+            pos = dec_next;
             continue;
         }
 
         let parent_class = if stack.is_empty() && indent == 0 {
             None
-        } else if stack.len() == 1 && stack[0].is_class && indent > stack[0].indent {
-            Some(stack[0].class_name.clone())
+        } else if !stack.is_empty()
+            && stack.iter().all(|f| f.is_class)
+            && indent > stack.last().unwrap().indent
+        {
+            Some(
+                stack
+                    .iter()
+                    .map(|f| f.class_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::"),
+            )
         } else {
             pending_attr = None;
             scan_py_triple_quotes_in_line(bytes, line_start, line_end, &mut in_triple);
@@ -2356,7 +2516,6 @@ fn extract_python_symbols(source: &str, lines: &LineIndex) -> Vec<SymbolSpan> {
         };
 
         if let Some(kind) = kind_opt
-            && (parent_class.is_none() || kind == "fn")
             && let Some((name, _)) = read_ident(kw_rest.trim_start(), 0)
         {
             let attr_start = match pending_attr {

@@ -9,8 +9,7 @@ use crate::crypto::sha256_hex_short;
 use crate::json::JsonValue;
 use crate::mcp::{ExecContext, ToolError};
 use crate::symbols::{
-    SourceLang, SymbolSpan, detect_source_lang, extract_symbols, find_ident_token,
-    find_matching_symbol,
+    SourceLang, SymbolSpan, detect_source_lang, extract_symbols, find_matching_symbol,
 };
 use crate::tools::{
     ResolvedTarget, collect_workspace_files, matches_file_pattern, resolve_config_real_path,
@@ -146,6 +145,19 @@ pub(crate) fn impact_check_tool_def() -> JsonValue {
                 ),
             ]),
         ),
+        (
+            "budget_tokens",
+            JsonValue::object(vec![
+                ("type", JsonValue::str("integer")),
+                ("minimum", JsonValue::int(1)),
+                (
+                    "description",
+                    JsonValue::str(
+                        "Optional token budget cap for the rendered blast-radius report.",
+                    ),
+                ),
+            ]),
+        ),
     ]);
 
     JsonValue::object(vec![
@@ -185,6 +197,7 @@ struct ImpactArgs {
     glob: Option<String>,
     hops: usize,
     max_hits_per_symbol: usize,
+    budget_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -392,6 +405,11 @@ pub(crate) fn tool_impact_check_ctx(
     }
 
     let total_files_scanned = scanned_files.len();
+    let idx_snapshot = crate::index::load_or_refresh_workspace_index(
+        &config.root,
+        config.state_dir.as_deref(),
+        &scanned_files,
+    );
 
     // Step 3: Hop 1 scan with lazy symbol extraction per hit file.
     let mut checklist: BTreeMap<String, ChecklistEntry> = BTreeMap::new();
@@ -416,6 +434,7 @@ pub(crate) fn tool_impact_check_ctx(
         let target_leaf = def.leaf_name.clone();
         let (hits, hit_truncated) = scan_references_for_ident(
             &scanned_files,
+            Some(&idx_snapshot),
             &target_leaf,
             Some(&def),
             parsed.max_hits_per_symbol,
@@ -466,6 +485,7 @@ pub(crate) fn tool_impact_check_ctx(
             check_cancelled(ctx)?;
             let (hits, hit_truncated) = scan_references_for_ident(
                 &scanned_files,
+                Some(&idx_snapshot),
                 &seed.leaf,
                 None,
                 parsed.max_hits_per_symbol,
@@ -512,7 +532,7 @@ pub(crate) fn tool_impact_check_ctx(
 
     // Step 5: Format compact Markdown report.
     let scope_display: Vec<&str> = scopes.iter().map(|(_, label)| label.as_str()).collect();
-    let report = format_report(
+    let mut report = format_report(
         &scope_display,
         total_files_scanned,
         scan_truncated,
@@ -522,6 +542,13 @@ pub(crate) fn tool_impact_check_ctx(
         &hop2_results,
         &checklist,
     );
+    if let Some(budget) = parsed.budget_tokens
+        && crate::index::estimate_tokens(&report) > budget
+    {
+        let approx_bytes = budget.saturating_mul(4).max(64);
+        let (trimmed, _) = crate::tx_engine::truncate_head_tail_utf8(&report, approx_bytes);
+        report = format!("{trimmed}\n[... trimmed to fit budget_tokens={budget} ...]");
+    }
 
     Ok(report)
 }
@@ -651,12 +678,28 @@ fn parse_args(args: &JsonValue) -> Result<ImpactArgs, ToolError> {
         }
     };
 
+    let budget_tokens = match args.get("budget_tokens") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                ToolError::Message("'budget_tokens' must be a positive integer".to_string())
+            })? as usize;
+            if n == 0 {
+                return Err(ToolError::Message(
+                    "'budget_tokens' must be at least 1".to_string(),
+                ));
+            }
+            Some(n)
+        }
+    };
+
     Ok(ImpactArgs {
         targets,
         scope_path,
         glob,
         hops,
         max_hits_per_symbol,
+        budget_tokens,
     })
 }
 
@@ -871,6 +914,7 @@ fn is_candidate_source_file(path: &Path) -> bool {
 
 fn scan_references_for_ident(
     files: &[(String, PathBuf)],
+    idx_snap: Option<&std::sync::Arc<crate::index::WorkspaceIndexSnapshot>>,
     ident: &str,
     self_def: Option<&ResolvedTargetDef>,
     max_hits: usize,
@@ -884,7 +928,21 @@ fn scan_references_for_ident(
     let mut hits: Vec<RefHit> = Vec::new();
     let mut truncated = false;
 
-    for (rel_path, abs_path) in files {
+    let candidate_files: Vec<(String, PathBuf)> = if let Some(snap) = idx_snap {
+        let mut out = Vec::new();
+        if let Some(indices) = snap.ident_to_file_indices.get(ident) {
+            for &i in indices {
+                if let Some(entry) = snap.entries.get(i as usize) {
+                    out.push((entry.rel_path.clone(), entry.abs_path.clone()));
+                }
+            }
+        }
+        out
+    } else {
+        files.to_vec()
+    };
+
+    for (rel_path, abs_path) in &candidate_files {
         check_cancelled(ctx)?;
         if hits.len() >= max_hits {
             truncated = true;
@@ -895,24 +953,23 @@ fn scan_references_for_ident(
             continue;
         }
 
-        // Quick substring pre-check before touching line-by-line scan or symbols.
-        let matching_lines: Vec<usize> = {
+        // Use comment & string-literal-stripping tokenizer to eliminate comment/string false positives!
+        let matching_lines: Vec<(usize, crate::index::IdentContext)> = {
             let entry = cache.get(abs_path).expect("loaded into cache");
             if !entry.content.contains(ident) {
                 continue;
             }
-            entry
-                .content
-                .lines()
-                .enumerate()
-                .filter_map(|(idx, line)| {
-                    if find_ident_token(line, ident).is_some() {
-                        Some(idx)
-                    } else {
-                        None
+            let code_map = crate::index::scan_code_identifiers(&entry.content, entry.lang);
+            let mut per_line: Vec<(usize, crate::index::IdentContext)> = Vec::new();
+            if let Some(occ_list) = code_map.get(ident) {
+                let mut seen_ln = BTreeSet::new();
+                for occ in occ_list {
+                    if occ.line > 0 && seen_ln.insert(occ.line) {
+                        per_line.push((occ.line - 1, occ.context));
                     }
-                })
-                .collect()
+                }
+            }
+            per_line
         };
 
         if matching_lines.is_empty() {
@@ -928,7 +985,10 @@ fn scan_references_for_ident(
         let lines: Vec<&str> = entry.content.lines().collect();
         let symbols: &[SymbolSpan] = entry.symbols.as_deref().unwrap_or(&[]);
 
-        for line_idx in matching_lines {
+        for (line_idx, ident_ctx) in matching_lines {
+            if line_idx >= lines.len() {
+                continue;
+            }
             if hits.len() >= max_hits {
                 truncated = true;
                 break;
@@ -948,7 +1008,9 @@ fn scan_references_for_ident(
             let enclosing = find_enclosing_symbol(symbols, line_no);
             let category = if is_comment_line(trimmed, lang) {
                 RefCategory::Comment
-            } else if is_import_line(trimmed, lang) {
+            } else if ident_ctx == crate::index::IdentContext::ImportOrUse
+                || is_import_line(trimmed, lang)
+            {
                 RefCategory::Import
             } else if is_test_context(&display_rel, line_idx, &lines, enclosing) {
                 RefCategory::TestCall

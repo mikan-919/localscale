@@ -5,13 +5,13 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{Config, MAX_CMD_OUTPUT_BYTES};
-use crate::crypto::{sha256_hex_full, sha256_hex_short};
+use crate::crypto::{sha256, sha256_hex_full, sha256_hex_short};
 use crate::gpu::resolve_gpu_job_plan;
 use crate::json::JsonValue;
 use crate::mcp::{ExecContext, ToolError};
@@ -26,9 +26,7 @@ use crate::tools::{
 const MAX_TX_OPERATIONS: usize = 64;
 const MAX_DIAGNOSTIC_LINES: usize = 64;
 
-/// Process-wide serializer so concurrent HTTP requests cannot race while
-/// applying, verifying, or rolling back workspace transactions.
-static TX_MUTEX: Mutex<()> = Mutex::new(());
+#[cfg_attr(not(test), allow(dead_code))]
 static CLEANROOM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +69,7 @@ pub(crate) enum FastRmetaOutcome {
     Ineligible(String),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct CleanroomWorkspace {
     pub(crate) root: PathBuf,
     pub(crate) staged_count: usize,
@@ -82,6 +81,7 @@ impl Drop for CleanroomWorkspace {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl CleanroomWorkspace {
     pub(crate) fn create(
         source_root: &Path,
@@ -151,6 +151,7 @@ impl CleanroomWorkspace {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn allocate_cleanroom_dir() -> Result<PathBuf, String> {
     let pid = std::process::id();
     let nanos = SystemTime::now()
@@ -203,6 +204,7 @@ fn strip_root_flexible(path: &Path, raw_root: &Path, canon_root: &Path) -> Optio
     Some(rel)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_skipped_cleanroom_dir(name: &str) -> bool {
     matches!(
         name,
@@ -218,6 +220,7 @@ fn is_skipped_cleanroom_dir(name: &str) -> bool {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn mirror_cleanroom_tree(
     base_root: &Path,
     cur_src: &Path,
@@ -386,11 +389,110 @@ pub(crate) fn detect_zero_dep_crate(root: &Path) -> Result<ZeroDepCrateInfo, Str
     })
 }
 
+fn collect_rust_semantic_entries(
+    base: &Path,
+    cur: &Path,
+    acc: &mut Vec<(String, [u8; 32])>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur).map_err(|e| e.to_string())?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for p in paths {
+        let meta = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if meta.is_dir() {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            if is_skipped_cleanroom_dir(&name) {
+                continue;
+            }
+            collect_rust_semantic_entries(base, &p, acc)?;
+        } else if meta.is_file() {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+            let digest = if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && let Ok(src) = std::str::from_utf8(&bytes)
+            {
+                let fp = crate::tx_engine::rust_semantic_fingerprint(src);
+                let mut tagged = [0u8; 32];
+                tagged[..16].copy_from_slice(&fp);
+                tagged[16..].copy_from_slice(&fp);
+                tagged
+            } else {
+                sha256(&bytes)
+            };
+            acc.push((rel, digest));
+        }
+    }
+    Ok(())
+}
+
+fn compute_rust_semantic_cache_key(root: &Path, tag: &str) -> Option<[u8; 32]> {
+    let cargo_toml = root.join("Cargo.toml");
+    if !cargo_toml.is_file() {
+        return None;
+    }
+    let manifest_bytes = fs::read(&cargo_toml).ok()?;
+    let mut entries: Vec<(String, [u8; 32])> = Vec::new();
+    for subdir in ["src", "tests", "benches", "examples"] {
+        let dir = root.join(subdir);
+        if dir.is_dir() {
+            collect_rust_semantic_entries(root, &dir, &mut entries).ok()?;
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(256 + entries.len() * 64);
+    buf.extend_from_slice(b"localscale_sem_v1\0");
+    buf.extend_from_slice(tag.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&sha256(&manifest_bytes));
+    for (rel, digest) in entries {
+        buf.extend_from_slice(rel.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&digest);
+    }
+    Some(sha256(&buf))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_fast_rmeta(cleanroom_root: &Path) -> FastRmetaOutcome {
+    run_fast_rmeta_with_incr(cleanroom_root, None)
+}
+
+pub(crate) fn run_fast_rmeta_with_incr(
+    cleanroom_root: &Path,
+    incr_dir: Option<&Path>,
+) -> FastRmetaOutcome {
     let info = match detect_zero_dep_crate(cleanroom_root) {
         Ok(i) => i,
         Err(reason) => return FastRmetaOutcome::Ineligible(reason),
     };
+
+    let sem_key = compute_rust_semantic_cache_key(
+        cleanroom_root,
+        &format!("fast_rmeta:{}:{}", info.crate_name, info.edition),
+    );
+    if let Some(key) = sem_key
+        && crate::tx_engine::check_semantic_verify_cache(key)
+    {
+        return FastRmetaOutcome::Executed(FastRmetaResult {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 0,
+        });
+    }
 
     let out_dir = cleanroom_root.join(".rmeta_out");
     if let Err(e) = fs::create_dir_all(&out_dir) {
@@ -404,15 +506,19 @@ pub(crate) fn run_fast_rmeta(cleanroom_root: &Path) -> FastRmetaOutcome {
 
     let lib_rmeta = out_dir.join(format!("lib{}.rmeta", info.crate_name));
     if info.has_lib {
-        let output = Command::new("rustc")
-            .arg("--edition")
+        let mut cmd = Command::new("rustc");
+        cmd.arg("--edition")
             .arg(&info.edition)
             .arg("--crate-name")
             .arg(&info.crate_name)
             .arg("--crate-type")
             .arg("lib")
             .arg("--error-format=json")
-            .arg("--emit=metadata")
+            .arg("--emit=metadata");
+        if let Some(incr) = incr_dir {
+            cmd.arg("-C").arg(format!("incremental={}", incr.display()));
+        }
+        let output = cmd
             .arg("-o")
             .arg(&lib_rmeta)
             .arg(cleanroom_root.join("src/lib.rs"))
@@ -451,6 +557,9 @@ pub(crate) fn run_fast_rmeta(cleanroom_root: &Path) -> FastRmetaOutcome {
             .arg("bin")
             .arg("--error-format=json")
             .arg("--emit=metadata");
+        if let Some(incr) = incr_dir {
+            cmd.arg("-C").arg(format!("incremental={}", incr.display()));
+        }
         if info.has_lib {
             cmd.arg("--extern")
                 .arg(format!("{}={}", info.crate_name, lib_rmeta.display()));
@@ -473,6 +582,11 @@ pub(crate) fn run_fast_rmeta(cleanroom_root: &Path) -> FastRmetaOutcome {
     }
 
     let _ = fs::remove_dir_all(&out_dir);
+    if last_code == 0
+        && let Some(key) = sem_key
+    {
+        crate::tx_engine::record_semantic_verify_pass(key);
+    }
     FastRmetaOutcome::Executed(FastRmetaResult {
         exit_code: last_code,
         stdout: combined_stdout,
@@ -493,6 +607,7 @@ enum TxOpKind {
     ReplaceSymbol {
         symbol: String,
         new_code: String,
+        mode: crate::tx_engine::SymbolPatchMode,
     },
     Edit {
         hunks: Vec<EditHunk>,
@@ -515,6 +630,7 @@ struct TxOp {
     agent_id: Option<String>,
     raw_path: String,
     expected_sha256: Option<String>,
+    expected_symbol_sha256: Option<String>,
     lease_token: Option<String>,
     kind: TxOpKind,
 }
@@ -660,6 +776,8 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                             "enum",
                             JsonValue::Array(vec![
                                 JsonValue::str("replace_symbol"),
+                                JsonValue::str("insert_after_symbol"),
+                                JsonValue::str("insert_before_symbol"),
                                 JsonValue::str("edit"),
                                 JsonValue::str("replace_lines"),
                                 JsonValue::str("write"),
@@ -721,7 +839,15 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                 ),
                 (
                     "expected_sha256",
-                    str_prop("Optional CAS precondition: full or >=6-hex prefix SHA-256 digest"),
+                    str_prop(
+                        "Optional file-level CAS precondition: full or >=6-hex prefix SHA-256 digest",
+                    ),
+                ),
+                (
+                    "expected_symbol_sha256",
+                    str_prop(
+                        "Optional symbol-level CAS precondition (from outline_symbols/pack_context): allows concurrent sequential commits on disjoint symbols in the same file without spurious file-SHA conflicts",
+                    ),
                 ),
                 (
                     "agent_id",
@@ -848,16 +974,156 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                                 "Release provided lease_token(s) automatically once the transaction commits (kept on dry_run or rollback; default: false)",
                             ),
                         ),
+                        (
+                            "patch_text",
+                            str_prop(
+                                "Optional pure-text Blitz patch blocks (`@replace <path>::<symbol> ... @end`, `@insert_after`, `@insert_before`, `@new_file`) compiled into transaction operations",
+                            ),
+                        ),
+                        (
+                            "verify_mux_candidates",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional 1..32 Rust candidates `[{name, code}]` verified together in a single `rustc --emit=metadata` pass (multiplexed super-crate check; makes `operations` optional).",
+                                    ),
+                                ),
+                                (
+                                    "items",
+                                    JsonValue::object(vec![
+                                        ("type", JsonValue::str("object")),
+                                        (
+                                            "properties",
+                                            JsonValue::object(vec![
+                                                ("name", str_prop("Candidate identifier")),
+                                                ("code", str_prop("Rust candidate module source")),
+                                            ]),
+                                        ),
+                                        (
+                                            "required",
+                                            JsonValue::Array(vec![
+                                                JsonValue::str("name"),
+                                                JsonValue::str("code"),
+                                            ]),
+                                        ),
+                                        ("additionalProperties", JsonValue::Bool(false)),
+                                    ]),
+                                ),
+                            ]),
+                        ),
                     ]),
                 ),
-                (
-                    "required",
-                    JsonValue::Array(vec![JsonValue::str("operations")]),
-                ),
+                ("required", JsonValue::Array(vec![])),
                 ("additionalProperties", JsonValue::Bool(false)),
             ]),
         ),
     ])
+}
+
+fn collect_target_paths_for_lock(
+    config: &Config,
+    req: &ParsedTxRequest,
+    verify_cwd: Option<&Path>,
+    has_in_place_verify: bool,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(req.ops.len() + 1);
+    for op in &req.ops {
+        let p = resolve_config_real_path(config, &op.raw_path, false)
+            .or_else(|_| resolve_config_path_no_follow(config, &op.raw_path))
+            .unwrap_or_else(|_| PathBuf::from(&op.raw_path));
+        paths.push(p);
+    }
+    if has_in_place_verify
+        && req.isolation == TxIsolation::InPlace
+        && let Some(cwd) = verify_cwd
+    {
+        paths.push(cwd.to_path_buf());
+    }
+    paths
+}
+
+fn try_handle_verify_mux(args: &JsonValue, config: &Config) -> Result<Option<String>, ToolError> {
+    let Some(mux_val) = args.get("verify_mux_candidates") else {
+        return Ok(None);
+    };
+    if matches!(mux_val, JsonValue::Null) {
+        return Ok(None);
+    }
+    if !config.allow_exec {
+        return Err(ToolError::Message(
+            "verify_mux_candidates is disabled by --no-exec".to_string(),
+        ));
+    }
+    let arr = match mux_val {
+        JsonValue::Array(a) => a,
+        _ => {
+            return Err(ToolError::Message(
+                "verify_mux_candidates must be an array of {name, code}".to_string(),
+            ));
+        }
+    };
+    let mut candidates = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ToolError::Message(format!(
+                    "verify_mux_candidates[{idx}] missing required string: name"
+                ))
+            })?;
+        let code = item
+            .get("code")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| {
+                ToolError::Message(format!(
+                    "verify_mux_candidates[{idx}] missing required string: code"
+                ))
+            })?;
+        candidates.push((name.to_string(), code.to_string()));
+    }
+
+    let timeout_secs = args
+        .get("verify_timeout_secs")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(config.default_timeout_secs)
+        .clamp(1, config.max_timeout_secs.max(1));
+
+    let raw_cwd = args
+        .get("verify_cwd")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(".");
+    let edition = resolve_command_cwd(config, raw_cwd)
+        .ok()
+        .and_then(|cwd| detect_zero_dep_crate(&cwd).ok().map(|i| i.edition))
+        .unwrap_or_else(|| "2024".to_string());
+
+    let results = crate::tx_engine::run_verify_mux(&candidates, &edition, timeout_secs)
+        .map_err(ToolError::Message)?;
+    let passed_count = results.iter().filter(|r| r.passed).count();
+    let mut out = format!(
+        "status: verify_mux\ncandidates: {}\npassed: {}\nfailed: {}\n",
+        results.len(),
+        passed_count,
+        results.len().saturating_sub(passed_count)
+    );
+    for r in &results {
+        if r.passed {
+            out.push_str(&format!("- [PASS] {}\n", r.name));
+        } else {
+            out.push_str(&format!(
+                "- [FAIL] {} ({} diagnostic(s))\n",
+                r.name,
+                r.diagnostics.len()
+            ));
+            for d in &r.diagnostics {
+                out.push_str(&format!("  diag: {d}\n"));
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn tool_apply_transaction_ctx(
@@ -868,6 +1134,20 @@ pub(crate) fn tool_apply_transaction_ctx(
 ) -> Result<String, ToolError> {
     if ctx.is_cancelled() {
         return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
+
+    let has_ops = args
+        .get("operations")
+        .is_some_and(|v| !matches!(v, JsonValue::Null));
+    let has_patch = args
+        .get("patch_text")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_ops
+        && !has_patch
+        && let Some(mux_report) = try_handle_verify_mux(args, config)?
+    {
+        return Ok(mux_report);
     }
 
     let req = parse_request(args, config).map_err(ToolError::Message)?;
@@ -895,7 +1175,13 @@ pub(crate) fn tool_apply_transaction_ctx(
         return Ok(format_dry_run_report(&plan, &req.ops));
     }
 
-    let _guard = TX_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_paths = collect_target_paths_for_lock(
+        config,
+        &req,
+        verify_cwd.as_deref(),
+        effective_verify.is_some(),
+    );
+    let _guard = crate::tx_engine::acquire_path_locks(&lock_paths);
 
     if ctx.is_cancelled() {
         return Err(ToolError::Cancelled(ctx.cancel_reason()));
@@ -941,6 +1227,8 @@ pub(crate) fn tool_apply_transaction_ctx(
         req.verify_timeout_secs,
         req.isolate_cargo_target,
         req.fast_rmeta,
+        None,
+        &[],
         ctx,
     ) {
         Ok(o) => o,
@@ -1001,6 +1289,8 @@ pub(crate) fn tool_apply_transaction_ctx(
         &culprits,
         &plan.attributions,
         None,
+        &[cwd],
+        Some(&plan),
     )))
 }
 
@@ -1045,6 +1335,8 @@ fn try_partial_promote(
                 culprits,
                 &pass1_plan.attributions,
                 Some(&format!("Pass 2 synthesis failed: {e}")),
+                &[cwd],
+                Some(pass1_plan),
             )));
         }
     };
@@ -1059,6 +1351,8 @@ fn try_partial_promote(
             culprits,
             &pass1_plan.attributions,
             Some(&format!("Pass 2 apply failed: {e}")),
+            &[cwd],
+            Some(pass1_plan),
         )));
     }
 
@@ -1072,6 +1366,8 @@ fn try_partial_promote(
         req.verify_timeout_secs,
         req.isolate_cargo_target,
         req.fast_rmeta,
+        None,
+        &[],
         ctx,
     ) {
         Ok(o) => o,
@@ -1121,31 +1417,96 @@ fn try_partial_promote(
         culprits,
         &pass1_plan.attributions,
         Some("Pass 2 verification also failed; all changes rolled back"),
+        &[cwd],
+        Some(&pass2_plan),
     )))
 }
 
 fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, String> {
-    let ops_arr = args
-        .get("operations")
-        .and_then(|v| match v {
-            JsonValue::Array(a) => Some(a),
-            _ => None,
-        })
-        .ok_or_else(|| "missing required argument: operations".to_string())?;
+    let mut ops = Vec::new();
 
-    if ops_arr.is_empty() {
-        return Err("operations array must contain at least 1 operation".to_string());
+    match args.get("operations") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Array(ops_arr)) => {
+            if ops_arr.is_empty() && args.get("patch_text").is_none() {
+                return Err("operations array must contain at least 1 operation".to_string());
+            }
+            for item in ops_arr {
+                let idx = ops.len();
+                ops.push(parse_op(idx, item)?);
+            }
+        }
+        Some(_) => return Err("operations must be an array".to_string()),
     }
-    if ops_arr.len() > MAX_TX_OPERATIONS {
+
+    match args.get("patch_text") {
+        None | Some(JsonValue::Null) => {}
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "patch_text must be a string".to_string())?;
+            if !s.trim().is_empty() {
+                let blocks = crate::tx_engine::parse_blitz_patch_text(s)?;
+                for block in blocks {
+                    let idx = ops.len();
+                    let kind = match block.mode {
+                        crate::tx_engine::BlitzBlockMode::ReplaceSymbol => {
+                            let sym = block.symbol.ok_or_else(|| {
+                                format!("patch_text block[{idx}] (@replace) missing symbol")
+                            })?;
+                            TxOpKind::ReplaceSymbol {
+                                symbol: sym,
+                                new_code: block.content,
+                                mode: crate::tx_engine::SymbolPatchMode::Replace,
+                            }
+                        }
+                        crate::tx_engine::BlitzBlockMode::InsertAfterSymbol => {
+                            let sym = block.symbol.ok_or_else(|| {
+                                format!("patch_text block[{idx}] (@insert_after) missing symbol")
+                            })?;
+                            TxOpKind::ReplaceSymbol {
+                                symbol: sym,
+                                new_code: block.content,
+                                mode: crate::tx_engine::SymbolPatchMode::InsertAfter,
+                            }
+                        }
+                        crate::tx_engine::BlitzBlockMode::InsertBeforeSymbol => {
+                            let sym = block.symbol.ok_or_else(|| {
+                                format!("patch_text block[{idx}] (@insert_before) missing symbol")
+                            })?;
+                            TxOpKind::ReplaceSymbol {
+                                symbol: sym,
+                                new_code: block.content,
+                                mode: crate::tx_engine::SymbolPatchMode::InsertBefore,
+                            }
+                        }
+                        crate::tx_engine::BlitzBlockMode::NewFile => TxOpKind::Write {
+                            content: block.content,
+                            create_dirs: true,
+                        },
+                    };
+                    ops.push(TxOp {
+                        index: idx,
+                        agent_id: None,
+                        raw_path: block.path,
+                        expected_sha256: None,
+                        expected_symbol_sha256: None,
+                        lease_token: None,
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+
+    if ops.is_empty() {
+        return Err("missing required argument: operations (or patch_text)".to_string());
+    }
+    if ops.len() > MAX_TX_OPERATIONS {
         return Err(format!(
             "operations array exceeds maximum of {MAX_TX_OPERATIONS} items (got {})",
-            ops_arr.len()
+            ops.len()
         ));
-    }
-
-    let mut ops = Vec::with_capacity(ops_arr.len());
-    for (idx, item) in ops_arr.iter().enumerate() {
-        ops.push(parse_op(idx, item)?);
     }
 
     let verify_command = match args.get("verify_command") {
@@ -1372,13 +1733,19 @@ fn execute_cleanroom_transaction(
 
     let (source_root, rel_cwd) = resolve_cleanroom_source_root(config, cwd, &plan)?;
     let (writes, deletes) = extract_cleanroom_mutations(&plan);
-    let ws =
-        CleanroomWorkspace::create(&source_root, &writes, &deletes).map_err(ToolError::Message)?;
+    let lease = crate::tx_engine::prepare_warm_cleanroom(
+        &source_root,
+        config.state_dir.as_deref(),
+        &writes,
+        &deletes,
+    )
+    .map_err(ToolError::Message)?;
     let cleanroom_cwd = if rel_cwd.as_os_str().is_empty() {
-        ws.root.clone()
+        lease.root_dir.clone()
     } else {
-        ws.root.join(&rel_cwd)
+        lease.root_dir.join(&rel_cwd)
     };
+    let warm_envs = lease.warm_cargo_env_pairs();
 
     let outcome = run_verify_with_fast_rmeta(
         verify_cmd,
@@ -1390,11 +1757,13 @@ fn execute_cleanroom_transaction(
         req.verify_timeout_secs,
         true,
         req.fast_rmeta,
+        Some(&lease.rustc_incr_dir),
+        &warm_envs,
         ctx,
     )?;
 
     if is_verify_success(&outcome) {
-        drop(ws);
+        drop(lease);
         commit_plan_or_rollback(&mut plan)?;
         let _ = release_committed_leases(config, req, &req.ops, &BTreeSet::new());
         return Ok(format_commit_report(&plan, Some(&outcome), &[]));
@@ -1403,10 +1772,10 @@ fn execute_cleanroom_transaction(
     let diagnostics = parse_diagnostics_multi_root(
         &outcome.stdout,
         &outcome.stderr,
-        &[&cleanroom_cwd, &ws.root, cwd],
+        &[&cleanroom_cwd, &lease.root_dir, cwd],
     );
     let culprits = find_culprit_ops(&diagnostics, &plan.attributions);
-    drop(ws);
+    drop(lease);
 
     if req.partial_promote
         && req.ops.len() > 1
@@ -1430,18 +1799,26 @@ fn execute_cleanroom_transaction(
                     &culprits,
                     &plan.attributions,
                     Some(&format!("Pass 2 synthesis failed: {e}")),
+                    &[cwd, &source_root],
+                    Some(&plan),
                 ))
             })?;
 
         let (p2_root, p2_rel_cwd) = resolve_cleanroom_source_root(config, cwd, &pass2_plan)?;
         let (p2_writes, p2_deletes) = extract_cleanroom_mutations(&pass2_plan);
-        let ws2 = CleanroomWorkspace::create(&p2_root, &p2_writes, &p2_deletes)
-            .map_err(ToolError::Message)?;
+        let lease2 = crate::tx_engine::prepare_warm_cleanroom(
+            &p2_root,
+            config.state_dir.as_deref(),
+            &p2_writes,
+            &p2_deletes,
+        )
+        .map_err(ToolError::Message)?;
         let p2_cleanroom_cwd = if p2_rel_cwd.as_os_str().is_empty() {
-            ws2.root.clone()
+            lease2.root_dir.clone()
         } else {
-            ws2.root.join(&p2_rel_cwd)
+            lease2.root_dir.join(&p2_rel_cwd)
         };
+        let p2_warm_envs = lease2.warm_cargo_env_pairs();
 
         let pass2_outcome = run_verify_with_fast_rmeta(
             verify_cmd,
@@ -1453,9 +1830,11 @@ fn execute_cleanroom_transaction(
             req.verify_timeout_secs,
             true,
             req.fast_rmeta,
+            Some(&lease2.rustc_incr_dir),
+            &p2_warm_envs,
             ctx,
         )?;
-        drop(ws2);
+        drop(lease2);
 
         if is_verify_success(&pass2_outcome) {
             commit_plan_or_rollback(&mut pass2_plan)?;
@@ -1489,6 +1868,8 @@ fn execute_cleanroom_transaction(
             &culprits,
             &plan.attributions,
             Some("Pass 2 cleanroom verification also failed; live workspace untouched"),
+            &[cwd, &p2_root],
+            Some(&pass2_plan),
         )));
     }
 
@@ -1507,6 +1888,8 @@ fn execute_cleanroom_transaction(
         &culprits,
         &plan.attributions,
         None,
+        &[cwd, &source_root],
+        Some(&plan),
     )))
 }
 
@@ -1545,6 +1928,25 @@ fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
         }
     };
 
+    let expected_symbol_sha256 = match item.get("expected_symbol_sha256") {
+        Some(JsonValue::Null) | None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                format!("operations[{idx}].expected_symbol_sha256 must be a string")
+            })?;
+            let normalized = s.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                None
+            } else if normalized.len() < 6 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "operations[{idx}].expected_symbol_sha256 must be at least 6 hex characters"
+                ));
+            } else {
+                Some(normalized)
+            }
+        }
+    };
+
     let agent_id = item
         .get("agent_id")
         .and_then(JsonValue::as_str)
@@ -1559,25 +1961,33 @@ fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
         .map(ToOwned::to_owned);
 
     let kind = match op_name {
-        "replace_symbol" => {
+        "replace_symbol" | "insert_after_symbol" | "insert_before_symbol" => {
+            let mode = match op_name {
+                "insert_after_symbol" => crate::tx_engine::SymbolPatchMode::InsertAfter,
+                "insert_before_symbol" => crate::tx_engine::SymbolPatchMode::InsertBefore,
+                _ => crate::tx_engine::SymbolPatchMode::Replace,
+            };
             let symbol = item
                 .get("symbol")
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| {
-                    format!("operations[{idx}] (replace_symbol) missing required string: symbol")
+                    format!("operations[{idx}] ({op_name}) missing required string: symbol")
                 })?;
             if symbol.trim().is_empty() {
                 return Err(format!("operations[{idx}].symbol must not be empty"));
             }
             let new_code = item
                 .get("new_code")
+                .or_else(|| item.get("new_text"))
+                .or_else(|| item.get("content"))
                 .and_then(JsonValue::as_str)
                 .ok_or_else(|| {
-                    format!("operations[{idx}] (replace_symbol) missing required string: new_code")
+                    format!("operations[{idx}] ({op_name}) missing required string: new_code")
                 })?;
             TxOpKind::ReplaceSymbol {
                 symbol: symbol.to_string(),
                 new_code: new_code.to_string(),
+                mode,
             }
         }
         "edit" => {
@@ -1633,7 +2043,7 @@ fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
         "delete" => TxOpKind::Delete,
         other => {
             return Err(format!(
-                "operations[{idx}] unsupported op '{other}' (expected replace_symbol|edit|replace_lines|write|delete)"
+                "operations[{idx}] unsupported op '{other}' (expected replace_symbol|insert_after_symbol|insert_before_symbol|edit|replace_lines|write|delete)"
             ));
         }
     };
@@ -1643,6 +2053,7 @@ fn parse_op(idx: usize, item: &JsonValue) -> Result<TxOp, String> {
         agent_id,
         raw_path: raw_path.to_string(),
         expected_sha256,
+        expected_symbol_sha256,
         lease_token,
         kind,
     })
@@ -2023,37 +2434,85 @@ fn synthesize_plan(
 
         for op in &group.ops {
             match &op.kind {
-                TxOpKind::ReplaceSymbol { symbol, new_code } => {
+                TxOpKind::ReplaceSymbol {
+                    symbol,
+                    new_code,
+                    mode,
+                } => {
                     let Some((_, ref symbols)) = cached_symbols else {
                         return Err(format!(
-                            "operations[{}]: unsupported source language for replace_symbol on '{}'",
+                            "operations[{}]: unsupported source language for symbol patch on '{}'",
                             op.index, group.raw_path
                         ));
                     };
                     let matched = find_matching_symbol(symbols, symbol).map_err(|e| {
                         format!("operations[{}] ({}): {e}", op.index, group.raw_path)
                     })?;
-                    let start = matched.attr_start_byte;
+                    if let Some(ref exp_sym_sha) = op.expected_symbol_sha256 {
+                        crate::tx_engine::verify_expected_symbol_sha(
+                            base_text,
+                            matched,
+                            exp_sym_sha,
+                            op.index,
+                            &group.raw_path,
+                        )?;
+                    }
+                    let raw_start = matched.attr_start_byte;
                     let end = matched.end_byte;
-                    if start > end
+                    if raw_start > end
                         || end > base_text.len()
-                        || !base_text.is_char_boundary(start)
+                        || !base_text.is_char_boundary(raw_start)
                         || !base_text.is_char_boundary(end)
                     {
                         return Err(format!(
-                            "operations[{}]: invalid symbol byte range [{start}, {end}) in {}",
+                            "operations[{}]: invalid symbol byte range [{raw_start}, {end}) in {}",
                             op.index, group.raw_path
                         ));
                     }
+                    let line_start = base_text.as_bytes()[..raw_start]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |idx| idx + 1);
+                    let start = if base_text[line_start..raw_start]
+                        .bytes()
+                        .all(|b| b == b' ' || b == b'\t')
+                    {
+                        line_start
+                    } else {
+                        raw_start
+                    };
+                    let nl = if use_crlf { "\r\n" } else { "\n" };
+                    let aligned =
+                        crate::tx_engine::align_symbol_indentation(base_text, matched, new_code);
+                    let aligned_trimmed = aligned.trim_end_matches(['\r', '\n']);
+                    let span_ends_with_nl = end > start && base_text.as_bytes()[end - 1] == b'\n';
+                    let (span_start, span_end, replacement) = match mode {
+                        crate::tx_engine::SymbolPatchMode::Replace => {
+                            let rep = if span_ends_with_nl && !aligned_trimmed.is_empty() {
+                                format!("{aligned_trimmed}{nl}")
+                            } else {
+                                aligned_trimmed.to_string()
+                            };
+                            (start, end, rep)
+                        }
+                        crate::tx_engine::SymbolPatchMode::InsertBefore => {
+                            (start, start, format!("{aligned_trimmed}{nl}{nl}"))
+                        }
+                        crate::tx_engine::SymbolPatchMode::InsertAfter => {
+                            let rep = if span_ends_with_nl {
+                                format!("{nl}{aligned_trimmed}{nl}")
+                            } else {
+                                format!("{nl}{nl}{aligned_trimmed}")
+                            };
+                            (end, end, rep)
+                        }
+                    };
                     spans.push(SpanReplacement {
                         op_index: op.index,
                         agent_id: op.agent_id.clone(),
-                        start_byte: start,
-                        end_byte: end,
-                        replacement: new_code
-                            .trim_end_matches('\n')
-                            .trim_end_matches('\r')
-                            .to_string(),
+                        start_byte: span_start,
+                        end_byte: span_end,
+                        replacement,
                     });
                 }
                 TxOpKind::ReplaceLines {
@@ -2221,10 +2680,16 @@ fn apply_plan(plan: &mut TxPlan) -> Result<(), String> {
     for file in &mut plan.files {
         match &file.action {
             PlannedAction::Write { bytes, create_dirs } => {
-                if *create_dirs
-                    && let Some(parent) = file.canon_path.parent()
+                if let Some(parent) = file.canon_path.parent()
+                    && !parent.as_os_str().is_empty()
                     && !parent.exists()
                 {
+                    if !*create_dirs {
+                        return Err(format!(
+                            "parent directory does not exist for {} (create_dirs=false)",
+                            file.raw_path
+                        ));
+                    }
                     let to_create = collect_missing_dirs(parent);
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("create_dir_all failed for {}: {e}", file.raw_path))?;
@@ -2232,7 +2697,7 @@ fn apply_plan(plan: &mut TxPlan) -> Result<(), String> {
                         created_dirs.extend(to_create);
                     }
                 }
-                fs::write(&file.canon_path, bytes)
+                crate::tx_engine::atomic_write_file_bytes(&file.canon_path, bytes)
                     .map_err(|e| format!("write failed for {}: {e}", file.raw_path))?;
             }
             PlannedAction::Delete => {
@@ -2251,7 +2716,7 @@ fn rollback_plan(plan: &TxPlan) -> Result<(), String> {
     for file in plan.files.iter().rev() {
         match &file.original {
             OriginalFileState::Existed(bytes) => {
-                if let Err(e) = fs::write(&file.canon_path, bytes) {
+                if let Err(e) = crate::tx_engine::atomic_write_file_bytes(&file.canon_path, bytes) {
                     errors.push(format!("restore {} failed: {e}", file.raw_path));
                 }
             }
@@ -2294,6 +2759,8 @@ fn run_verify_with_fast_rmeta(
     timeout_secs: u64,
     isolate_cargo_target: bool,
     fast_rmeta: bool,
+    incr_dir: Option<&Path>,
+    extra_envs: &[(String, String)],
     ctx: &mut ExecContext<'_>,
 ) -> Result<VerifyOutcome, ToolError> {
     if ctx.is_cancelled() {
@@ -2301,7 +2768,7 @@ fn run_verify_with_fast_rmeta(
     }
 
     if fast_rmeta || cmd_str == "auto_rust" {
-        match run_fast_rmeta(exec_cwd) {
+        match run_fast_rmeta_with_incr(exec_cwd, incr_dir) {
             FastRmetaOutcome::Executed(res) => {
                 return Ok(VerifyOutcome {
                     exit_code: Some(res.exit_code),
@@ -2332,6 +2799,7 @@ fn run_verify_with_fast_rmeta(
         tasks,
         timeout_secs,
         isolate_cargo_target,
+        extra_envs,
         ctx,
     )
 }
@@ -2346,10 +2814,35 @@ fn run_verify_command_with_hash_key(
     tasks: Option<&Arc<TaskManager>>,
     timeout_secs: u64,
     isolate_cargo_target: bool,
+    extra_envs: &[(String, String)],
     ctx: &mut ExecContext<'_>,
 ) -> Result<VerifyOutcome, ToolError> {
     if ctx.is_cancelled() {
         return Err(ToolError::Cancelled(ctx.cancel_reason()));
+    }
+
+    let trimmed_cmd = cmd_str.trim();
+    let is_pure_cargo_check = trimmed_cmd == "cargo check"
+        || trimmed_cmd.starts_with("cargo check ")
+            && !trimmed_cmd.contains("&&")
+            && !trimmed_cmd.contains(';');
+    let sem_key = if is_pure_cargo_check {
+        compute_rust_semantic_cache_key(cwd, &format!("cmd:{trimmed_cmd}"))
+    } else {
+        None
+    };
+    if let Some(key) = sem_key
+        && crate::tx_engine::check_semantic_verify_cache(key)
+    {
+        return Ok(VerifyOutcome {
+            exit_code: Some(0),
+            timed_out: false,
+            elapsed_ms: 0,
+            stdout: String::new(),
+            stdout_truncated: false,
+            stderr: String::new(),
+            stderr_truncated: false,
+        });
     }
 
     let gpu_plan = resolve_gpu_job_plan(cmd_str, None, Some("tx verify"));
@@ -2378,6 +2871,9 @@ fn run_verify_command_with_hash_key(
         let base_dir = config.state_dir.clone().unwrap_or_else(std::env::temp_dir);
         let target_dir = base_dir.join(format!("localscale_verify_target_{root_hash}"));
         command.env("CARGO_TARGET_DIR", target_dir);
+    }
+    for (k, v) in extra_envs {
+        command.env(k, v);
     }
 
     let mut child = command
@@ -2459,6 +2955,13 @@ fn run_verify_command_with_hash_key(
                 .unwrap_or_else(|| "exited(signal)".to_string())
         };
         lease.finish(lbl);
+    }
+
+    if !timed_out
+        && exit_code == Some(0)
+        && let Some(key) = sem_key
+    {
+        crate::tx_engine::record_semantic_verify_pass(key);
     }
 
     Ok(VerifyOutcome {
@@ -2708,6 +3211,31 @@ fn format_dry_run_report(plan: &TxPlan, ops: &[TxOp]) -> String {
             attr.op_index, attr.raw_path, attr.new_start_line, attr.new_end_line
         ));
     }
+    let mut diffs = String::new();
+    for f in &plan.files {
+        let old_text = match &f.original {
+            OriginalFileState::Existed(bytes) => String::from_utf8_lossy(bytes),
+            OriginalFileState::Missing { .. } => std::borrow::Cow::Borrowed(""),
+        };
+        let new_text = match &f.action {
+            PlannedAction::Write { bytes, .. } => String::from_utf8_lossy(bytes),
+            PlannedAction::Delete => std::borrow::Cow::Borrowed(""),
+        };
+        let diff = crate::tx_engine::render_unified_diff(&f.raw_path, &old_text, &new_text, 3, 200);
+        if !diff.trim().is_empty() {
+            if !diffs.is_empty() && !diffs.ends_with('\n') {
+                diffs.push('\n');
+            }
+            diffs.push_str(&diff);
+        }
+    }
+    if !diffs.is_empty() {
+        out.push_str("--- diff ---\n");
+        out.push_str(&diffs);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -2759,6 +3287,7 @@ fn format_commit_report(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_failure_report(
     status: &str,
     rollback_line: &str,
@@ -2767,6 +3296,8 @@ fn format_failure_report(
     culprits: &BTreeSet<usize>,
     attributions: &[LineAttribution],
     note: Option<&str>,
+    roots: &[&Path],
+    plan: Option<&TxPlan>,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -2801,6 +3332,31 @@ fn format_failure_report(
             out.push_str(&format!("- {}:{}: {}\n", d.path, d.line, d.message));
         }
     }
+
+    let mut overlay_buffers: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    if let Some(p) = plan {
+        for f in &p.files {
+            if let PlannedAction::Write { bytes, .. } = &f.action {
+                overlay_buffers.insert(f.canon_path.clone(), bytes.clone());
+                overlay_buffers.insert(PathBuf::from(&f.raw_path), bytes.clone());
+            }
+        }
+    }
+    let combined_compiler_output = format!("{}\n{}", outcome.stdout, outcome.stderr);
+    let micro_repair = crate::tx_engine::extract_micro_repair_packets(
+        &combined_compiler_output,
+        roots,
+        &overlay_buffers,
+        8,
+    );
+    if !micro_repair.trim().is_empty() {
+        out.push_str("--- micro_repair ---\n");
+        out.push_str(&micro_repair);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
     if !outcome.stdout.is_empty() {
         out.push_str("--- stdout ---\n");
         out.push_str(&outcome.stdout);

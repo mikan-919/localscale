@@ -1111,6 +1111,18 @@ pub(crate) fn edit_file_tool_def() -> JsonValue {
                             ]),
                         ),
                         (
+                            "dry_run",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("boolean")),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Preview edit as a unified diff without modifying the file on disk (default: false)",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
                             "edits",
                             JsonValue::object(vec![
                                 ("type", JsonValue::str("array")),
