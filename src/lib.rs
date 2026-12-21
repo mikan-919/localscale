@@ -2397,7 +2397,7 @@ mod tests {
             &JsonValue::object(vec![
                 (
                     "command",
-                    JsonValue::str("echo job1_start; sleep 0.45; echo job1_end"),
+                    JsonValue::str("echo job1_start; sleep 2.0; echo job1_end"),
                 ),
                 ("gpu_budget_secs", JsonValue::int(60)),
                 ("gpu_label", JsonValue::str("job1-train")),

@@ -713,7 +713,12 @@ impl TaskStore {
     fn job_budget_and_started(&self, id: &str) -> Option<(u64, u64)> {
         if let Some(t) = self.tasks.get(id) {
             let b = t.gpu_plan.as_ref()?.budget_secs;
-            return Some((b, t.started_unix_ms));
+            let st = if t.started_unix_ms > 0 {
+                t.started_unix_ms
+            } else {
+                now_unix_ms()
+            };
+            return Some((b, st));
         }
         if let Some(s) = self.sync_gpu_jobs.get(id) {
             return Some((
@@ -731,7 +736,11 @@ impl TaskStore {
                 if let Some(t) = self.tasks.get(id)
                     && let Some(ref p) = t.gpu_plan
                 {
-                    let el = now_ms.saturating_sub(t.started_unix_ms) / 1000;
+                    let el = if t.started_unix_ms > 0 {
+                        now_ms.saturating_sub(t.started_unix_ms) / 1000
+                    } else {
+                        0
+                    };
                     let over = if el > p.budget_secs {
                         format!(" (+{}s OVER)", el - p.budget_secs)
                     } else {
@@ -1219,6 +1228,10 @@ impl TaskManager {
                                 })
                             });
                         if let Some((cmd_str, cwd, env_opts)) = bg_candidate {
+                            if let Some(t) = store.tasks.get_mut(&next_id) {
+                                t.started_unix_ms = now_unix_ms();
+                                t.status = TaskStatus::Running;
+                            }
                             store.gpu_active = Some(next_id.clone());
                             chosen = NextAction::StartBackground {
                                 task_id: next_id,
@@ -2169,7 +2182,12 @@ impl TaskManager {
                 if let Some(t) = store.tasks.get(id)
                     && let Some(ref plan) = t.gpu_plan
                 {
-                    let el_ms = now_ms.saturating_sub(t.started_unix_ms);
+                    let st = if t.started_unix_ms > 0 {
+                        t.started_unix_ms
+                    } else {
+                        now_ms
+                    };
+                    let el_ms = now_ms.saturating_sub(st);
                     JsonValue::object(vec![
                         ("id", JsonValue::String(t.id.clone())),
                         ("mode", JsonValue::str("background")),
@@ -2179,7 +2197,7 @@ impl TaskManager {
                         ("pid", JsonValue::int(t.pid as i64)),
                         ("budget_secs", JsonValue::int(plan.budget_secs as i64)),
                         ("auto_detected", JsonValue::Bool(plan.auto_detected)),
-                        ("started_unix_ms", JsonValue::int(t.started_unix_ms as i64)),
+                        ("started_unix_ms", JsonValue::int(st as i64)),
                         ("elapsed_ms", JsonValue::int(el_ms as i64)),
                     ])
                 } else if let Some(s) = store.sync_gpu_jobs.get(id) {
@@ -2242,7 +2260,13 @@ impl TaskManager {
             Some(id) => store
                 .tasks
                 .get(id)
-                .map(|t| now_ms.saturating_sub(t.started_unix_ms))
+                .map(|t| {
+                    if t.started_unix_ms > 0 {
+                        now_ms.saturating_sub(t.started_unix_ms)
+                    } else {
+                        0
+                    }
+                })
                 .or_else(|| {
                     store
                         .sync_gpu_jobs

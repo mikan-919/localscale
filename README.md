@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.svg" width="72" height="72" alt="localscale logo">
   <h1>localscale</h1>
-  <p>Zero-dependency Rust MCP server with built-in Tailscale &amp; OAuth 2.1</p>
+  <p><strong>Conflict-free multi-agent workspace governance, symbol-level CAS &amp; Tailscale OAuth 2.1 MCP server in zero-dependency Rust</strong></p>
 
   <p>
     <a href="https://github.com/mikan-919/localscale/actions/workflows/ci.yml">
@@ -14,63 +14,78 @@
       <img src="https://img.shields.io/github/v/release/mikan-919/localscale?color=2563eb&label=release" alt="Latest Release">
     </a>
     <img src="https://img.shields.io/badge/dependencies-0-38bdf8" alt="Zero Dependencies">
+    <img src="https://img.shields.io/badge/unsafe-forbid-10b981" alt="Forbid Unsafe">
     <img src="https://img.shields.io/badge/rust-2024%20edition-f97316" alt="Rust 2024">
   </p>
+
+  <p><strong>English</strong> · <a href="README.ja.md">日本語</a></p>
 </div>
 
-外部クレートを一切使わず（Rust 標準ライブラリのみ）、**単一コマンドでローカルのワークスペースをクラウドエージェント（Gemini 等）へ安全に公開できる** OAuth 2.1 対応 Streamable HTTP MCP サーバーです。
+**`localscale`** is a single-binary, zero-external-dependency (`[dependencies]` is empty; `#![forbid(unsafe_code)]` enforced across ~41K LOC of Rust 2024 `std`) **concurrency & governance engine for parallel AI coding agents**, exposing 19 workspace tools over both **local `--stdio` MCP** (Claude Code, Gemini CLI, Codex, Cursor) and **remote Streamable HTTP MCP with built-in Tailscale Funnel/Serve & OAuth 2.1**.
 
-起動時に `tailscale funnel`（または `tailscale serve`）を自動で立ち上げ、終了時（`Ctrl-C` / `SIGTERM`）にクリーンに停止します。シークレットと OAuth トークンも自動で永続化されるため、設定ファイルや環境変数なしでそのまま使い始められます。
+## Why `localscale`? (From 1 Assistant to Parallel Agent Swarms)
 
-## 主な特徴
+Standard filesystem MCP servers and raw shell harnesses work fine for a single chat thread, then break immediately when **3–16 parallel agents or subagents** operate on the same repository:
 
-- **ゼロ依存・`#![forbid(unsafe_code)]`・単一静的バイナリ**: `Cargo.toml` の外部依存はゼロ、クレート全体で `unsafe` ブロック 0 個（`#![forbid(unsafe_code)]` 強制）。HTTP/1.1・JSON・SHA-256・PKCE S256・OAuth 2.1・`stdio` MCP・バイナリインデクサをすべて安全な `std` のみで実装（Linux / macOS / Windows 3 OS 対応）。
-- **デュアル MCP トランスポート (`--stdio` + Streamable HTTP/Tailscale) & 直叩き CLI**: Tailscale Funnel/Serve 経由のクラウドエージェント接続に加え、`localscale --stdio`（改行区切り JSON-RPC と LSP `Content-Length` フレーミング自動判別）によるローカル IDE / Claude Code / Gemini CLI / Codex 直結、およびデーモン不要の直叩きサブコマンド（`localscale setup`, `outline`, `pack`, `impact`, `tx` / `blitz`）を単一バイナリに統合。
-- **Tailscale 内蔵ライフサイクル管理**: `tailscale status --json` から MagicDNS ホスト名を自動検出し、`tailscale funnel` / `serve` をフォアグラウンド子プロセスとして管理。終了時に公開ルートも自動で閉じます。
-- **OAuth 2.1 自己完結実装**: RFC 9728（Protected Resource Metadata）、RFC 8414（Authorization Server Metadata）、RFC 7591（Dynamic Client Registration）、PKCE S256、RFC 8707（Resource Indicators）に対応。
-- **Streamable HTTP SSE & キャンセル対応**: `Mcp-Session-Id` セッション管理、`GET /mcp` / `POST /mcp` の `Transfer-Encoding: chunked` リアルタイム SSE ストリーミング（`_meta.progressToken` による `notifications/progress` 進捗通知）、`DELETE /mcp` セッション終了、`notifications/cancelled` による実行中リクエスト・サブプロセスツリー即時キャンセルに対応。
-- **再起動耐性 & デタッチタスク永続化**: 初回起動時に 128-bit パスフレーズを自動生成して `~/.local/state/localscale/secret`（`0600`）へ保存。OAuth 状態（`oauth_state.json`）に加えて `run_command(background=true)` のタスク出力と PID/終了コードも `~/.local/state/localscale/tasks/`（`0600`）へファイルバック永続化されるため、長時間ジョブを走らせたまま Localscale を再起動しても `SIGPIPE` / `SIGHUP` で落ちずそのまま `collect_task` / `stop_task` を継続できます。
-- **複数ルート & 読み取り専用マウント**: `--root <[NAME=]DIR>` と `--ro-root <[NAME=]DIR>` を複数組み合わせて仮想マルチルート公開や、単一ルート配下の特定サブディレクトリだけの読み取り専用保護が可能。
-- **堅牢なセキュリティ & 監査ログ**: CSRF ワンタイムトークン、パスフレーズ試行の指数バックオフロックアウト、同時接続数上限、ワークスペース外へのパス脱出・symlink 誤削除防止、プロセスグループ単位のコマンドタイムアウト強制終了、UTC タイムスタンプ付き監査ログを搭載。
-- **ネイティブ検索ツール**: `find_files` / `search_text` を内蔵し、`--no-exec` 運用でも高速にコード探索が可能。
+| Multi-Agent Failure Mode | How `localscale` Solves It |
+| :--- | :--- |
+| **Silent overwrites & file-SHA thrashing** when two agents edit different functions in the same file | **Hierarchical Scope Leases (`claim_scope`)** + **Per-Symbol SHA-256 CAS (`expected_symbol_sha256`)**: lock `dir/`, `src/a.rs`, or `src/a.rs::fn_name`, subdivide parent tokens to subagents (`parent_token`), fence out stale tokens, and merge disjoint symbol edits in the same file without spurious file-SHA aborts. |
+| **Broken working trees & `cargo` lock contention** when one subagent introduces a compile error | **Warm `/dev/shm` Cleanroom & `partial_promote` (`apply_transaction`)**: stages hardlink overlays outside the live tree, verifies zero-dep crates lock-free via `fast_rmeta` (`rustc --emit=metadata` + 128-bit semantic token cache) or 32-candidate `verify_mux_candidates`, and **quarantines only the failing subagent's hunk** by compiler diagnostic line while promoting healthy sibling hunks. |
+| **Single-GPU CUDA OOM crashes** when parallel agents launch training or benchmark jobs together | **Deterministic Single-GPU FIFO Queue (`gpu_budget_secs` & `GET /gpu`)**: serializes GPU workloads with live VRAM/wattage telemetry and time-budget tracking while letting CPU builds/tests (`gpu_budget_secs: 0`) run immediately in parallel. |
+| **10+ RTT context bloat** dumping entire files into model context | **1-RTT `code_mode` + Persistent `LSI1` Repo-Map**: run multi-tool JS-subset scripts (`await tools.<name>(...)`) or JSON pipelines in 1 RTT (with `--no-exec`, `--ro-root`, and lease fencing enforced on every inner call), backed by a centrality-ranked `budget_tokens` Repo-Map (`outline_symbols`), false-positive-free 1–2 hop `impact_check`, shell-free `git_inspect`, and Prefix-Cache-Safe Epistemic Push-MTP (`pack_context`). |
+| **Cloud vs. local agent split** & fragile SSH tunnels | **Dual Transport + Built-in Tailscale & OAuth 2.1**: run `localscale --stdio` locally or `localscale` with zero config to auto-manage `tailscale funnel`/`serve` and self-contained OAuth 2.1 (RFC 9728 / 8414 / 7591 / 8707 + PKCE S256) with `SIGHUP`-immune disk-persisted background tasks. |
 
-## クイックスタート
+## Quick Start
 
-### ワンライナーインストール
+### Install
 
 ```bash
+# One-liner binary install (Linux & macOS -> ~/.local/bin/localscale)
 curl -fsSL https://raw.githubusercontent.com/mikan-919/localscale/main/install.sh | sh
-```
 
-デフォルトでは `~/.local/bin/localscale` にインストールされます（`LOCALSCALE_INSTALL_DIR` または `--dir <DIR>` で変更可）。
-
-### Cargo
-
-```bash
+# From crates.io (0 external crates; compiles in seconds on Linux, macOS, Windows)
 cargo install localscale
-```
-
-### 手動ビルド
-
-```bash
-# Cargo
-cargo build --release
 
 # Nix Flake
 nix build
 ```
 
-### 起動（引数・環境変数なし）
+### Mode A: Local Agent Swarm (`--stdio` + Direct Zero-Daemon CLI)
 
 ```bash
-# カレントディレクトリをワークスペースとして起動（Tailscale Funnel + パスフレーズ自動生成）
-./target/release/localscale
+# Non-destructively configure .mcp.json / .gemini/settings.json and scaffold AGENTS.md / CLAUDE.md
+localscale setup ~/projects
+
+# Run over stdio (auto-detects newline-delimited JSON-RPC and LSP Content-Length framing)
+localscale --stdio --root ~/projects --require-lease
+
+# Or invoke the zero-daemon CLI directly from scripts or agent hooks:
+localscale outline --root ~/projects --budget 1500
+localscale pack --root ~/projects "src/tx.rs::apply_transaction::audit CAS" --budget 2000
+localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub
+localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rmeta
 ```
 
-起動するとコンソールに MCP エンドポイント URL と（初回のみ）自動生成されたパスフレーズが表示されます。
+```json
+{
+  "mcpServers": {
+    "localscale": {
+      "command": "localscale",
+      "args": ["--stdio", "--root", "/path/to/workspace", "--require-lease"]
+    }
+  }
+}
+```
+
+### Mode B: Cloud Agents via Managed Tailscale Funnel + OAuth 2.1
+
+```bash
+# Zero arguments or config files required: auto-starts Tailscale Funnel & persists OAuth 2.1 state
+localscale
+```
 
 ```text
-[localscale v0.5.0] listening on http://127.0.0.1:8787/mcp
+[localscale v0.6.0] listening on http://127.0.0.1:8787/mcp
   mcp endpoint   : https://<machine>.<tailnet>.ts.net/mcp
   tailscale      : funnel (managed foreground; Ctrl-C stops both)
   workspace root : /path/to/workspace (read-write)
@@ -80,145 +95,122 @@ nix build
   task state     : ~/.local/state/localscale/tasks (restored 0 task(s), 0 running; detached on exit)
 ```
 
-1. MCP クライアント（Gemini 等）に `https://<machine>.<tailnet>.ts.net/mcp` を登録します。
-2. OAuth 承認画面が開いたら、パスフレーズを入力して **Approve** を押すと接続完了です。
-   - 2回目以降の起動でパスフレーズを確認したい場合は `cat ~/.local/state/localscale/secret` で確認できます。
+Register `https://<machine>.<tailnet>.ts.net/mcp` in your cloud MCP client (e.g., Gemini, Claude Web) and approve the OAuth 2.1 prompt using the generated passphrase (`cat ~/.local/state/localscale/secret`).
 
-### よくある起動パターン
+## Parallel Multi-Agent Workflow Example
 
-```bash
-# 公開ディレクトリを明示指定
-localscale --root ~/projects
+1. **Orchestrator claims a parent directory lease and subdivides disjoint symbol leases to two subagents editing the *same* file:**
 
-# Tailnet 内限定で公開（インターネットへ出さない）
-localscale --root ~/projects --tailscale serve
+```json
+// Parent claims src/engine.rs
+{ "tool": "claim_scope", "arguments": { "action": "claim", "owner": "orchestrator", "scopes": ["src/engine.rs"] } }
+// -> returns parent lease_token: "own_1_a8f3..."
 
-# シェル実行を禁止し、ファイル読み書き・検索のみ許可
-localscale --root ~/projects --no-exec
-
-# 複数リポジトリを書き込み可・読み取り専用に分けてマウント
-localscale --root app=~/projects/app --ro-root ref=~/projects/reference
-
-# 親ディレクトリを公開しつつ特定のサブディレクトリだけ読み取り専用に保護
-localscale --root ~/projects --ro-root ~/projects/production-data
-
-# Tailscale を手動管理 / ローカル検証のみ
-localscale --root ~/projects --tailscale off
-
-# 状態をディスクに保存しないインメモリ実行
-localscale --ephemeral
-
-# ローカル MCP クライアント（Claude Code / Gemini CLI / Cursor 等）向け stdio トランスポート
-localscale --stdio --root ~/projects
-
-# ゼロショット初期セットアップ（.mcp.json / .gemini/settings.json 非破壊マージ + AGENTS.md / CLAUDE.md 生成）
-localscale setup ~/projects
-
-# デーモン不要の直叩き CLI（Repo-Map / コンテキスト抽出 / 影響解析 / Blitz パッチ適用 / Push-MTP）
-localscale outline --root ~/projects --budget 1500
-localscale pack --root ~/projects "src/lib.rs::run_from_env::エントリ確認" --budget 2000
-localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub
-localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rmeta
-localscale draft --root ~/projects --prefix "pub fn process_pay" --json
-localscale graft --root ~/projects --prefix "pub fn " --mtp "run,(:0.90" --json
-localscale dfa-mask --root ~/projects --json
+// Subdivide disjoint symbol leases inside src/engine.rs for Subagent A and Subagent B
+{ "tool": "claim_scope", "arguments": { "action": "claim", "owner": "subagent-fwd", "parent_token": "own_1_a8f3...", "scopes": ["src/engine.rs::forward"] } }
+{ "tool": "claim_scope", "arguments": { "action": "claim", "owner": "subagent-bwd", "parent_token": "own_1_a8f3...", "scopes": ["src/engine.rs::backward"] } }
 ```
 
-## CLI オプション・環境変数
+2. **Commit parallel symbol edits in a single cleanroom-verified, fault-isolated transaction:**
 
-| オプション | 環境変数 | デフォルト | 説明 |
-| --- | --- | --- | --- |
-| `--bind <ADDR>` | - | `127.0.0.1:8787` | ローカル待受アドレス |
-| `--root <[NAME=]DIR>` | - | カレントディレクトリ | 読み書き可能なワークスペースマウント（複数指定可） |
-| `--ro-root <[NAME=]DIR>` | - | なし | 読み取り専用のワークスペース／サブディレクトリマウント（複数指定可） |
-| `--read-only` | - | `false` | すべてのマウントを読み取り専用にする |
-| `--tailscale <MODE>` | `LOCALSCALE_TAILSCALE` | `funnel` | Tailscale モード（`funnel` / `serve` / `off`） |
-| `--tailscale-https-port <N>` | - | `443` | Tailscale 側の外部 HTTPS ポート |
-| `--tailscale-bg` | - | `false` | `--bg` 付きで起動し、終了後も公開を維持 |
-| `--tailscale-bin <PATH>` | `LOCALSCALE_TAILSCALE_BIN` | `tailscale` | `tailscale` CLI のパス |
-| `--public-url <URL>` | `LOCALSCALE_PUBLIC_URL` / `MCP_PUBLIC_URL` | 自動検出 | 公開ベース URL を明示指定 |
-| `--secret <PASS>` | `LOCALSCALE_SECRET` / `MCP_AUTH_SECRET` | 自動生成・保存 | OAuth 承認画面のパスフレーズ |
-| `--state-dir <DIR>` | `LOCALSCALE_STATE_DIR` | `~/.local/state/localscale` | `secret` / `oauth_state.json` / `tasks/` の保存先 |
-| `--ephemeral` | - | `false` | 永続化を無効化（完全インメモリ・終了時タスク停止） |
-| `--kill-tasks-on-exit` | - | `false` | 永続モードでもサーバー終了時に実行中バックグラウンドタスクを停止 |
-| `--allow-static-bearer` | - | `false` | `--secret` を直接 Bearer トークンとして許可 |
-| `--allow-ts-user <LOGIN>` | - | なし | `Tailscale-User-Login` ヘッダによるユーザー制限（複数指定可） |
-| `--timeout <SECS>` | - | `30` | `run_command` のデフォルトタイムアウト秒数 |
-| `--max-timeout <SECS>` | - | `120` | `run_command` の最大タイムアウト秒数 |
-| `--no-exec` | - | `false` | `run_command` ツールを無効化 |
-| `--instructions-file <PATH>` | `LOCALSCALE_INSTRUCTIONS_FILE` | `~/.config/localscale/AGENTS.md`（存在時） | グローバル `AGENTS.md` 指示ファイルの明示指定 |
-| `--no-instructions-file` | - | `false` | グローバル `~/.config/localscale/AGENTS.md` の自動読込を無効化（`--ephemeral` 時は暗黙で無効） |
-| `--stdio` | - | `false` | Tailscale / TCP 待受を起動せず標準入出力（改行 JSON-RPC & `Content-Length` 自動判別）で MCP サーバーを実行 |
-| `--require-lease` | `LOCALSCALE_REQUIRE_LEASE` | `false` | すべての書き込み・編集・移動・削除・トランザクションで事前の `claim_scope` リース取得と `lease_token` 提示を必須化 |
-| `-V`, `--version` | - | - | バージョン情報を表示して終了 |
-
-## 提供する MCP ツール
-
-| ツール名 | 説明 |
-| --- | --- |
-| `get_instructions` | ホスト共通（`~/.config/localscale/AGENTS.md`）・ワークスペース（`./.config/localscale/AGENTS.md`）・プロジェクト（`path` 指定時の `AGENTS.md` / `CLAUDE.md`）の階層化運用規約、実行モード、および他スレッド／サブエージェントが保持中のアクティブ所有権リース（`Active Scope Leases`）を 1 RTT でホットリロード取得（`--no-exec` / `--read-only` 対応） |
-| `claim_scope` | 複数スレッド・並列サブエージェント用の階層型スコープ排他所有権リース＆Fencing Token 管理（ディレクトリ `dir/`・ファイル `src/a.rs`・同一ファイル内シンボル `src/a.rs::fn_name` の排他予約、`parent_token` による子リース分割委譲、`renew` / `release` / `list` / `force_break`、`ownership.json` 永続化） |
-| `list_dir` | ディレクトリ内のファイル・ディレクトリ一覧を取得 |
-| `read_file` | UTF-8 テキストの読み取り（`offset_line` / `limit_lines` / `with_line_numbers` 対応、1 MiB 超ファイルのストリーミング部分読取対応） |
-| `find_files` | グロブ対応の再帰ファイル検索（`rg` 優先＋内蔵フォールバック、`.git` / `target` / `node_modules` 等を自動除外） |
-| `search_text` | UTF-8 ファイル横断テキスト検索（`rg` 優先＋内蔵フォールバック、`glob` / `case_sensitive` / `regex` / `include_hidden` / `context_lines` / バイナリ自動スキップ） |
-| `outline_symbols` | 9言語対応（Rust / CUDA / C++ / TypeScript / Python / Go / Markdown / TOML / JSON / YAML）のシンボル＆行番号・`[sym_sha]` 抽出、および `budget_tokens` 指定時の中心性ランク付きワークスペース Repo-Map 自動縮退 |
-| `pack_context` | `targets` または簡潔な `target_specs`（`<path>[::<symbol>][::<instruction>]`）と `budget_tokens` 適応トークン予算により、複数シンボルのコード本文（`sym_sha256` 付き）＋`use`/`import`＋兄弟シグネチャ＋コメント除外済み 1-hop 呼び出し箇所を 1 RTT で高密度抽出。さらに末尾に Prefix-Cache-Safe な **Epistemic Push-MTP**（`LSM1` 逆文脈 Suffix 索引＋1トークンサブワード境界ヒーリング＋`ValidityOracle` 検疫／世代除外＋日英 Override-Intent `G4` 安全ゲート）および先読み木接ぎ木（`mtp_branches`）・25 KB 検疫ビットマスク DFA（`include_dfa_mask`）を統合 |
-| `impact_check` | 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）とコメント／文字列リテラル除外スキャナによる高速・偽陽性ゼロの 1〜2 hop 影響範囲（Blast-Radius）解析（`budget_tokens` 対応） |
-| `git_inspect` | シェル不要（`--no-exec`・読み取り専用マウント対応）の構造化 Git インスペクタ（`brief` / `diff` / `log` / シンボル名自動解決付き `symbol_history` (`git log -L`) / `blame`） |
-| `write_file` | ファイルの作成・上書き（親ディレクトリ自動作成・`expected_sha256` CAS ガード対応） |
-| `edit_file` | 一意一致・全置換・行範囲置換または `edits` 配列による複数箇所アトミック原子的編集（`expected_sha256` CAS ガード・`dry_run: true` Unified Diff プレビュー対応） |
-| `move_path` | ワークスペース内でのファイル・ディレクトリの移動・リネーム（`overwrite` / `create_dirs` 対応） |
-| `delete_path` | ファイル・ディレクトリ削除（symlink はリンク本体のみ安全に削除） |
-| `apply_transaction` | パス単位の細粒度ロック・シンボル単位 CAS（`expected_symbol_sha256`）・`replace_symbol` / `insert_after_symbol` / `insert_before_symbol`（自動インデント整合）・純テキスト Blitz `patch_text`（`@replace` / `@insert_after` / `@insert_before` / `@new_file`）・永続ウォーム差分クリーンルーム＆128-bit Rust 意味トークン検証キャッシュ・複数候補一括検証 `verify_mux_candidates`・`dry_run` Unified Diff・失敗時 `MicroRepairPacket`（前後文脈＋修正候補）を備えた 1 RTT 原子的トランザクションエンジン |
-| `code_mode` | ゼロ依存インプロセス JS サブセット VM（`code`、`tools.<name>(args)`・`await`・ループ・フィルタ・Gas/Head+Tail 出力上限付き）または宣言的 JSON パイプライン（`steps`、`${step_id.field}` 展開）による 1 RTT マルチツール合成（`--no-exec`・`--ro-root`・`claim_scope` 所有権ガードを100%強制し中間出力のコンテキスト汚染を防止） |
-| `run_command` | ワークスペース内でのコマンド実行（同期タイムアウト実行／`background: true` で非同期起動、Head 40% + Tail 60% UTF-8 ストリーム保持、単一 GPU FIFO キュー連携、`--no-exec` で無効化可） |
-| `collect_task` | バックグラウンドタスクの状態確認・出力回収（`wait_secs` 待機・UTF-8 境界保護付き増分オフセット読取・省略で一覧表示） |
-| `stop_task` | 実行中のバックグラウンドタスクをプロセスグループ単位で停止 |
-
-## 状態永続化とセキュリティ
-
-- **パーミッション**: 状態ディレクトリは `0700`、状態ファイル（`secret`, `oauth_state.json`）は `0600` で一時ファイル経由の原子的リネーム書き込みを行います。
-- **認証保護**: OAuth 承認フォームは単回使用の CSRF トークンを検証し、クライアントバケット別（Loopback プロキシ経由時は `Tailscale-User-Login` / `X-Forwarded-For`、直接接続時は接続元 IP、256 LRU バケット）でパスフレーズの連続失敗（5回〜）に対する指数バックオフロックアウト（30s〜300s / HTTP `429`）が発動するため、外部からの試行で正規ユーザーが巻き添えロックアウトされません。
-- **DoS 緩和**: 最大同時接続数（64）、DCR クライアント登録数（128）、保留中コード/CSRF トークン数（各 256）に上限を設けています。
-- **監査ログ**: ツール実行・OAuth 操作・認証拒否・レート制限を `[YYYY-MM-DDTHH:MM:SSZ] [audit]` / `[security]` 形式で標準エラー出力へ記録します（シークレット・トークン本体は記録しません）。
-
-## モジュール構成 (`src/`)
-
-- `main.rs` / `lib.rs`: バイナリ・ライブラリ分離エントリポイント（`#![forbid(unsafe_code)]`）・HTTP ルーティング・統合テスト
-- `cli.rs`: `stdio` MCP トランスポート（改行 JSON-RPC & `Content-Length` 自動判別）・直叩き CLI（`setup` / `outline` / `pack` / `impact` / `tx` / `draft` / `graft` / `dfa-mask`）
-- `config.rs`: CLI 引数解析・定数・シークレット永続化
-- `tailscale.rs`: `tailscale status --json` 解析・子プロセス管理・安全なクロスプラットフォームプロセス終了処理
-- `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
-- `http.rs`: HTTP/1.1 パーサ（chunked 対応）・レスポンス生成・Host 検証・同時接続制御
-- `mcp.rs`: JSON-RPC 2.0 ディスパッチャ・MCP ツール定義・Turn-0 `instructions`
-- `instructions.rs`: 階層化 `AGENTS.md` 解決・重複排除・ホットリロード・`get_instructions` ツール実装
-- `ownership.rs`: 階層型スコープ排他所有権リース・Capability Fencing Token・`claim_scope` ツール実装
-- `index.rs`: 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）・コメント／文字列除外識別子スキャナ・`budget_tokens` Repo-Map・Go / Markdown / TOML / JSON / YAML シンボルスキャナ
-- `symbols.rs`: 9言語パーサレスシンボル・行範囲・`[sym_sha]` スキャナ（`outline_symbols`）
-- `pack.rs`: `target_specs`・`budget_tokens`・Epistemic Push-MTP 末尾注入対応の高密度コンテキスト抽出（`pack_context`）
-- `mtp.rs`: クラウド貫通型 Epistemic Push-MTP エンジン（`LSM1` 永続逆文脈 Suffix 索引・サブワード境界ヒーリング・双時間／検疫 `ValidityOracle`・日英 Override-Intent `G4` 安全ゲート・Prefix-Cache-Safe 末尾フレーム）
-- `mtp_graft.rs`: 先読み木接ぎ木（最大128ノード `GraftedDraftTree` & 128-bit Causal Mask）・`.bvocab` バイナリ語彙ブリッジ・25,000 B（20万語彙）検疫ビットマスク DFA
-- `impact.rs`: `LSI1` インデックス連携 1〜2 hop シンボル影響範囲解析（`impact_check`）
-- `git.rs`: シェル不要の読み取り専用構造化 Git インスペクタ（`git_inspect`）
-- `tx.rs` / `tx_engine.rs`: パス単位ロック・`expected_symbol_sha256`・自動インデント・Blitz `patch_text`・原子的書き込み・Unified Diff・永続ウォーム差分クリーンルーム・128-bit Rust 意味トークン検証キャッシュ・`verify_mux_candidates`・Head+Tail リングバッファ・`MicroRepairPacket` エンジン（`apply_transaction`）
-- `codemode.rs`: Gas 制限付きインプロセス JS サブセット VM・宣言的 `steps` パイプラインエンジン（`code_mode`）
-- `tools.rs`: パスサンドボックス・ファイル操作・ネイティブ検索・同期コマンド実行
-- `tasks.rs`: バックグラウンドタスク管理・差分出力バッファ・停止・シャットダウン時一括終了
-- `logging.rs`: 監査ログ・セキュリティログ・引数要約
-- `json.rs`: ゼロ依存 RFC 8259 JSON パーサ＆シリアライザ
-- `crypto.rs`: ゼロ依存 SHA-256 / PKCE S256 / Base64 / CSPRNG / URL・HTML エスケープ
-
-## テスト
-
-```bash
-cargo test
+```json
+{
+  "tool": "apply_transaction",
+  "arguments": {
+    "isolation": "cleanroom",
+    "verify_command": "cargo check --all-targets",
+    "partial_promote": true,
+    "release_lease_on_commit": true,
+    "operations": [
+      {
+        "op": "replace_symbol",
+        "agent_id": "subagent-fwd",
+        "lease_token": "own_2_c19d...",
+        "path": "src/engine.rs",
+        "symbol": "forward",
+        "expected_symbol_sha256": "9f2a1c44",
+        "new_code": "pub fn forward(x: &[f32]) -> f32 {\n    x.iter().copied().sum()\n}"
+      },
+      {
+        "op": "replace_symbol",
+        "agent_id": "subagent-bwd",
+        "lease_token": "own_3_e70b...",
+        "path": "src/engine.rs",
+        "symbol": "backward",
+        "expected_symbol_sha256": "4b81de02",
+        "new_code": "pub fn backward(grad: f32, len: usize) -> Vec<f32> {\n    vec![grad; len]\n}"
+      }
+    ]
+  }
+}
 ```
 
-## 謝辞・着想元 (Acknowledgments)
+## MCP Tool Catalog (19 Tools)
 
-Localscale の一部の設計は以下の先行プロジェクト・公開記事のアイデアに着想を得ています。いずれも公開仕様・概念をもとに Localscale のライセンス（`MIT OR Apache-2.0`）下でゼロから独自にクリーンルーム実装したものであり、外部プロジェクトのソースコードは含まれていません。
+| Category | Tool | Capability |
+| :--- | :--- | :--- |
+| **Governance & Ownership** | `get_instructions` | Hot-reloads layered `AGENTS.md` / `CLAUDE.md` rules (`~/.config/localscale/AGENTS.md`, workspace, and project-scoped) + active mounts + live `Active Scope Leases` in 1 RTT. |
+| | `claim_scope` | Hierarchical exclusive leases (`dir/`, `file.rs`, `file.rs::symbol`), `parent_token` subagent subdivision, capability fencing tokens, `renew` / `release` / `list` / `force_break`, persisted in `ownership.json`. |
+| **Polyglot Repo-Map & Grounding** | `outline_symbols` | Parserless symbol, signature, line-range, and `[sym_sha]` extraction across **Rust, CUDA/C/C++, TypeScript/JS, Python, Go, Markdown, TOML, JSON, and YAML**, with centrality-ranked `budget_tokens` Repo-Map compression (`LSI1` index). |
+| | `pack_context` | 1-RTT high-density context packet (`target_specs`, `budget_tokens`, `sym_sha256`, deduplicated imports, sibling signatures, 1-hop callers) + Prefix-Cache-Safe **Epistemic Push-MTP**, healed lookahead tree grafting (`mtp_branches`), and 25 KB quarantine bitmask DFA. |
+| | `impact_check` | Comment- and string-literal-stripped 1–2 hop blast-radius analyzer backed by the incremental `LSI1` (Slice-by-8 CRC-32) index. |
+| | `git_inspect` | Shell-free read-only Git inspector (`brief`, `diff`, `log`, symbol-resolved `symbol_history` via `git log -L`, `blame`; works under `--no-exec` and `--ro-root`). |
+| **Atomic Transactions & 1-RTT Composition** | `apply_transaction` | 1..64 multi-file or same-file parallel symbol operations (`replace_symbol`, `insert_after_symbol`, `insert_before_symbol`, `edit`, `replace_lines`, `write`, `delete`, or pure-text Blitz `patch_text`), `expected_symbol_sha256` CAS, `/dev/shm` `cleanroom`, `fast_rmeta`, `verify_mux_candidates`, `partial_promote`, and `MicroRepairPacket` diagnostics. |
+| | `code_mode` | Gas-bounded in-process JS-subset VM (`code` calling `await tools.<name>(args)`) or declarative `${step_id.field}` pipeline (`steps`) compressing multi-step workflows into 1 RTT while enforcing every mount, `--no-exec`, and lease guard. |
+| **Workspace I/O & Search** | `read_file` | UTF-8 text streaming reader (`offset_line`, `limit_lines`, `with_line_numbers`), native multimodal `ImageContent` (PNG/JPEG/GIF/WebP), and up to 16-path batch reads. |
+| | `write_file` / `edit_file` | Atomic file creation and single/multi-hunk/line-range edits with `expected_sha256` CAS, `lease_token` fencing, and `dry_run` unified diffs. |
+| | `list_dir` / `find_files` / `search_text` / `move_path` / `delete_path` | Fast `ripgrep`-accelerated (with built-in pure-Rust fallback) search and symlink-safe path operations across multi-root read-write (`--root`) and read-only (`--ro-root`) overlays. |
+| **Async Tasks & Single-GPU Queue** | `run_command` | Synchronous timeout-bounded or detached disk-persisted (`background: true`) execution with process-group cleanup and deterministic single-GPU FIFO serialization (`gpu_budget_secs`). |
+| | `collect_task` / `stop_task` | Incremental/tail output collection (`tail_lines`, `wait_secs`), 1-shot workspace + live GPU telemetry + queue briefing, and process-group termination with recorded `stop_reason` (plus `GET /gpu` dashboard). |
 
-- [deshihito/Lunasense](https://github.com/deshihito/Lunasense) / [Babelea](https://github.com/Babelea/Babelea): 同一ファイル並列シンボル合成・ウォームクリーンルーム検証・Epistemic Push-MTP および先読み木接ぎ木の概念設計
-- Cloudflare "Code Mode": 複数 MCP ツール呼び出しを単一サンドボックス実行へ圧縮する 1-RTT ツール合成パターン
+## CLI Options & Environment Variables
 
+| Option | Env Var | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--stdio` | - | `false` | Run MCP server over `stdin`/`stdout` (no TCP or Tailscale listener) |
+| `--require-lease` | `LOCALSCALE_REQUIRE_LEASE` | `false` | Require an active `claim_scope` `lease_token` for all mutating file/transaction calls |
+| `--bind <ADDR>` | - | `127.0.0.1:8787` | Local HTTP bind address |
+| `--root <[NAME=]DIR>` | - | `.` | Writable workspace mount (repeatable for virtual multi-root) |
+| `--ro-root <[NAME=]DIR>` | - | none | Read-only workspace or subdirectory overlay mount (repeatable) |
+| `--read-only` | - | `false` | Force all mounts read-only |
+| `--no-exec` | - | `false` | Disable `run_command` completely |
+| `--tailscale <MODE>` | `LOCALSCALE_TAILSCALE` | `funnel` | Managed Tailscale mode (`funnel` / `serve` / `off`) |
+| `--tailscale-https-port <N>` | - | `443` | External Tailscale HTTPS port |
+| `--tailscale-bg` | - | `false` | Pass `--bg` to Tailscale so routes persist after exit |
+| `--public-url <URL>` | `LOCALSCALE_PUBLIC_URL` | auto-detected | Explicit public base URL for OAuth 2.1 metadata |
+| `--secret <PASS>` | `LOCALSCALE_SECRET` | auto-generated | Passphrase for the OAuth 2.1 approval screen (`0600` persisted) |
+| `--state-dir <DIR>` | `LOCALSCALE_STATE_DIR` | `~/.local/state/localscale` | Persistence directory for `secret`, `oauth_state.json`, `ownership.json`, and `tasks/` |
+| `--ephemeral` | - | `false` | In-memory state only; terminates background tasks on exit |
+| `--kill-tasks-on-exit` | - | `false` | Stop background tasks on server exit even in persistent mode |
+| `--allow-static-bearer` | - | `false` | Allow `--secret` directly as a static Bearer token |
+| `--allow-ts-user <LOGIN>` | - | none | Restrict access by `Tailscale-User-Login` header (repeatable) |
+| `--instructions-file <PATH>` | `LOCALSCALE_INSTRUCTIONS_FILE` | `~/.config/localscale/AGENTS.md` | Explicit host-level instructions file |
+| `--no-instructions-file` | - | `false` | Disable automatic loading of `~/.config/localscale/AGENTS.md` |
+| `--timeout` / `--max-timeout` | - | `30` / `120` | Default and maximum synchronous command timeout (seconds) |
+
+## Security & Engineering Guarantees
+
+- **Zero Supply-Chain Surface & Memory Safety**: `cargo tree` outputs 1 line (`localscale` itself) and `#![forbid(unsafe_code)]` is enforced crate-wide. HTTP/1.1 Keep-Alive & chunked SSE, JSON (RFC 8259), SHA-256, CSPRNG, PKCE S256, OAuth 2.1, `LSI1`/`LSM1` binary indexes, and the `code_mode` VM are implemented entirely in safe Rust `std`.
+- **Hardened Sandbox & OAuth 2.1**: Canonicalized symlink-escape protection, single-use CSRF tokens, per-client LRU exponential backoff lockout (`429 Too Many Requests` without locking out legitimate `Tailscale-User-Login` users), CGNAT/Host header validation, `0700`/`0600` atomic file persistence, and structured `[audit]` / `[security]` logs with zero secret leakage.
+
+## Verification
+
+```bash
+# Confirm zero external dependencies and run full lint, rustdoc, and 71-test suite
+test "$(cargo tree --prefix none | wc -l | tr -d ' ')" = "1"
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo test --locked
+```
+
+## Acknowledgments
+
+Certain architectural concepts in `localscale` were inspired by the following public projects and writings. All functionality in `localscale` is an independent, clean-room zero-dependency implementation written from scratch under `MIT OR Apache-2.0`, containing zero third-party source code:
+
+- [deshihito/Lunasense](https://github.com/deshihito/Lunasense) / [Babelea](https://github.com/Babelea/Babelea): Conceptual inspiration for same-file parallel symbol composition, warm cleanroom verification, Epistemic Push-MTP, and healed lookahead tree grafting.
+- Cloudflare "Code Mode": Inspiration for the 1-RTT sandboxed multi-tool composition pattern.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

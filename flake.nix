@@ -1,5 +1,5 @@
 {
-  description = "localscale — Zero-dependency Rust MCP server with built-in Tailscale Funnel/Serve";
+  description = "localscale — Zero-dependency Rust MCP server & CLI for conflict-free multi-agent code editing, scope leasing, symbol CAS, and Tailscale OAuth 2.1";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
