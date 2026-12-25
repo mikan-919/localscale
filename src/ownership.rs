@@ -1294,9 +1294,10 @@ mod tests {
         assert!(!sanitized.chars().any(char::is_control));
 
         // Ensure defensive sanitization in format_active_leases_section even for raw dirty Lease
-        let root =
+        let raw_root =
             std::env::temp_dir().join(format!("localscale_ownership_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&root);
+        fs::create_dir_all(&raw_root).expect("create temp dir");
+        let root = fs::canonicalize(&raw_root).expect("canonicalize temp dir");
         let cfg = test_config(root.clone());
         let now = now_unix();
         {
