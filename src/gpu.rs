@@ -1636,6 +1636,7 @@ mod tests {
             };
             f(&mut conn).unwrap();
         }
+        let _ = server.shutdown(std::net::Shutdown::Write);
         drop(server);
         let mut out = Vec::new();
         client.read_to_end(&mut out).unwrap();

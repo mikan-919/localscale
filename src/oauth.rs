@@ -1763,6 +1763,7 @@ mod tests {
             };
             f(&mut conn).unwrap();
         }
+        let _ = srv.shutdown(std::net::Shutdown::Write);
         drop(srv);
         let mut out = String::new();
         client.read_to_string(&mut out).unwrap();

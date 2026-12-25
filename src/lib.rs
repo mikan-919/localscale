@@ -462,6 +462,7 @@ fn handle_connection(mut write_stream: TcpStream, state: &AppState) -> io::Resul
         };
         handle_single_request(&mut conn, peer_addr, &req, state)?;
         if !conn.keep_alive {
+            let _ = write_stream.shutdown(std::net::Shutdown::Write);
             return Ok(());
         }
     }
@@ -1978,6 +1979,7 @@ mod tests {
         );
         client.write_all(pipelined.as_bytes()).unwrap();
         client.flush().unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
 
         let mut raw_resp = String::new();
         client.read_to_string(&mut raw_resp).unwrap();
@@ -5466,6 +5468,7 @@ export const formatTag = (name: string): string => {
                 };
                 super::handle_single_request(&mut conn, loopback, req, &state).unwrap();
             }
+            let _ = srv.shutdown(std::net::Shutdown::Write);
             drop(srv);
             let mut out = String::new();
             client.read_to_string(&mut out).unwrap();
