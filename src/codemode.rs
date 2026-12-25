@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -16,6 +16,14 @@ const MAX_STRING_BYTES: usize = 1_048_576;
 const MAX_CALL_DEPTH: usize = 32;
 const MAX_OUTPUT_BYTES: usize = 65_536;
 const CANCEL_CHECK_INTERVAL: usize = 256;
+const MAX_SERIALIZE_DEPTH: usize = 64;
+const MAX_SERIALIZE_NODES: usize = 50_000;
+const MAX_SERIALIZE_STR_BYTES: usize = MAX_OUTPUT_BYTES * 2;
+const MAX_ARRAY_LEN: usize = 65_536;
+const MAX_OBJECT_KEYS: usize = 16_384;
+const MAX_VM_ALLOC_ELEMS: usize = 200_000;
+const MAX_PARSE_DEPTH: usize = 128;
+const MAX_EVAL_DEPTH: usize = 128;
 
 fn jstr_prop(desc: &str) -> JsonValue {
     JsonValue::object(vec![
@@ -443,7 +451,7 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == b'`' {
-            let (p, n) = lex_tmpl(src, i)?;
+            let (p, n) = lex_tmpl(src, i, 0)?;
             i = n;
             toks.push(Tok::Template(p));
             continue;
@@ -581,7 +589,12 @@ fn lex_str(src: &str, start: usize, quote: u8) -> Result<(String, usize), String
     Err("unterminated string literal".into())
 }
 
-fn lex_tmpl(src: &str, start: usize) -> Result<(Vec<TmplPart>, usize), String> {
+fn lex_tmpl(src: &str, start: usize, tmpl_depth: usize) -> Result<(Vec<TmplPart>, usize), String> {
+    if tmpl_depth >= MAX_PARSE_DEPTH {
+        return Err(format!(
+            "maximum template nesting depth exceeded ({MAX_PARSE_DEPTH})"
+        ));
+    }
     let b = src.as_bytes();
     let (mut i, mut parts, mut lit) = (start + 1, Vec::new(), String::new());
     while i < b.len() {
@@ -614,7 +627,7 @@ fn lex_tmpl(src: &str, start: usize) -> Result<(Vec<TmplPart>, usize), String> {
                         i = lex_str(src, i, b[i])?.1;
                     }
                     b'`' => {
-                        i = lex_tmpl(src, i)?.1;
+                        i = lex_tmpl(src, i, tmpl_depth + 1)?.1;
                     }
                     _ => {
                         i += src[i..].chars().next().unwrap().len_utf8();
@@ -739,9 +752,25 @@ fn bin_prec(t: &Tok) -> Option<(u8, BinOp)> {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            self.depth -= 1;
+            return Err(format!(
+                "maximum parse nesting depth exceeded ({MAX_PARSE_DEPTH})"
+            ));
+        }
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> &Tok {
         self.toks.get(self.pos).unwrap_or(&Tok::Eof)
     }
@@ -814,16 +843,18 @@ impl Parser {
         Ok(out)
     }
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
-        self.expect(&Tok::LBrace)?;
-        let mut out = Vec::new();
-        while !matches!(self.peek(), Tok::RBrace | Tok::Eof) {
-            if self.eat(&Tok::Semi) {
-                continue;
+        self.with_depth(|p| {
+            p.expect(&Tok::LBrace)?;
+            let mut out = Vec::new();
+            while !matches!(p.peek(), Tok::RBrace | Tok::Eof) {
+                if p.eat(&Tok::Semi) {
+                    continue;
+                }
+                out.push(p.parse_stmt()?);
             }
-            out.push(self.parse_stmt()?);
-        }
-        self.expect(&Tok::RBrace)?;
-        Ok(out)
+            p.expect(&Tok::RBrace)?;
+            Ok(out)
+        })
     }
     fn parse_params(&mut self) -> Result<Vec<String>, String> {
         self.expect(&Tok::LParen)?;
@@ -861,6 +892,9 @@ impl Parser {
         ))
     }
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.with_depth(Self::parse_stmt_inner)
+    }
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         let s = match self.peek().clone() {
             Tok::LBrace => return Ok(Stmt::Block(self.parse_block()?)),
             Tok::Const | Tok::Let | Tok::Var => {
@@ -992,7 +1026,7 @@ impl Parser {
         } else {
             return Ok(lhs);
         };
-        let rhs = self.parse_assign()?;
+        let rhs = self.with_depth(Self::parse_assign)?;
         Ok(Expr::Assign(Box::new(lhs), op.flatten(), Box::new(rhs)))
     }
     fn parse_ternary(&mut self) -> Result<Expr, String> {
@@ -1000,13 +1034,10 @@ impl Parser {
         if !self.eat(&Tok::Question) {
             return Ok(c);
         }
-        let t = self.parse_assign()?;
+        let t = self.with_depth(Self::parse_assign)?;
         self.expect(&Tok::Colon)?;
-        Ok(Expr::Ternary(
-            Box::new(c),
-            Box::new(t),
-            Box::new(self.parse_assign()?),
-        ))
+        let f = self.with_depth(Self::parse_assign)?;
+        Ok(Expr::Ternary(Box::new(c), Box::new(t), Box::new(f)))
     }
     fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
@@ -1015,7 +1046,7 @@ impl Parser {
                 break;
             }
             self.bump();
-            let rhs = self.parse_bin(prec + 1)?;
+            let rhs = self.with_depth(|p| p.parse_bin(prec + 1))?;
             lhs = Expr::Binary(op, Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
@@ -1024,23 +1055,35 @@ impl Parser {
         match self.peek() {
             Tok::Await => {
                 self.bump();
-                self.parse_unary()
+                self.with_depth(Self::parse_unary)
             }
             Tok::Bang => {
                 self.bump();
-                Ok(Expr::Unary(UnOp::Not, Box::new(self.parse_unary()?)))
+                Ok(Expr::Unary(
+                    UnOp::Not,
+                    Box::new(self.with_depth(Self::parse_unary)?),
+                ))
             }
             Tok::Minus => {
                 self.bump();
-                Ok(Expr::Unary(UnOp::Neg, Box::new(self.parse_unary()?)))
+                Ok(Expr::Unary(
+                    UnOp::Neg,
+                    Box::new(self.with_depth(Self::parse_unary)?),
+                ))
             }
             Tok::Plus => {
                 self.bump();
-                Ok(Expr::Unary(UnOp::Pos, Box::new(self.parse_unary()?)))
+                Ok(Expr::Unary(
+                    UnOp::Pos,
+                    Box::new(self.with_depth(Self::parse_unary)?),
+                ))
             }
             Tok::Typeof => {
                 self.bump();
-                Ok(Expr::Unary(UnOp::Typeof, Box::new(self.parse_unary()?)))
+                Ok(Expr::Unary(
+                    UnOp::Typeof,
+                    Box::new(self.with_depth(Self::parse_unary)?),
+                ))
             }
             Tok::PlusPlus => {
                 self.bump();
@@ -1060,27 +1103,27 @@ impl Parser {
                 e = Expr::Member(Box::new(e), self.expect_prop()?, false);
             } else if self.eat(&Tok::OptChain) {
                 e = if self.eat(&Tok::LBracket) {
-                    let idx = self.parse_expr()?;
+                    let idx = self.with_depth(Self::parse_expr)?;
                     self.expect(&Tok::RBracket)?;
                     Expr::Index(Box::new(e), Box::new(idx), true)
                 } else if matches!(self.peek(), Tok::LParen) {
                     self.bump();
                     Expr::Call(
                         Box::new(e),
-                        self.parse_list(&Tok::RParen, Self::parse_expr)?,
+                        self.with_depth(|p| p.parse_list(&Tok::RParen, Self::parse_expr))?,
                         true,
                     )
                 } else {
                     Expr::Member(Box::new(e), self.expect_prop()?, true)
                 };
             } else if self.eat(&Tok::LBracket) {
-                let idx = self.parse_expr()?;
+                let idx = self.with_depth(Self::parse_expr)?;
                 self.expect(&Tok::RBracket)?;
                 e = Expr::Index(Box::new(e), Box::new(idx), false);
             } else if self.eat(&Tok::LParen) {
                 e = Expr::Call(
                     Box::new(e),
-                    self.parse_list(&Tok::RParen, Self::parse_expr)?,
+                    self.with_depth(|p| p.parse_list(&Tok::RParen, Self::parse_expr))?,
                     false,
                 );
             } else if self.eat(&Tok::PlusPlus) {
@@ -1111,7 +1154,9 @@ impl Parser {
         if matches!(self.peek(), Tok::LBrace) {
             self.parse_block()
         } else {
-            Ok(vec![Stmt::Return(Some(self.parse_assign()?))])
+            Ok(vec![Stmt::Return(Some(
+                self.with_depth(Self::parse_assign)?,
+            ))])
         }
     }
     fn parse_primary(&mut self) -> Result<Expr, String> {
@@ -1182,27 +1227,29 @@ impl Parser {
                     Ok(Expr::Fn(p, self.parse_arrow_body()?))
                 } else {
                     self.bump();
-                    let e = self.parse_expr()?;
+                    let e = self.with_depth(Self::parse_expr)?;
                     self.expect(&Tok::RParen)?;
                     Ok(e)
                 }
             }
             Tok::LBracket => {
                 self.bump();
-                Ok(Expr::Array(
-                    self.parse_list(&Tok::RBracket, Self::parse_expr)?,
-                ))
+                Ok(Expr::Array(self.with_depth(|p| {
+                    p.parse_list(&Tok::RBracket, Self::parse_expr)
+                })?))
             }
             Tok::LBrace => {
                 self.bump();
-                Ok(Expr::Object(self.parse_list(&Tok::RBrace, |p| {
-                    let k = p.expect_prop()?;
-                    let v = if p.eat(&Tok::Colon) {
-                        p.parse_expr()?
-                    } else {
-                        Expr::Ident(k.clone())
-                    };
-                    Ok((k, v))
+                Ok(Expr::Object(self.with_depth(|p| {
+                    p.parse_list(&Tok::RBrace, |p| {
+                        let k = p.expect_prop()?;
+                        let v = if p.eat(&Tok::Colon) {
+                            p.parse_expr()?
+                        } else {
+                            Expr::Ident(k.clone())
+                        };
+                        Ok((k, v))
+                    })
                 })?))
             }
             o => Err(format!("unexpected token {o:?}")),
@@ -1296,6 +1343,43 @@ enum Val {
     Ns(&'static str),
 }
 
+struct SerState {
+    ancestors: HashSet<usize>,
+    nodes: usize,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl SerState {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            ancestors: HashSet::new(),
+            nodes: 0,
+            bytes: 0,
+            max_bytes,
+        }
+    }
+    fn visit_node(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > MAX_SERIALIZE_NODES {
+            return Err(format!(
+                "serialization node limit exceeded ({MAX_SERIALIZE_NODES})"
+            ));
+        }
+        Ok(())
+    }
+    fn add_bytes(&mut self, n: usize) -> Result<(), String> {
+        self.bytes = self.bytes.saturating_add(n);
+        if self.bytes > self.max_bytes {
+            return Err(format!(
+                "serialization byte limit exceeded ({} bytes)",
+                self.max_bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Val {
     fn truthy(&self) -> bool {
         match self {
@@ -1329,8 +1413,16 @@ impl Val {
             _ => f64::NAN,
         }
     }
-    fn to_str(&self) -> String {
-        match self {
+    fn to_str_checked(&self) -> Result<String, String> {
+        if let Val::Str(s) = self {
+            return Ok(s.clone());
+        }
+        let mut state = SerState::new(MAX_SERIALIZE_STR_BYTES);
+        self.to_str_inner(0, &mut state)
+    }
+    fn to_str_inner(&self, depth: usize, state: &mut SerState) -> Result<String, String> {
+        state.visit_node()?;
+        let s = match self {
             Val::Null => "null".into(),
             Val::Undef => "undefined".into(),
             Val::Bool(b) => b.to_string(),
@@ -1341,16 +1433,38 @@ impl Val {
             Val::Num(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", *n as i64),
             Val::Num(n) => n.to_string(),
             Val::Str(s) => s.clone(),
-            Val::Arr(a) => a
-                .borrow()
-                .iter()
-                .map(Val::to_str)
-                .collect::<Vec<_>>()
-                .join(","),
+            Val::Arr(a) => {
+                if depth >= MAX_SERIALIZE_DEPTH {
+                    return Err(format!(
+                        "serialization depth limit exceeded ({MAX_SERIALIZE_DEPTH})"
+                    ));
+                }
+                let ptr = Rc::as_ptr(a) as usize;
+                if !state.ancestors.insert(ptr) {
+                    return Err("cyclic reference detected during serialization".into());
+                }
+                let res = (|| {
+                    let borrowed = a.borrow();
+                    let mut out = String::new();
+                    for (i, item) in borrowed.iter().enumerate() {
+                        if i > 0 {
+                            state.add_bytes(1)?;
+                            out.push(',');
+                        }
+                        let part = item.to_str_inner(depth + 1, state)?;
+                        out.push_str(&part);
+                    }
+                    Ok(out)
+                })();
+                state.ancestors.remove(&ptr);
+                return res;
+            }
             Val::Obj(_) => "[object Object]".into(),
             Val::Fn(_) | Val::Native(_) => "[Function]".into(),
             Val::Ns(n) => format!("[object {n}]"),
-        }
+        };
+        state.add_bytes(s.len())?;
+        Ok(s)
     }
     fn type_of(&self) -> &'static str {
         match self {
@@ -1384,43 +1498,131 @@ impl Val {
                 _ => false,
             }
     }
-    fn to_json(&self) -> JsonValue {
+    fn to_json_checked(&self) -> Result<JsonValue, String> {
+        self.to_json_with_budget(MAX_SERIALIZE_STR_BYTES)
+    }
+    fn to_json_with_budget(&self, max_bytes: usize) -> Result<JsonValue, String> {
+        let mut state = SerState::new(max_bytes);
+        self.to_json_inner(0, &mut state)
+    }
+    fn to_json_inner(&self, depth: usize, state: &mut SerState) -> Result<JsonValue, String> {
+        state.visit_node()?;
         match self {
-            Val::Null | Val::Undef | Val::Fn(_) | Val::Native(_) | Val::Ns(_) => JsonValue::Null,
-            Val::Bool(b) => JsonValue::Bool(*b),
+            Val::Null | Val::Undef | Val::Fn(_) | Val::Native(_) | Val::Ns(_) => {
+                state.add_bytes(4)?;
+                Ok(JsonValue::Null)
+            }
+            Val::Bool(b) => {
+                state.add_bytes(if *b { 4 } else { 5 })?;
+                Ok(JsonValue::Bool(*b))
+            }
             Val::Num(n) if n.is_finite() => {
-                if n.fract() == 0.0 && n.abs() < 1e15 {
+                let jv = if n.fract() == 0.0 && n.abs() < 1e15 {
                     JsonValue::int(*n as i64)
                 } else {
                     JsonValue::Number(n.to_string())
+                };
+                if let JsonValue::Number(ref s) = jv {
+                    state.add_bytes(s.len())?;
                 }
+                Ok(jv)
             }
-            Val::Num(_) => JsonValue::Null,
-            Val::Str(s) => JsonValue::String(s.clone()),
-            Val::Arr(a) => JsonValue::Array(a.borrow().iter().map(Val::to_json).collect()),
-            Val::Obj(o) => JsonValue::Object(
-                o.borrow()
-                    .iter()
-                    .filter(|(_, v)| !matches!(v, Val::Undef | Val::Fn(_) | Val::Native(_)))
-                    .map(|(k, v)| (k.clone(), v.to_json()))
-                    .collect(),
-            ),
+            Val::Num(_) => {
+                state.add_bytes(4)?;
+                Ok(JsonValue::Null)
+            }
+            Val::Str(s) => {
+                state.add_bytes(s.len().saturating_add(2))?;
+                Ok(JsonValue::String(s.clone()))
+            }
+            Val::Arr(a) => {
+                if depth >= MAX_SERIALIZE_DEPTH {
+                    return Err(format!(
+                        "serialization depth limit exceeded ({MAX_SERIALIZE_DEPTH})"
+                    ));
+                }
+                let ptr = Rc::as_ptr(a) as usize;
+                if !state.ancestors.insert(ptr) {
+                    return Err("cyclic reference detected during serialization".into());
+                }
+                let res = (|| {
+                    let borrowed = a.borrow();
+                    let mut out = Vec::with_capacity(borrowed.len());
+                    state.add_bytes(2)?;
+                    for item in borrowed.iter() {
+                        out.push(item.to_json_inner(depth + 1, state)?);
+                    }
+                    Ok(JsonValue::Array(out))
+                })();
+                state.ancestors.remove(&ptr);
+                res
+            }
+            Val::Obj(o) => {
+                if depth >= MAX_SERIALIZE_DEPTH {
+                    return Err(format!(
+                        "serialization depth limit exceeded ({MAX_SERIALIZE_DEPTH})"
+                    ));
+                }
+                let ptr = Rc::as_ptr(o) as usize;
+                if !state.ancestors.insert(ptr) {
+                    return Err("cyclic reference detected during serialization".into());
+                }
+                let res = (|| {
+                    let borrowed = o.borrow();
+                    let mut out = HashMap::with_capacity(borrowed.len());
+                    state.add_bytes(2)?;
+                    for (k, v) in borrowed.iter() {
+                        if matches!(v, Val::Undef | Val::Fn(_) | Val::Native(_)) {
+                            continue;
+                        }
+                        state.add_bytes(k.len().saturating_add(3))?;
+                        out.insert(k.clone(), v.to_json_inner(depth + 1, state)?);
+                    }
+                    Ok(JsonValue::Object(out))
+                })();
+                state.ancestors.remove(&ptr);
+                res
+            }
         }
     }
-    fn from_json(j: &JsonValue) -> Val {
+    fn from_json_checked(j: &JsonValue, alloc_elems: &mut usize) -> Result<Val, String> {
         match j {
-            JsonValue::Null => Val::Null,
-            JsonValue::Bool(b) => Val::Bool(*b),
-            JsonValue::Number(s) => Val::Num(s.parse().unwrap_or(f64::NAN)),
-            JsonValue::String(s) => Val::Str(s.clone()),
-            JsonValue::Array(a) => Val::Arr(Rc::new(RefCell::new(
-                a.iter().map(Val::from_json).collect(),
-            ))),
-            JsonValue::Object(o) => Val::Obj(Rc::new(RefCell::new(
-                o.iter()
-                    .map(|(k, v)| (k.clone(), Val::from_json(v)))
-                    .collect(),
-            ))),
+            JsonValue::Null => Ok(Val::Null),
+            JsonValue::Bool(b) => Ok(Val::Bool(*b)),
+            JsonValue::Number(s) => Ok(Val::Num(s.parse().unwrap_or(f64::NAN))),
+            JsonValue::String(s) => Ok(Val::Str(s.clone())),
+            JsonValue::Array(a) => {
+                if a.len() > MAX_ARRAY_LEN {
+                    return Err(format!("array length limit exceeded ({MAX_ARRAY_LEN})"));
+                }
+                *alloc_elems = alloc_elems.saturating_add(a.len());
+                if *alloc_elems > MAX_VM_ALLOC_ELEMS {
+                    return Err(format!(
+                        "Code Mode allocation limit exceeded ({MAX_VM_ALLOC_ELEMS} elements)"
+                    ));
+                }
+                let mut out = Vec::with_capacity(a.len());
+                for item in a {
+                    out.push(Val::from_json_checked(item, alloc_elems)?);
+                }
+                Ok(Val::Arr(Rc::new(RefCell::new(out))))
+            }
+            JsonValue::Object(o) => {
+                if o.len() > MAX_OBJECT_KEYS {
+                    return Err(format!("object key limit exceeded ({MAX_OBJECT_KEYS})"));
+                }
+                *alloc_elems = alloc_elems.saturating_add(o.len());
+                if *alloc_elems > MAX_VM_ALLOC_ELEMS {
+                    return Err(format!(
+                        "Code Mode allocation limit exceeded ({MAX_VM_ALLOC_ELEMS} elements)"
+                    ));
+                }
+                let mut out = HashMap::with_capacity(o.len());
+                for (k, v) in o {
+                    out.insert(k.clone(), Val::from_json_checked(v, alloc_elems)?);
+                }
+                Ok(Val::Obj(Rc::new(RefCell::new(out))))
+            }
         }
     }
 }
@@ -1441,10 +1643,27 @@ struct Vm<'a, 'b> {
     gas: usize,
     tool_calls: usize,
     depth: usize,
+    eval_depth: usize,
+    total_alloc_elems: usize,
     logs: Vec<String>,
 }
 
+fn ser_fatal(e: String) -> Flow {
+    Flow::Fatal(ToolError::Message(format!(
+        "Code Mode serialization error: {e}"
+    )))
+}
+
 impl<'a, 'b> Vm<'a, 'b> {
+    fn reserve_elems(&mut self, count: usize) -> Result<(), Flow> {
+        self.total_alloc_elems = self.total_alloc_elems.saturating_add(count);
+        if self.total_alloc_elems > MAX_VM_ALLOC_ELEMS {
+            return Err(Flow::Fatal(ToolError::Message(format!(
+                "Code Mode allocation limit exceeded ({MAX_VM_ALLOC_ELEMS} elements)"
+            ))));
+        }
+        Ok(())
+    }
     fn tick(&mut self) -> Result<(), Flow> {
         self.gas += 1;
         if self.gas.is_multiple_of(CANCEL_CHECK_INTERVAL) && self.ctx.is_cancelled() {
@@ -1496,6 +1715,17 @@ impl<'a, 'b> Vm<'a, 'b> {
         if let Err(f) = self.tick() {
             return f;
         }
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Flow::Fatal(ToolError::Message(format!(
+                "Code Mode max evaluation depth exceeded ({MAX_EVAL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let res = self.exec_stmt_inner(stmt, scope);
+        self.eval_depth -= 1;
+        res
+    }
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, scope: &Scope) -> Flow {
         match stmt {
             Stmt::Block(ss) => self.exec_block(ss, &EnvFrame::new(Some(Rc::clone(scope)))),
             Stmt::Decl(pat, init) => match self.eval(init, scope) {
@@ -1628,6 +1858,17 @@ impl<'a, 'b> Vm<'a, 'b> {
         if let Err(f) = self.tick() {
             return f;
         }
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Flow::Fatal(ToolError::Message(format!(
+                "Code Mode max evaluation depth exceeded ({MAX_EVAL_DEPTH})"
+            )));
+        }
+        self.eval_depth += 1;
+        let res = self.eval_inner(expr, scope);
+        self.eval_depth -= 1;
+        res
+    }
+    fn eval_inner(&mut self, expr: &Expr, scope: &Scope) -> Flow {
         match expr {
             Expr::Null => Flow::Next(Val::Null),
             Expr::Undef => Flow::Next(Val::Undef),
@@ -1645,12 +1886,21 @@ impl<'a, 'b> Vm<'a, 'b> {
                                 Ok(t) => t,
                                 Err(e) => return Flow::Throw(Val::Str(e)),
                             };
-                            let e = match (Parser { toks, pos: 0 }).parse_expr() {
+                            let e = match (Parser {
+                                toks,
+                                pos: 0,
+                                depth: 0,
+                            })
+                            .parse_expr()
+                            {
                                 Ok(e) => e,
                                 Err(e) => return Flow::Throw(Val::Str(e)),
                             };
                             match self.eval(&e, scope) {
-                                Flow::Next(v) => out.push_str(&v.to_str()),
+                                Flow::Next(v) => match v.to_str_checked() {
+                                    Ok(s) => out.push_str(&s),
+                                    Err(e) => return ser_fatal(e),
+                                },
                                 other => return other,
                             }
                         }
@@ -1664,6 +1914,14 @@ impl<'a, 'b> Vm<'a, 'b> {
                 Flow::Next(Val::Str(out))
             }
             Expr::Array(items) => {
+                if items.len() > MAX_ARRAY_LEN {
+                    return Flow::Fatal(ToolError::Message(format!(
+                        "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                    )));
+                }
+                if let Err(f) = self.reserve_elems(items.len()) {
+                    return f;
+                }
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
                     match self.eval(it, scope) {
@@ -1674,6 +1932,14 @@ impl<'a, 'b> Vm<'a, 'b> {
                 Flow::Next(Val::Arr(Rc::new(RefCell::new(out))))
             }
             Expr::Object(entries) => {
+                if entries.len() > MAX_OBJECT_KEYS {
+                    return Flow::Fatal(ToolError::Message(format!(
+                        "Code Mode object key limit exceeded ({MAX_OBJECT_KEYS})"
+                    )));
+                }
+                if let Err(f) = self.reserve_elems(entries.len()) {
+                    return f;
+                }
                 let mut out = HashMap::with_capacity(entries.len());
                 for (k, v) in entries {
                     match self.eval(v, scope) {
@@ -1781,16 +2047,26 @@ impl<'a, 'b> Vm<'a, 'b> {
                 Flow::Next(match ov {
                     Val::Arr(a) => {
                         let k = iv.to_num();
-                        if k >= 0.0 && k.fract() == 0.0 {
+                        if k.is_finite() && k >= 0.0 && k.fract() == 0.0 && k < usize::MAX as f64 {
                             a.borrow().get(k as usize).cloned().unwrap_or(Val::Undef)
                         } else {
-                            get_prop(&Val::Arr(a), &iv.to_str())
+                            let key = match iv.to_str_checked() {
+                                Ok(s) => s,
+                                Err(e) => return ser_fatal(e),
+                            };
+                            get_prop(&Val::Arr(a), &key)
                         }
                     }
-                    Val::Obj(o) => o.borrow().get(&iv.to_str()).cloned().unwrap_or(Val::Undef),
+                    Val::Obj(o) => {
+                        let key = match iv.to_str_checked() {
+                            Ok(s) => s,
+                            Err(e) => return ser_fatal(e),
+                        };
+                        o.borrow().get(&key).cloned().unwrap_or(Val::Undef)
+                    }
                     Val::Str(s) => {
                         let k = iv.to_num();
-                        if k >= 0.0 && k.fract() == 0.0 {
+                        if k.is_finite() && k >= 0.0 && k.fract() == 0.0 && k < usize::MAX as f64 {
                             s.chars()
                                 .nth(k as usize)
                                 .map(|c| Val::Str(c.to_string()))
@@ -1864,6 +2140,17 @@ impl<'a, 'b> Vm<'a, 'b> {
             }
             Expr::Member(obj, p, _) => match self.eval(obj, scope) {
                 Flow::Next(Val::Obj(o)) => {
+                    let exists = o.borrow().contains_key(p);
+                    if !exists {
+                        if o.borrow().len() >= MAX_OBJECT_KEYS {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode object key limit exceeded ({MAX_OBJECT_KEYS})"
+                            )));
+                        }
+                        if let Err(f) = self.reserve_elems(1) {
+                            return f;
+                        }
+                    }
                     let cur = o.borrow().get(p).cloned().unwrap_or(Val::Undef);
                     let nv = match comb(cur, rhs) {
                         Ok(v) => v,
@@ -1888,7 +2175,21 @@ impl<'a, 'b> Vm<'a, 'b> {
                 };
                 match ov {
                     Val::Obj(o) => {
-                        let k = iv.to_str();
+                        let k = match iv.to_str_checked() {
+                            Ok(s) => s,
+                            Err(e) => return ser_fatal(e),
+                        };
+                        let exists = o.borrow().contains_key(&k);
+                        if !exists {
+                            if o.borrow().len() >= MAX_OBJECT_KEYS {
+                                return Flow::Fatal(ToolError::Message(format!(
+                                    "Code Mode object key limit exceeded ({MAX_OBJECT_KEYS})"
+                                )));
+                            }
+                            if let Err(f) = self.reserve_elems(1) {
+                                return f;
+                            }
+                        }
                         let cur = o.borrow().get(&k).cloned().unwrap_or(Val::Undef);
                         let nv = match comb(cur, rhs) {
                             Ok(v) => v,
@@ -1898,12 +2199,30 @@ impl<'a, 'b> Vm<'a, 'b> {
                         Flow::Next(nv)
                     }
                     Val::Arr(a) => {
-                        let k = iv.to_num() as usize;
-                        let mut b = a.borrow_mut();
-                        let nv = match comb(b.get(k).cloned().unwrap_or(Val::Undef), rhs) {
+                        let k_num = iv.to_num();
+                        if !k_num.is_finite()
+                            || k_num < 0.0
+                            || k_num.fract() != 0.0
+                            || k_num >= MAX_ARRAY_LEN as f64
+                        {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode array index out of bounds or invalid (max {MAX_ARRAY_LEN})"
+                            )));
+                        }
+                        let k = k_num as usize;
+                        let cur_len = a.borrow().len();
+                        if k >= cur_len {
+                            let grow = (k + 1) - cur_len;
+                            if let Err(f) = self.reserve_elems(grow) {
+                                return f;
+                            }
+                        }
+                        let cur = a.borrow().get(k).cloned().unwrap_or(Val::Undef);
+                        let nv = match comb(cur, rhs) {
                             Ok(v) => v,
                             Err(f) => return f,
                         };
+                        let mut b = a.borrow_mut();
                         if k >= b.len() {
                             b.resize(k + 1, Val::Undef);
                         }
@@ -1927,7 +2246,10 @@ impl<'a, 'b> Vm<'a, 'b> {
             ))));
         }
         let jargs = match arg {
-            Some(Val::Obj(_)) => arg.unwrap().to_json(),
+            Some(Val::Obj(_)) => match arg.unwrap().to_json_with_budget(MAX_STRING_BYTES) {
+                Ok(j) => j,
+                Err(e) => return Err(ser_fatal(e)),
+            },
             Some(Val::Undef) | Some(Val::Null) | None => JsonValue::Object(HashMap::new()),
             Some(_) => {
                 return Err(Flow::Throw(Val::Str(
@@ -1976,17 +2298,34 @@ impl<'a, 'b> Vm<'a, 'b> {
                 Err(f) => f,
             },
             Native::ToolCallJson => {
-                match self.invoke_tool(&a0.map(Val::to_str).unwrap_or_default(), args.get(1)) {
+                let tool_name = match a0 {
+                    Some(v) => match v.to_str_checked() {
+                        Ok(s) => s,
+                        Err(e) => return ser_fatal(e),
+                    },
+                    None => String::new(),
+                };
+                match self.invoke_tool(&tool_name, args.get(1)) {
                     Ok(s) => match JsonValue::parse(&s) {
-                        Ok(j) => Flow::Next(Val::from_json(&j)),
+                        Ok(j) => match Val::from_json_checked(&j, &mut self.total_alloc_elems) {
+                            Ok(v) => Flow::Next(v),
+                            Err(e) => Flow::Fatal(ToolError::Message(e)),
+                        },
                         Err(e) => Flow::Throw(Val::Str(format!("JSON parse failed: {e}"))),
                     },
                     Err(f) => f,
                 }
             }
             Native::ToolTryCall => {
+                let tool_name = match a0 {
+                    Some(v) => match v.to_str_checked() {
+                        Ok(s) => s,
+                        Err(e) => return ser_fatal(e),
+                    },
+                    None => String::new(),
+                };
                 let mut m = HashMap::new();
-                match self.invoke_tool(&a0.map(Val::to_str).unwrap_or_default(), args.get(1)) {
+                match self.invoke_tool(&tool_name, args.get(1)) {
                     Ok(s) => {
                         m.insert("ok".into(), Val::Bool(true));
                         m.insert("output".into(), Val::Str(s));
@@ -1999,43 +2338,111 @@ impl<'a, 'b> Vm<'a, 'b> {
                 }
                 Flow::Next(Val::Obj(Rc::new(RefCell::new(m))))
             }
-            Native::JsonParse => match JsonValue::parse(&a0.map(Val::to_str).unwrap_or_default()) {
-                Ok(j) => Flow::Next(Val::from_json(&j)),
-                Err(e) => Flow::Throw(Val::Str(format!("JSON.parse error: {e}"))),
+            Native::JsonParse => {
+                let raw = match a0 {
+                    Some(v) => match v.to_str_checked() {
+                        Ok(s) => s,
+                        Err(e) => return ser_fatal(e),
+                    },
+                    None => String::new(),
+                };
+                match JsonValue::parse(&raw) {
+                    Ok(j) => match Val::from_json_checked(&j, &mut self.total_alloc_elems) {
+                        Ok(v) => Flow::Next(v),
+                        Err(e) => Flow::Fatal(ToolError::Message(e)),
+                    },
+                    Err(e) => Flow::Throw(Val::Str(format!("JSON.parse error: {e}"))),
+                }
+            }
+            Native::JsonStringify => match a0 {
+                Some(v) => match v.to_json_checked() {
+                    Ok(j) => Flow::Next(Val::Str(j.to_json_string())),
+                    Err(e) => ser_fatal(e),
+                },
+                None => Flow::Next(Val::Str("undefined".into())),
             },
-            Native::JsonStringify => Flow::Next(Val::Str(
-                a0.map(|v| v.to_json().to_json_string())
-                    .unwrap_or_else(|| "undefined".into()),
-            )),
             Native::ConsoleLog => {
+                let mut parts = Vec::with_capacity(args.len());
+                for a in args {
+                    match a.to_str_checked() {
+                        Ok(s) => parts.push(s),
+                        Err(e) => return ser_fatal(e),
+                    }
+                }
                 if self.logs.len() < 256 {
-                    self.logs.push(cap_utf8(
-                        args.iter().map(Val::to_str).collect::<Vec<_>>().join(" "),
-                        2048,
-                    ));
+                    self.logs.push(cap_utf8(parts.join(" "), 2048));
                 }
                 Flow::Next(Val::Undef)
             }
-            Native::ObjKeys => Flow::Next(Val::Arr(Rc::new(RefCell::new(match a0 {
-                Some(Val::Obj(o)) => o.borrow().keys().map(|k| Val::Str(k.clone())).collect(),
-                _ => vec![],
-            })))),
-            Native::ObjValues => Flow::Next(Val::Arr(Rc::new(RefCell::new(match a0 {
-                Some(Val::Obj(o)) => o.borrow().values().cloned().collect(),
-                _ => vec![],
-            })))),
-            Native::ObjEntries => Flow::Next(Val::Arr(Rc::new(RefCell::new(match a0 {
-                Some(Val::Obj(o)) => o
-                    .borrow()
-                    .iter()
-                    .map(|(k, v)| {
-                        Val::Arr(Rc::new(RefCell::new(vec![Val::Str(k.clone()), v.clone()])))
-                    })
-                    .collect(),
-                _ => vec![],
-            })))),
+            Native::ObjKeys => {
+                let items = match a0 {
+                    Some(Val::Obj(o)) => {
+                        let b = o.borrow();
+                        if b.len() > MAX_ARRAY_LEN {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                            )));
+                        }
+                        if let Err(f) = self.reserve_elems(b.len()) {
+                            return f;
+                        }
+                        b.keys().map(|k| Val::Str(k.clone())).collect()
+                    }
+                    _ => vec![],
+                };
+                Flow::Next(Val::Arr(Rc::new(RefCell::new(items))))
+            }
+            Native::ObjValues => {
+                let items = match a0 {
+                    Some(Val::Obj(o)) => {
+                        let b = o.borrow();
+                        if b.len() > MAX_ARRAY_LEN {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                            )));
+                        }
+                        if let Err(f) = self.reserve_elems(b.len()) {
+                            return f;
+                        }
+                        b.values().cloned().collect()
+                    }
+                    _ => vec![],
+                };
+                Flow::Next(Val::Arr(Rc::new(RefCell::new(items))))
+            }
+            Native::ObjEntries => {
+                let items = match a0 {
+                    Some(Val::Obj(o)) => {
+                        let b = o.borrow();
+                        if b.len() > MAX_ARRAY_LEN {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                            )));
+                        }
+                        if let Err(f) = self.reserve_elems(b.len().saturating_mul(3)) {
+                            return f;
+                        }
+                        b.iter()
+                            .map(|(k, v)| {
+                                Val::Arr(Rc::new(RefCell::new(vec![
+                                    Val::Str(k.clone()),
+                                    v.clone(),
+                                ])))
+                            })
+                            .collect()
+                    }
+                    _ => vec![],
+                };
+                Flow::Next(Val::Arr(Rc::new(RefCell::new(items))))
+            }
             Native::ArrIsArray => Flow::Next(Val::Bool(matches!(a0, Some(Val::Arr(_))))),
-            Native::CastStr => Flow::Next(Val::Str(a0.map(Val::to_str).unwrap_or_default())),
+            Native::CastStr => match a0 {
+                Some(v) => match v.to_str_checked() {
+                    Ok(s) => Flow::Next(Val::Str(s)),
+                    Err(e) => ser_fatal(e),
+                },
+                None => Flow::Next(Val::Str(String::new())),
+            },
             Native::CastNum => Flow::Next(Val::Num(a0.map(Val::to_num).unwrap_or(0.0))),
             Native::CastBool => Flow::Next(Val::Bool(a0.map(Val::truthy).unwrap_or(false))),
             Native::ParseInt => {
@@ -2044,8 +2451,15 @@ impl<'a, 'b> Vm<'a, 'b> {
                     .map(|v| v.to_num() as u32)
                     .filter(|&r| (2..=36).contains(&r))
                     .unwrap_or(10);
+                let s = match a0 {
+                    Some(v) => match v.to_str_checked() {
+                        Ok(s) => s,
+                        Err(e) => return ser_fatal(e),
+                    },
+                    None => String::new(),
+                };
                 Flow::Next(Val::Num(
-                    i64::from_str_radix(a0.map(Val::to_str).unwrap_or_default().trim(), r)
+                    i64::from_str_radix(s.trim(), r)
                         .map(|x| x as f64)
                         .unwrap_or(f64::NAN),
                 ))
@@ -2067,7 +2481,7 @@ impl<'a, 'b> Vm<'a, 'b> {
             Native::MathAbs => {
                 Flow::Next(Val::Num(a0.map(|v| v.to_num().abs()).unwrap_or(f64::NAN)))
             }
-            Native::StrMethod(s, m) => eval_str_method(s, m, args),
+            Native::StrMethod(s, m) => self.eval_str_method(s, m, args),
             Native::ArrMethod(arr, m) => self.eval_arr_method(arr, m, args),
         }
     }
@@ -2075,18 +2489,48 @@ impl<'a, 'b> Vm<'a, 'b> {
         let a0 = args.first();
         match m {
             "push" => {
+                let cur_len = arr.borrow().len();
+                let new_len = cur_len.saturating_add(args.len());
+                if new_len > MAX_ARRAY_LEN {
+                    return Flow::Fatal(ToolError::Message(format!(
+                        "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                    )));
+                }
+                if let Err(f) = self.reserve_elems(args.len()) {
+                    return f;
+                }
                 let mut b = arr.borrow_mut();
                 b.extend(args.iter().cloned());
                 Flow::Next(Val::Num(b.len() as f64))
             }
             "pop" => Flow::Next(arr.borrow_mut().pop().unwrap_or(Val::Undef)),
-            "join" => Flow::Next(Val::Str(
-                arr.borrow()
-                    .iter()
-                    .map(Val::to_str)
-                    .collect::<Vec<_>>()
-                    .join(&a0.map(Val::to_str).unwrap_or_else(|| ",".into())),
-            )),
+            "join" => {
+                let sep = match a0 {
+                    Some(v) => match v.to_str_checked() {
+                        Ok(s) => s,
+                        Err(e) => return ser_fatal(e),
+                    },
+                    None => ",".into(),
+                };
+                let mut state = SerState::new(MAX_SERIALIZE_STR_BYTES);
+                state.ancestors.insert(Rc::as_ptr(arr) as usize);
+                let borrowed = arr.borrow();
+                let mut out = String::new();
+                for (i, item) in borrowed.iter().enumerate() {
+                    if i > 0 {
+                        if let Err(e) = state.add_bytes(sep.len()) {
+                            return ser_fatal(e);
+                        }
+                        out.push_str(&sep);
+                    }
+                    let part = match item.to_str_inner(1, &mut state) {
+                        Ok(s) => s,
+                        Err(e) => return ser_fatal(e),
+                    };
+                    out.push_str(&part);
+                }
+                Flow::Next(Val::Str(out))
+            }
             "includes" => Flow::Next(Val::Bool(
                 a0.is_some_and(|t| arr.borrow().iter().any(|x| x.strict_eq(t))),
             )),
@@ -2098,9 +2542,35 @@ impl<'a, 'b> Vm<'a, 'b> {
             "slice" => {
                 let b = arr.borrow();
                 let (s, e) = norm_slice(b.len(), a0, args.get(1));
+                let slice_len = e.saturating_sub(s);
+                if slice_len > MAX_ARRAY_LEN {
+                    return Flow::Fatal(ToolError::Message(format!(
+                        "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                    )));
+                }
+                if let Err(f) = self.reserve_elems(slice_len) {
+                    return f;
+                }
                 Flow::Next(Val::Arr(Rc::new(RefCell::new(b[s..e].to_vec()))))
             }
             "concat" => {
+                let base_len = arr.borrow().len();
+                let mut total = base_len;
+                for a in args {
+                    let add = match a {
+                        Val::Arr(x) => x.borrow().len(),
+                        _ => 1,
+                    };
+                    total = total.saturating_add(add);
+                    if total > MAX_ARRAY_LEN {
+                        return Flow::Fatal(ToolError::Message(format!(
+                            "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                        )));
+                    }
+                }
+                if let Err(f) = self.reserve_elems(total) {
+                    return f;
+                }
                 let mut out = arr.borrow().clone();
                 for a in args {
                     match a {
@@ -2111,7 +2581,23 @@ impl<'a, 'b> Vm<'a, 'b> {
                 Flow::Next(Val::Arr(Rc::new(RefCell::new(out))))
             }
             "flat" => {
-                let mut out = Vec::new();
+                let mut total = 0usize;
+                for x in arr.borrow().iter() {
+                    let add = match x {
+                        Val::Arr(i) => i.borrow().len(),
+                        _ => 1,
+                    };
+                    total = total.saturating_add(add);
+                    if total > MAX_ARRAY_LEN {
+                        return Flow::Fatal(ToolError::Message(format!(
+                            "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                        )));
+                    }
+                }
+                if let Err(f) = self.reserve_elems(total) {
+                    return f;
+                }
+                let mut out = Vec::with_capacity(total);
                 for x in arr.borrow().iter() {
                     match x {
                         Val::Arr(i) => out.extend(i.borrow().iter().cloned()),
@@ -2132,8 +2618,28 @@ impl<'a, 'b> Vm<'a, 'b> {
                         other => return other,
                     };
                     match m {
-                        "map" => out.push(res),
-                        "filter" if res.truthy() => out.push(item),
+                        "map" => {
+                            if out.len() >= MAX_ARRAY_LEN {
+                                return Flow::Fatal(ToolError::Message(format!(
+                                    "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                                )));
+                            }
+                            if let Err(f) = self.reserve_elems(1) {
+                                return f;
+                            }
+                            out.push(res);
+                        }
+                        "filter" if res.truthy() => {
+                            if out.len() >= MAX_ARRAY_LEN {
+                                return Flow::Fatal(ToolError::Message(format!(
+                                    "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                                )));
+                            }
+                            if let Err(f) = self.reserve_elems(1) {
+                                return f;
+                            }
+                            out.push(item);
+                        }
                         "find" if res.truthy() => return Flow::Next(item),
                         "some" if res.truthy() => return Flow::Next(Val::Bool(true)),
                         "every" if !res.truthy() => return Flow::Next(Val::Bool(false)),
@@ -2177,10 +2683,20 @@ impl<'a, 'b> Vm<'a, 'b> {
 
 fn add_vals(lv: &Val, rv: &Val) -> Flow {
     if matches!(lv, Val::Str(_)) || matches!(rv, Val::Str(_)) {
-        let s = format!("{}{}", lv.to_str(), rv.to_str());
-        if s.len() > MAX_STRING_BYTES {
+        let ls = match lv.to_str_checked() {
+            Ok(s) => s,
+            Err(e) => return ser_fatal(e),
+        };
+        let rs = match rv.to_str_checked() {
+            Ok(s) => s,
+            Err(e) => return ser_fatal(e),
+        };
+        if ls.len().saturating_add(rs.len()) > MAX_STRING_BYTES {
             return Flow::Fatal(ToolError::Message("string size limit exceeded".into()));
         }
+        let mut s = String::with_capacity(ls.len() + rs.len());
+        s.push_str(&ls);
+        s.push_str(&rs);
         Flow::Next(Val::Str(s))
     } else {
         Flow::Next(Val::Num(lv.to_num() + rv.to_num()))
@@ -2204,47 +2720,117 @@ fn norm_slice(len: usize, start: Option<&Val>, end: Option<&Val>) -> (usize, usi
     (s, end.map(conv).unwrap_or(len).max(s))
 }
 
-fn eval_str_method(s: &str, m: &str, args: &[Val]) -> Flow {
-    let a0 = args.first();
-    Flow::Next(match m {
-        "split" => {
-            let sep = a0.map(Val::to_str).unwrap_or_default();
-            let v = if sep.is_empty() {
-                s.chars().map(|c| Val::Str(c.to_string())).collect()
-            } else {
-                s.split(&sep).map(|p| Val::Str(p.to_string())).collect()
-            };
-            Val::Arr(Rc::new(RefCell::new(v)))
-        }
-        "trim" => Val::Str(s.trim().into()),
-        "trimStart" => Val::Str(s.trim_start().into()),
-        "trimEnd" => Val::Str(s.trim_end().into()),
-        "includes" => Val::Bool(s.contains(&a0.map(Val::to_str).unwrap_or_default())),
-        "startsWith" => Val::Bool(s.starts_with(&a0.map(Val::to_str).unwrap_or_default())),
-        "endsWith" => Val::Bool(s.ends_with(&a0.map(Val::to_str).unwrap_or_default())),
-        "indexOf" => Val::Num(
-            s.find(&a0.map(Val::to_str).unwrap_or_default())
-                .map(|b| s[..b].chars().count() as f64)
-                .unwrap_or(-1.0),
-        ),
-        "slice" | "substring" => {
-            let c: Vec<char> = s.chars().collect();
-            let (st, en) = norm_slice(c.len(), a0, args.get(1));
-            Val::Str(c[st..en].iter().collect())
-        }
-        "replace" => Val::Str(s.replacen(
-            &a0.map(Val::to_str).unwrap_or_default(),
-            &args.get(1).map(Val::to_str).unwrap_or_default(),
-            1,
-        )),
-        "replaceAll" => Val::Str(s.replace(
-            &a0.map(Val::to_str).unwrap_or_default(),
-            &args.get(1).map(Val::to_str).unwrap_or_default(),
-        )),
-        "toLowerCase" => Val::Str(s.to_lowercase()),
-        "toUpperCase" => Val::Str(s.to_uppercase()),
-        _ => Val::Undef,
-    })
+impl<'a, 'b> Vm<'a, 'b> {
+    fn eval_str_method(&mut self, s: &str, m: &str, args: &[Val]) -> Flow {
+        let a0 = args.first();
+        let opt_str = |v: Option<&Val>| -> Result<String, Flow> {
+            match v {
+                Some(x) => x.to_str_checked().map_err(ser_fatal),
+                None => Ok(String::new()),
+            }
+        };
+        Flow::Next(match m {
+            "split" => {
+                let sep = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                let mut v = Vec::new();
+                if sep.is_empty() {
+                    for c in s.chars() {
+                        if v.len() >= MAX_ARRAY_LEN {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                            )));
+                        }
+                        v.push(Val::Str(c.to_string()));
+                    }
+                } else {
+                    for p in s.split(&sep) {
+                        if v.len() >= MAX_ARRAY_LEN {
+                            return Flow::Fatal(ToolError::Message(format!(
+                                "Code Mode array length limit exceeded ({MAX_ARRAY_LEN})"
+                            )));
+                        }
+                        v.push(Val::Str(p.to_string()));
+                    }
+                }
+                if let Err(f) = self.reserve_elems(v.len()) {
+                    return f;
+                }
+                Val::Arr(Rc::new(RefCell::new(v)))
+            }
+            "trim" => Val::Str(s.trim().into()),
+            "trimStart" => Val::Str(s.trim_start().into()),
+            "trimEnd" => Val::Str(s.trim_end().into()),
+            "includes" => {
+                let needle = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                Val::Bool(s.contains(&needle))
+            }
+            "startsWith" => {
+                let needle = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                Val::Bool(s.starts_with(&needle))
+            }
+            "endsWith" => {
+                let needle = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                Val::Bool(s.ends_with(&needle))
+            }
+            "indexOf" => {
+                let needle = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                Val::Num(
+                    s.find(&needle)
+                        .map(|b| s[..b].chars().count() as f64)
+                        .unwrap_or(-1.0),
+                )
+            }
+            "slice" | "substring" => {
+                let c: Vec<char> = s.chars().collect();
+                let (st, en) = norm_slice(c.len(), a0, args.get(1));
+                Val::Str(c[st..en].iter().collect())
+            }
+            "replace" => {
+                let from = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                let to = match opt_str(args.get(1)) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                Val::Str(s.replacen(&from, &to, 1))
+            }
+            "replaceAll" => {
+                let from = match opt_str(a0) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                let to = match opt_str(args.get(1)) {
+                    Ok(v) => v,
+                    Err(f) => return f,
+                };
+                let replaced = s.replace(&from, &to);
+                if replaced.len() > MAX_STRING_BYTES {
+                    return Flow::Fatal(ToolError::Message("string size limit exceeded".into()));
+                }
+                Val::Str(replaced)
+            }
+            "toLowerCase" => Val::Str(s.to_lowercase()),
+            "toUpperCase" => Val::Str(s.to_uppercase()),
+            _ => Val::Undef,
+        })
+    }
 }
 
 fn cmp_lt(a: &Val, b: &Val) -> bool {
@@ -2348,9 +2934,13 @@ fn run_js_mode(
     ctx: &mut ExecContext<'_>,
 ) -> Result<String, ToolError> {
     let toks = lex(code).map_err(|e| ToolError::Message(format!("Code Mode syntax error: {e}")))?;
-    let stmts = (Parser { toks, pos: 0 })
-        .parse_program()
-        .map_err(|e| ToolError::Message(format!("Code Mode parse error: {e}")))?;
+    let stmts = (Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+    })
+    .parse_program()
+    .map_err(|e| ToolError::Message(format!("Code Mode parse error: {e}")))?;
     let globals = init_globals();
     let mut vm = Vm {
         config,
@@ -2359,15 +2949,17 @@ fn run_js_mode(
         gas: 0,
         tool_calls: 0,
         depth: 0,
+        eval_depth: 0,
+        total_alloc_elems: 0,
         logs: Vec::new(),
     };
     let ret = match vm.exec_block(&stmts, &globals) {
         Flow::Return(v) | Flow::Next(v) => v,
         Flow::Throw(e) => {
-            return Err(ToolError::Message(format!(
-                "Code Mode error: {}",
-                e.to_str()
-            )));
+            let msg = e
+                .to_str_checked()
+                .unwrap_or_else(|err| format!("<unserializable error: {err}>"));
+            return Err(ToolError::Message(format!("Code Mode error: {msg}")));
         }
         Flow::Fatal(e) => return Err(e),
         Flow::Break => {
@@ -2381,6 +2973,9 @@ fn run_js_mode(
             ));
         }
     };
+    let result_json = ret
+        .to_json_checked()
+        .map_err(|e| ToolError::Message(format!("Code Mode serialization error: {e}")))?;
     let out = JsonValue::object(vec![
         ("status", JsonValue::str("ok")),
         ("tool_calls", JsonValue::int(vm.tool_calls as i64)),
@@ -2389,8 +2984,157 @@ fn run_js_mode(
             "logs",
             JsonValue::Array(vm.logs.into_iter().map(JsonValue::String).collect()),
         ),
-        ("result", ret.to_json()),
+        ("result", result_json),
     ])
     .to_json_string();
     Ok(cap_utf8(out, MAX_OUTPUT_BYTES))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SecretSource, TailscaleMode, WorkspaceMount, finalize_mounts};
+    use crate::ownership::OwnershipRegistry;
+
+    fn eval_code(code: &str) -> Result<String, ToolError> {
+        let cwd = std::env::temp_dir();
+        let mount = WorkspaceMount::parse_spec(&cwd.to_string_lossy(), true).unwrap();
+        let (root, mounts) = finalize_mounts(vec![mount]).unwrap();
+        let cfg = Config {
+            bind: "127.0.0.1:0".to_string(),
+            root,
+            mounts,
+            public_url: None,
+            secret: "test-secret".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            kill_tasks_on_exit: true,
+            allow_ts_users: Vec::new(),
+            default_timeout_secs: 5,
+            max_timeout_secs: 10,
+            allow_exec: false,
+            allow_static_bearer: true,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+            instructions_file: None,
+            load_global_instructions: false,
+            require_lease: false,
+            ownership: Arc::new(OwnershipRegistry::new_in_memory()),
+        };
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+        let mut ctx = ExecContext::none();
+        tool_code_mode_ctx(
+            &JsonValue::object(vec![("code", JsonValue::str(code))]),
+            &cfg,
+            &tasks,
+            &mut ctx,
+        )
+    }
+
+    fn err_msg(res: Result<String, ToolError>) -> String {
+        match res {
+            Ok(v) => panic!("expected Err, got Ok({v})"),
+            Err(ToolError::Message(m)) => m,
+            Err(other) => panic!("expected ToolError::Message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cyclic_array_and_object_return_clean_error() {
+        let m1 = err_msg(eval_code("const a = []; a.push(a); return a;"));
+        assert!(m1.contains("cyclic"), "unexpected msg: {m1}");
+
+        let m2 = err_msg(eval_code("const o = {}; o.self = o; return o;"));
+        assert!(m2.contains("cyclic"), "unexpected msg: {m2}");
+
+        let m3 = err_msg(eval_code(
+            "const a = []; a.push(a); return JSON.stringify(a);",
+        ));
+        assert!(m3.contains("cyclic"), "unexpected msg: {m3}");
+
+        let m4 = err_msg(eval_code(
+            "const o = {}; o.self = o; return JSON.stringify(o);",
+        ));
+        assert!(m4.contains("cyclic"), "unexpected msg: {m4}");
+
+        let m5 = err_msg(eval_code(
+            "const a = []; a.push(a); console.log(a); return 1;",
+        ));
+        assert!(m5.contains("cyclic"), "unexpected msg: {m5}");
+
+        let m6 = err_msg(eval_code("const a = []; a.push(a); return a.join(',');"));
+        assert!(m6.contains("cyclic"), "unexpected msg: {m6}");
+    }
+
+    #[test]
+    fn dag_exponential_blowup_rejected() {
+        let m1 = err_msg(eval_code(
+            "let x = [1]; for (let i = 0; i < 30; i++) { x = [x, x]; } return x;",
+        ));
+        assert!(m1.contains("limit"), "unexpected msg: {m1}");
+
+        let m2 = err_msg(eval_code(
+            "let x = [1]; for (let i = 0; i < 30; i++) { x = [x, x]; } return JSON.stringify(x);",
+        ));
+        assert!(m2.contains("limit"), "unexpected msg: {m2}");
+
+        let m3 = err_msg(eval_code(
+            "let x = [1]; for (let i = 0; i < 30; i++) { x = [x, x]; } console.log(x); return 1;",
+        ));
+        assert!(m3.contains("limit"), "unexpected msg: {m3}");
+    }
+
+    #[test]
+    fn sparse_and_invalid_array_index_rejected() {
+        let m1 = err_msg(eval_code(
+            "const a = []; a[1000000000] = 1; return a.length;",
+        ));
+        assert!(m1.contains("array index"), "unexpected msg: {m1}");
+
+        let m2 = err_msg(eval_code("const a = []; a[-1] = 1; return a.length;"));
+        assert!(m2.contains("array index"), "unexpected msg: {m2}");
+
+        let m3 = err_msg(eval_code("const a = []; a[1.5] = 1; return a.length;"));
+        assert!(m3.contains("array index"), "unexpected msg: {m3}");
+
+        let m4 = err_msg(eval_code("const a = []; a[NaN] = 1; return a.length;"));
+        assert!(m4.contains("array index"), "unexpected msg: {m4}");
+    }
+
+    #[test]
+    fn deep_nesting_parse_and_template_rejected() {
+        let parens = format!("return {}1{};", "(".repeat(2000), ")".repeat(2000));
+        let m1 = err_msg(eval_code(&parens));
+        assert!(m1.contains("depth"), "unexpected msg: {m1}");
+
+        let brackets = format!("return {}{};", "[".repeat(500), "]".repeat(500));
+        let m2 = err_msg(eval_code(&brackets));
+        assert!(m2.contains("depth"), "unexpected msg: {m2}");
+
+        let bangs = format!("return {}true;", "!".repeat(500));
+        let m3 = err_msg(eval_code(&bangs));
+        assert!(m3.contains("depth"), "unexpected msg: {m3}");
+
+        let tmpl = format!("return {};", "`${".repeat(300) + "1" + &"}`".repeat(300));
+        let m4 = err_msg(eval_code(&tmpl));
+        assert!(m4.contains("depth"), "unexpected msg: {m4}");
+    }
+
+    #[test]
+    fn shared_non_cyclic_array_and_normal_scripts_still_work() {
+        let ok = eval_code(
+            "const s = [1, 2]; const a = [s, s]; return { a, j: JSON.stringify(a), str: String(s) };",
+        )
+        .expect("shared non-cyclic array should succeed");
+        assert!(ok.contains("\"status\":\"ok\""), "unexpected output: {ok}");
+        assert!(ok.contains("[[1,2],[1,2]]"), "unexpected output: {ok}");
+    }
+
+    #[test]
+    fn self_referencing_compound_assign_does_not_panic() {
+        let m = err_msg(eval_code("const a = []; a.push(a); a[0] += 'x'; return a;"));
+        assert!(m.contains("cyclic"), "unexpected msg: {m}");
+    }
 }

@@ -6,9 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::config::{Config, MAX_CMD_OUTPUT_BYTES};
 use crate::crypto::{sha256, sha256_hex_full, sha256_hex_short};
@@ -25,9 +24,8 @@ use crate::tools::{
 
 const MAX_TX_OPERATIONS: usize = 64;
 const MAX_DIAGNOSTIC_LINES: usize = 64;
-
-#[cfg_attr(not(test), allow(dead_code))]
-static CLEANROOM_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_FAST_RMETA_OUTPUT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB per stream
+const DEFAULT_FAST_RMETA_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TxIsolation {
@@ -61,6 +59,9 @@ pub(crate) struct FastRmetaResult {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) duration_ms: u128,
+    pub(crate) timed_out: bool,
+    pub(crate) stdout_truncated: bool,
+    pub(crate) stderr_truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -153,29 +154,17 @@ impl CleanroomWorkspace {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn allocate_cleanroom_dir() -> Result<PathBuf, String> {
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = CLEANROOM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir_name = format!("localscale_cleanroom_{pid}_{nanos}_{seq}");
-
     #[cfg(target_os = "linux")]
     {
         let shm = Path::new("/dev/shm");
-        if shm.is_dir() {
-            let candidate = shm.join(&dir_name);
-            if fs::create_dir(&candidate).is_ok() {
-                return Ok(candidate);
-            }
+        if shm.is_dir()
+            && let Ok(dir) = crate::config::create_private_temp_dir(shm, "localscale_cleanroom")
+        {
+            return Ok(dir);
         }
     }
 
-    let fallback = env::temp_dir().join(&dir_name);
-    fs::create_dir_all(&fallback)
-        .map_err(|e| format!("failed to create cleanroom temp directory: {e}"))?;
-    Ok(fallback)
+    crate::config::create_private_temp_dir(&env::temp_dir(), "localscale_cleanroom")
 }
 
 fn strip_root_flexible(path: &Path, raw_root: &Path, canon_root: &Path) -> Option<PathBuf> {
@@ -465,18 +454,192 @@ fn compute_rust_semantic_cache_key(root: &Path, tag: &str) -> Option<[u8; 32]> {
     Some(sha256(&buf))
 }
 
+struct BoundedRustcOutput {
+    exit_code: i32,
+    stdout: String,
+    stdout_truncated: bool,
+    stderr: String,
+    stderr_truncated: bool,
+    timed_out: bool,
+}
+
+enum BoundedRustcError {
+    Spawn(String),
+    Cancelled(String),
+    Wait(String),
+}
+
+fn append_capped(
+    dst: &mut String,
+    truncated: &mut bool,
+    chunk: &str,
+    chunk_trunc: bool,
+    max_bytes: usize,
+) {
+    if chunk_trunc {
+        *truncated = true;
+    }
+    let remaining = max_bytes.saturating_sub(dst.len());
+    if chunk.len() <= remaining {
+        dst.push_str(chunk);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        dst.push_str(&chunk[..end]);
+        *truncated = true;
+    }
+}
+
+fn run_bounded_rustc(
+    mut cmd: Command,
+    deadline: Instant,
+    ctx: Option<&ExecContext<'_>>,
+) -> Result<BoundedRustcOutput, BoundedRustcError> {
+    if let Some(c) = ctx
+        && c.is_cancelled()
+    {
+        return Err(BoundedRustcError::Cancelled(c.cancel_reason()));
+    }
+    if Instant::now() >= deadline {
+        return Ok(BoundedRustcOutput {
+            exit_code: 124,
+            stdout: String::new(),
+            stdout_truncated: false,
+            stderr: "fast_rmeta timed out before spawning rustc".to_string(),
+            stderr_truncated: false,
+            timed_out: true,
+        });
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| BoundedRustcError::Spawn(format!("failed to spawn rustc: {e}")))?;
+
+    let pid = child.id();
+    if let Some(c) = ctx {
+        c.set_pgid(pid as i32);
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread =
+        thread::spawn(move || read_capped(stdout_pipe, MAX_FAST_RMETA_OUTPUT_BYTES));
+    let stderr_thread =
+        thread::spawn(move || read_capped(stderr_pipe, MAX_FAST_RMETA_OUTPUT_BYTES));
+
+    let mut timed_out = false;
+    let exit_code = loop {
+        if let Some(c) = ctx
+            && c.is_cancelled()
+        {
+            #[cfg(unix)]
+            {
+                kill_process_group(pid as i32);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            c.clear_pgid();
+            let _ = stdout_thread.join();
+            let _ = stderr_thread.join();
+            return Err(BoundedRustcError::Cancelled(c.cancel_reason()));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    {
+                        kill_process_group(pid as i32);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                #[cfg(unix)]
+                {
+                    kill_process_group(pid as i32);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(c) = ctx {
+                    c.clear_pgid();
+                }
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(BoundedRustcError::Wait(format!("try_wait failed: {e}")));
+            }
+        }
+    };
+
+    if let Some(c) = ctx {
+        c.clear_pgid();
+    }
+    let (stdout, stdout_truncated) = stdout_thread.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = stderr_thread.join().unwrap_or_default();
+
+    Ok(BoundedRustcOutput {
+        exit_code,
+        stdout,
+        stdout_truncated,
+        stderr,
+        stderr_truncated,
+        timed_out,
+    })
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_fast_rmeta(cleanroom_root: &Path) -> FastRmetaOutcome {
     run_fast_rmeta_with_incr(cleanroom_root, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_fast_rmeta_with_incr(
     cleanroom_root: &Path,
     incr_dir: Option<&Path>,
 ) -> FastRmetaOutcome {
+    match run_fast_rmeta_with_options(
+        cleanroom_root,
+        incr_dir,
+        DEFAULT_FAST_RMETA_TIMEOUT_SECS,
+        None,
+    ) {
+        Ok(outcome) => outcome,
+        Err(ToolError::Cancelled(reason)) | Err(ToolError::Message(reason)) => {
+            FastRmetaOutcome::Ineligible(reason)
+        }
+    }
+}
+
+fn run_fast_rmeta_with_options(
+    cleanroom_root: &Path,
+    incr_dir: Option<&Path>,
+    timeout_secs: u64,
+    ctx: Option<&ExecContext<'_>>,
+) -> Result<FastRmetaOutcome, ToolError> {
+    if let Some(c) = ctx
+        && c.is_cancelled()
+    {
+        return Err(ToolError::Cancelled(c.cancel_reason()));
+    }
+
     let info = match detect_zero_dep_crate(cleanroom_root) {
         Ok(i) => i,
-        Err(reason) => return FastRmetaOutcome::Ineligible(reason),
+        Err(reason) => return Ok(FastRmetaOutcome::Ineligible(reason)),
     };
 
     let sem_key = compute_rust_semantic_cache_key(
@@ -486,22 +649,31 @@ pub(crate) fn run_fast_rmeta_with_incr(
     if let Some(key) = sem_key
         && crate::tx_engine::check_semantic_verify_cache(key)
     {
-        return FastRmetaOutcome::Executed(FastRmetaResult {
+        return Ok(FastRmetaOutcome::Executed(FastRmetaResult {
             exit_code: 0,
             stdout: String::new(),
             stderr: String::new(),
             duration_ms: 0,
-        });
+            timed_out: false,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }));
     }
 
     let out_dir = cleanroom_root.join(".rmeta_out");
     if let Err(e) = fs::create_dir_all(&out_dir) {
-        return FastRmetaOutcome::Ineligible(format!("failed to create .rmeta_out: {e}"));
+        return Ok(FastRmetaOutcome::Ineligible(format!(
+            "failed to create .rmeta_out: {e}"
+        )));
     }
 
     let start = Instant::now();
+    let deadline = start + Duration::from_secs(timeout_secs.max(1));
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
+    let mut stdout_truncated = false;
+    let mut stderr_truncated = false;
+    let mut timed_out = false;
     let mut last_code = 0;
 
     let lib_rmeta = out_dir.join(format!("lib{}.rmeta", info.crate_name));
@@ -518,30 +690,52 @@ pub(crate) fn run_fast_rmeta_with_incr(
         if let Some(incr) = incr_dir {
             cmd.arg("-C").arg(format!("incremental={}", incr.display()));
         }
-        let output = cmd
-            .arg("-o")
+        cmd.arg("-o")
             .arg(&lib_rmeta)
             .arg(cleanroom_root.join("src/lib.rs"))
-            .current_dir(cleanroom_root)
-            .output();
-        match output {
+            .current_dir(cleanroom_root);
+        match run_bounded_rustc(cmd, deadline, ctx) {
             Ok(out) => {
-                combined_stdout.push_str(&String::from_utf8_lossy(&out.stdout));
-                combined_stderr.push_str(&String::from_utf8_lossy(&out.stderr));
-                last_code = out.status.code().unwrap_or(1);
-                if last_code != 0 {
+                append_capped(
+                    &mut combined_stdout,
+                    &mut stdout_truncated,
+                    &out.stdout,
+                    out.stdout_truncated,
+                    MAX_FAST_RMETA_OUTPUT_BYTES,
+                );
+                append_capped(
+                    &mut combined_stderr,
+                    &mut stderr_truncated,
+                    &out.stderr,
+                    out.stderr_truncated,
+                    MAX_FAST_RMETA_OUTPUT_BYTES,
+                );
+                last_code = out.exit_code;
+                timed_out = out.timed_out;
+                if timed_out || last_code != 0 {
                     let _ = fs::remove_dir_all(&out_dir);
-                    return FastRmetaOutcome::Executed(FastRmetaResult {
+                    return Ok(FastRmetaOutcome::Executed(FastRmetaResult {
                         exit_code: last_code,
                         stdout: combined_stdout,
                         stderr: combined_stderr,
                         duration_ms: start.elapsed().as_millis(),
-                    });
+                        timed_out,
+                        stdout_truncated,
+                        stderr_truncated,
+                    }));
                 }
             }
-            Err(e) => {
+            Err(BoundedRustcError::Cancelled(reason)) => {
                 let _ = fs::remove_dir_all(&out_dir);
-                return FastRmetaOutcome::Ineligible(format!("failed to spawn rustc: {e}"));
+                return Err(ToolError::Cancelled(reason));
+            }
+            Err(BoundedRustcError::Wait(reason)) => {
+                let _ = fs::remove_dir_all(&out_dir);
+                return Err(ToolError::Message(reason));
+            }
+            Err(BoundedRustcError::Spawn(reason)) => {
+                let _ = fs::remove_dir_all(&out_dir);
+                return Ok(FastRmetaOutcome::Ineligible(reason));
             }
         }
     }
@@ -568,31 +762,56 @@ pub(crate) fn run_fast_rmeta_with_incr(
             .arg(&bin_rmeta)
             .arg(cleanroom_root.join("src/main.rs"))
             .current_dir(cleanroom_root);
-        match cmd.output() {
+        match run_bounded_rustc(cmd, deadline, ctx) {
             Ok(out) => {
-                combined_stdout.push_str(&String::from_utf8_lossy(&out.stdout));
-                combined_stderr.push_str(&String::from_utf8_lossy(&out.stderr));
-                last_code = out.status.code().unwrap_or(1);
+                append_capped(
+                    &mut combined_stdout,
+                    &mut stdout_truncated,
+                    &out.stdout,
+                    out.stdout_truncated,
+                    MAX_FAST_RMETA_OUTPUT_BYTES,
+                );
+                append_capped(
+                    &mut combined_stderr,
+                    &mut stderr_truncated,
+                    &out.stderr,
+                    out.stderr_truncated,
+                    MAX_FAST_RMETA_OUTPUT_BYTES,
+                );
+                last_code = out.exit_code;
+                timed_out = out.timed_out;
             }
-            Err(e) => {
+            Err(BoundedRustcError::Cancelled(reason)) => {
                 let _ = fs::remove_dir_all(&out_dir);
-                return FastRmetaOutcome::Ineligible(format!("failed to spawn rustc: {e}"));
+                return Err(ToolError::Cancelled(reason));
+            }
+            Err(BoundedRustcError::Wait(reason)) => {
+                let _ = fs::remove_dir_all(&out_dir);
+                return Err(ToolError::Message(reason));
+            }
+            Err(BoundedRustcError::Spawn(reason)) => {
+                let _ = fs::remove_dir_all(&out_dir);
+                return Ok(FastRmetaOutcome::Ineligible(reason));
             }
         }
     }
 
     let _ = fs::remove_dir_all(&out_dir);
-    if last_code == 0
+    if !timed_out
+        && last_code == 0
         && let Some(key) = sem_key
     {
         crate::tx_engine::record_semantic_verify_pass(key);
     }
-    FastRmetaOutcome::Executed(FastRmetaResult {
+    Ok(FastRmetaOutcome::Executed(FastRmetaResult {
         exit_code: last_code,
         stdout: combined_stdout,
         stderr: combined_stderr,
         duration_ms: start.elapsed().as_millis(),
-    })
+        timed_out,
+        stdout_truncated,
+        stderr_truncated,
+    }))
 }
 
 #[derive(Clone, Debug)]
@@ -2858,16 +3077,21 @@ fn run_verify_with_fast_rmeta(
     }
 
     if fast_rmeta || cmd_str == "auto_rust" {
-        match run_fast_rmeta_with_incr(exec_cwd, incr_dir) {
+        let clamped_timeout = timeout_secs.clamp(1, config.max_timeout_secs.max(1));
+        match run_fast_rmeta_with_options(exec_cwd, incr_dir, clamped_timeout, Some(ctx))? {
             FastRmetaOutcome::Executed(res) => {
                 return Ok(VerifyOutcome {
-                    exit_code: Some(res.exit_code),
-                    timed_out: false,
+                    exit_code: if res.timed_out {
+                        None
+                    } else {
+                        Some(res.exit_code)
+                    },
+                    timed_out: res.timed_out,
                     elapsed_ms: res.duration_ms as u64,
                     stdout: res.stdout,
-                    stdout_truncated: false,
+                    stdout_truncated: res.stdout_truncated,
                     stderr: res.stderr,
-                    stderr_truncated: false,
+                    stderr_truncated: res.stderr_truncated,
                 });
             }
             FastRmetaOutcome::Ineligible(_reason) => {}
@@ -2892,6 +3116,23 @@ fn run_verify_with_fast_rmeta(
         extra_envs,
         ctx,
     )
+}
+
+fn ephemeral_cargo_target_base() -> Result<PathBuf, String> {
+    static BASE: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+        std::sync::OnceLock::new();
+    let lock = BASE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard
+        && fs::symlink_metadata(existing).is_ok()
+        && crate::config::ensure_private_dir(existing).is_ok()
+    {
+        return Ok(existing.clone());
+    }
+    let dir =
+        crate::config::create_private_temp_dir(&env::temp_dir(), "localscale_verify_targets")?;
+    *guard = Some(dir.clone());
+    Ok(dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2958,8 +3199,15 @@ fn run_verify_command_with_hash_key(
 
     if isolate_cargo_target {
         let root_hash = sha256_hex_short(target_hash_cwd.to_string_lossy().as_bytes());
-        let base_dir = config.state_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let base_dir = match config.state_dir {
+            Some(ref sd) => {
+                crate::config::ensure_private_dir(sd).map_err(ToolError::Message)?;
+                sd.clone()
+            }
+            None => ephemeral_cargo_target_base().map_err(ToolError::Message)?,
+        };
         let target_dir = base_dir.join(format!("localscale_verify_target_{root_hash}"));
+        crate::config::ensure_private_dir(&target_dir).map_err(ToolError::Message)?;
         command.env("CARGO_TARGET_DIR", target_dir);
     }
     for (k, v) in extra_envs {
@@ -3464,4 +3712,59 @@ fn format_failure_report(
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::CancelToken;
+
+    #[test]
+    fn allocate_cleanroom_dir_is_unique_and_0700() {
+        let d1 = allocate_cleanroom_dir().unwrap();
+        let d2 = allocate_cleanroom_dir().unwrap();
+        assert_ne!(d1, d2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&d1, &d2] {
+                let meta = fs::symlink_metadata(d).unwrap();
+                assert!(!meta.file_type().is_symlink());
+                assert!(meta.is_dir());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
+    }
+
+    #[test]
+    fn ephemeral_cargo_target_base_is_private_0700() {
+        let base = ephemeral_cargo_target_base().unwrap();
+        assert!(base.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(&base).unwrap();
+            assert!(!meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn run_fast_rmeta_with_options_honors_cancellation() {
+        let dir = allocate_cleanroom_dir().unwrap();
+        let cancel = CancelToken::new();
+        cancel.cancel(Some("user cancelled".to_string()));
+        let ctx = ExecContext::new(Some(cancel), None, None);
+
+        let res = run_fast_rmeta_with_options(&dir, None, 10, Some(&ctx));
+        let _ = fs::remove_dir_all(&dir);
+        match res {
+            Err(ToolError::Cancelled(msg)) => assert!(msg.contains("cancelled")),
+            other => panic!("expected Cancelled error, got: {other:?}"),
+        }
+    }
 }

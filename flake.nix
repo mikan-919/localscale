@@ -40,6 +40,8 @@
               pkgs.ripgrep
             ];
 
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+
             shellHook = ''
               echo "localscale devShell ready | rustc: $(rustc --version) | tailscale: $(tailscale version | head -n 1)"
             '';

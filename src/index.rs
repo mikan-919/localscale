@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use crate::crypto::sha256_hex_short;
 use crate::symbols::{SourceLang, SymbolSpan, detect_source_lang, extract_symbols};
@@ -1016,27 +1018,9 @@ fn load_lsi_from_disk(state_dir: &Path, root: &Path) -> Option<Vec<IndexedFileEn
 }
 
 fn save_lsi_atomic(state_dir: &Path, root: &Path, entries: &[IndexedFileEntry]) {
-    if fs::create_dir_all(state_dir).is_err() {
-        return;
-    }
     let target = lsi_path(state_dir, root);
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = state_dir.join(format!(
-        "symbol_index_{}_{pid}_{nanos}.lsi.tmp",
-        sha256_hex_short(root.to_string_lossy().as_bytes())
-    ));
     let encoded = encode_lsi(entries);
-    if fs::write(&tmp, &encoded).is_ok() {
-        if fs::rename(&tmp, &target).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
+    let _ = crate::config::atomic_write_private_file(&target, &encoded);
 }
 
 fn file_mtime_ns(meta: &fs::Metadata) -> u128 {

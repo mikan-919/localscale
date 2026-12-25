@@ -85,7 +85,7 @@ localscale
 ```
 
 ```text
-[localscale v0.6.0] listening on http://127.0.0.1:8787/mcp
+[localscale v0.7.1] listening on http://127.0.0.1:8787/mcp
   mcp endpoint   : https://<machine>.<tailnet>.ts.net/mcp
   tailscale      : funnel (managed foreground; Ctrl-C stops both)
   workspace root : /path/to/workspace (read-write)

@@ -373,6 +373,7 @@ pub(crate) fn try_run_cli_subcommand(raw_args: &[String]) -> Option<Result<i32, 
         "draft" => Some(cmd_draft(rest)),
         "graft" => Some(cmd_graft(rest)),
         "dfa-mask" => Some(cmd_dfa_mask(rest)),
+        "anatomy" => Some(cmd_anatomy(rest)),
         _ => None,
     }
 }
@@ -1277,6 +1278,252 @@ fn cmd_dfa_mask(args: &[String]) -> Result<i32, String> {
     let payload = JsonValue::object(fields);
     let mut ctx = ExecContext::new(None, None, None);
     emit_tool_result(tool_pack_context_ctx(&payload, &config, &mut ctx))
+}
+
+fn probe_local_daemon_health(port: u16) -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.contains("200 OK") && head.contains("\"ok\"")
+}
+
+fn default_daemon_port() -> u16 {
+    if let Ok(bind) = std::env::var("LOCALSCALE_BIND")
+        && let Some((_, port_s)) = bind.rsplit_once(':')
+        && let Ok(p) = port_s.parse::<u16>()
+    {
+        return p;
+    }
+    8787
+}
+
+fn cmd_anatomy(args: &[String]) -> Result<i32, String> {
+    let mut root: Option<PathBuf> = None;
+    let mut repo_arg: Option<String> = None;
+    let mut port: u16 = default_daemon_port();
+    let mut json_out = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                let val = args.get(i).ok_or("--root requires a directory")?;
+                root = Some(PathBuf::from(val));
+            }
+            "--repo" => {
+                i += 1;
+                let val = args.get(i).ok_or("--repo requires a repository path")?;
+                repo_arg = Some(val.clone());
+            }
+            "--port" => {
+                i += 1;
+                let val = args.get(i).ok_or("--port requires a port number")?;
+                port = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --port '{val}'"))?;
+            }
+            "--json" => json_out = true,
+            "-h" | "--help" => {
+                println!(
+                    "Usage: localscale anatomy [--repo <REPO>] [--port <PORT>] [--root <DIR>] [--json]"
+                );
+                return Ok(0);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag for `localscale anatomy`: {flag}"));
+            }
+            pos => {
+                if repo_arg.is_none() {
+                    repo_arg = Some(pos.to_string());
+                } else {
+                    return Err(format!("unexpected positional argument: {pos}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let (config, effective_repo_query) = if root.is_none()
+        && let Some(ref r_str) = repo_arg
+        && Path::new(r_str).is_dir()
+        && build_local_cli_config(None, false)
+            .ok()
+            .and_then(|cfg| crate::anatomy::resolve_anatomy_repo(&cfg, Some(r_str)).ok())
+            .is_none()
+    {
+        let cfg = build_local_cli_config(Some(Path::new(r_str)), false)?;
+        (cfg, Some(".".to_string()))
+    } else {
+        let cfg = build_local_cli_config(root.as_deref(), false)?;
+        (cfg, repo_arg.clone())
+    };
+
+    let daemon_running = probe_local_daemon_health(port);
+    let url_repo_param = repo_arg.as_deref().filter(|s| !s.is_empty() && *s != ".");
+    let url = match url_repo_param {
+        Some(r) => format!(
+            "http://127.0.0.1:{port}/anatomy?repo={}",
+            crate::crypto::url_encode(r)
+        ),
+        None => format!("http://127.0.0.1:{port}/anatomy"),
+    };
+
+    let discovered = crate::anatomy::discover_workspace_repos(&config);
+    let target_repo = if let Some(ref rq) = effective_repo_query {
+        crate::anatomy::resolve_anatomy_repo(&config, Some(rq)).map_err(|(_, msg)| msg)?
+    } else if let Some(first) = discovered.first() {
+        first.clone()
+    } else {
+        crate::anatomy::resolve_anatomy_repo(&config, Some(".")).map_err(|(_, msg)| msg)?
+    };
+
+    let graph = crate::anatomy::build_graph_json(&config, &target_repo, "", "file")
+        .map_err(|(_, msg)| msg)?;
+    let repos_overview = crate::anatomy::build_repos_json(&config);
+
+    if json_out {
+        let out = JsonValue::object(vec![
+            ("daemon_running", JsonValue::Bool(daemon_running)),
+            ("port", JsonValue::int(port as i64)),
+            ("url", JsonValue::str(&url)),
+            ("discovered_repos", JsonValue::int(discovered.len() as i64)),
+            ("repo_path", JsonValue::str(&target_repo.repo_path)),
+            ("display_name", JsonValue::str(&target_repo.display_name)),
+            (
+                "summary",
+                graph.get("summary").cloned().unwrap_or(JsonValue::Null),
+            ),
+            (
+                "top_bloated_files",
+                graph
+                    .get("top_bloated_files")
+                    .cloned()
+                    .unwrap_or(JsonValue::Array(Vec::new())),
+            ),
+            (
+                "top_bloated_symbols",
+                graph
+                    .get("top_bloated_symbols")
+                    .cloned()
+                    .unwrap_or(JsonValue::Array(Vec::new())),
+            ),
+            (
+                "coupling_alerts",
+                graph
+                    .get("coupling_alerts")
+                    .cloned()
+                    .unwrap_or(JsonValue::Array(Vec::new())),
+            ),
+            (
+                "repos",
+                repos_overview
+                    .get("repos")
+                    .cloned()
+                    .unwrap_or(JsonValue::Array(Vec::new())),
+            ),
+        ]);
+        println!("{}", out.to_json_string());
+        return Ok(0);
+    }
+
+    println!("Localscale Anatomy — 生きた設計図");
+    if daemon_running {
+        println!("  Daemon : RUNNING on 127.0.0.1:{port}");
+        println!("  Open   : {url}");
+    } else {
+        println!("  Daemon : NOT DETECTED on 127.0.0.1:{port}");
+        println!(
+            "  URL    : {url}  (start daemon with `localscale --tailscale off --bind 127.0.0.1:{port}`)"
+        );
+    }
+    println!(
+        "  Repos  : {} discovered (analyzing `{}`)",
+        discovered.len(),
+        target_repo.display_name
+    );
+
+    if let Some(sum) = graph.get("summary") {
+        let files = sum.get("total_files").and_then(|v| v.as_i64()).unwrap_or(0);
+        let loc = sum.get("total_loc").and_then(|v| v.as_i64()).unwrap_or(0);
+        let syms = sum
+            .get("total_symbols")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let bf = sum
+            .get("bloated_file_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let bs = sum
+            .get("bloated_symbol_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let cyc = sum
+            .get("cycle_edge_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let leases = sum
+            .get("active_lease_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        println!(
+            "  Stats  : {files} files, {loc} LOC, {syms} symbols | bloated: {bf} files / {bs} symbols | cycle edges: {cyc} | active leases: {leases}"
+        );
+    }
+
+    if let Some(JsonValue::Array(bf)) = graph.get("top_bloated_files")
+        && !bf.is_empty()
+    {
+        println!("\nTop Bloated Files:");
+        for item in bf.iter().take(5) {
+            let p = item.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            let l = item.get("loc").and_then(|v| v.as_i64()).unwrap_or(0);
+            let lvl = item
+                .get("bloat_level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ok");
+            println!("  [{lvl:<8}] {l:>6} LOC  {p}");
+        }
+    }
+
+    if let Some(JsonValue::Array(ca)) = graph.get("coupling_alerts")
+        && !ca.is_empty()
+    {
+        println!("\nTop Coupling / Cycle Alerts:");
+        for item in ca.iter().take(5) {
+            let from = item.get("from").and_then(|v| v.as_str()).unwrap_or("?");
+            let to = item.get("to").and_then(|v| v.as_str()).unwrap_or("?");
+            let w = item.get("weight").and_then(|v| v.as_i64()).unwrap_or(0);
+            let rw = item
+                .get("reverse_weight")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let cyc = item
+                .get("is_cycle")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let arrow = if cyc { "<->" } else { " ->" };
+            let tag = if cyc { "CYCLE" } else { "COUPLED" };
+            println!("  [{tag:<7}] {from} {arrow} {to} (w={w}, rev={rw})");
+        }
+    }
+
+    Ok(0)
 }
 
 fn read_file_or_stdin(src: &str) -> Result<String, String> {

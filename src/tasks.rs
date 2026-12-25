@@ -348,6 +348,89 @@ fn is_pid_or_pgid_alive(_pid: u32) -> bool {
     false
 }
 
+/// Parses Linux `/proc/{pid}/stat` field 22 (`starttime` in clock ticks).
+/// Uses the LAST `')'` so process `comm` names containing spaces or parentheses parse cleanly.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_start_time(stat_raw: &str) -> Option<u64> {
+    let rparen = stat_raw.rfind(')')?;
+    // Fields after ')': [0]=state(3), [1]=ppid(4), ..., [19]=starttime(22).
+    stat_raw[rparen + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_start_time(&raw)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_boot_id() -> Option<String> {
+    let raw = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_boot_id() -> Option<String> {
+    None
+}
+
+fn process_identity_matches(
+    recorded_start: Option<u64>,
+    current_start: Option<u64>,
+    recorded_boot_id: Option<&str>,
+    current_boot_id: Option<&str>,
+) -> bool {
+    if let (Some(saved), Some(cur)) = (recorded_boot_id, current_boot_id)
+        && saved != cur
+    {
+        return false;
+    }
+    if let (Some(saved_st), Some(cur_st)) = (recorded_start, current_start)
+        && saved_st != cur_st
+    {
+        return false;
+    }
+    true
+}
+
+fn is_task_process_still_ours(
+    entry_pid: u32,
+    recorded_start: Option<u64>,
+    recorded_boot_id: Option<&str>,
+) -> bool {
+    if entry_pid == 0 {
+        return false;
+    }
+    let cur_boot_id = read_boot_id();
+    let cur_start = read_proc_start_time(entry_pid);
+    if !process_identity_matches(
+        recorded_start,
+        cur_start,
+        recorded_boot_id,
+        cur_boot_id.as_deref(),
+    ) {
+        return false;
+    }
+    is_pid_or_pgid_alive(entry_pid)
+}
+
 fn read_exit_code_file(tasks_dir: &Path, task_id: &str) -> Option<i32> {
     let path = tasks_dir.join(format!("{task_id}.exit"));
     let raw = fs::read_to_string(path).ok()?;
@@ -374,6 +457,8 @@ struct TaskEntry {
     envs: Vec<(String, String)>,
     use_bash: bool,
     pid: u32,
+    pid_start_time: Option<u64>,
+    boot_id: Option<String>,
     queued_unix_ms: u64,
     started_unix_ms: u64,
     finished_unix_ms: Option<u64>,
@@ -452,6 +537,12 @@ impl TaskEntry {
         if let Some(ref by) = self.stopped_by {
             fields.push(("stopped_by", JsonValue::String(by.clone())));
         }
+        if let Some(st) = self.pid_start_time {
+            fields.push(("pid_start_time", JsonValue::int(st as i64)));
+        }
+        if let Some(ref bid) = self.boot_id {
+            fields.push(("boot_id", JsonValue::String(bid.clone())));
+        }
         if let Some(ref plan) = self.gpu_plan {
             fields.push(("gpu_budget_secs", JsonValue::int(plan.budget_secs as i64)));
             fields.push(("gpu_label", JsonValue::String(plan.label.clone())));
@@ -482,6 +573,12 @@ impl TaskEntry {
             }
         }
         let pid = v.get("pid")?.as_u64()? as u32;
+        let pid_start_time = v.get("pid_start_time").and_then(|x| x.as_u64());
+        let boot_id = v
+            .get("boot_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let started_unix_ms = v.get("started_unix_ms")?.as_u64()?;
         let queued_unix_ms = v
             .get("queued_unix_ms")
@@ -528,6 +625,8 @@ impl TaskEntry {
             envs,
             use_bash,
             pid,
+            pid_start_time,
+            boot_id,
             queued_unix_ms,
             started_unix_ms,
             finished_unix_ms,
@@ -932,7 +1031,11 @@ impl TaskManager {
                             entry.finished_unix_ms = Some(now_unix_ms());
                             let _ = save_task_metadata(dir, &entry);
                             maybe_record_task_gpu_history(&mut store, &entry, Some(dir));
-                        } else if is_pid_or_pgid_alive(entry.pid) {
+                        } else if is_task_process_still_ours(
+                            entry.pid,
+                            entry.pid_start_time,
+                            entry.boot_id.as_deref(),
+                        ) {
                             if entry.gpu_plan.is_some() && store.gpu_active.is_none() {
                                 store.gpu_active = Some(entry.id.clone());
                             }
@@ -1360,6 +1463,8 @@ impl TaskManager {
                 envs: env_opts.envs.clone(),
                 use_bash: env_opts.use_bash,
                 pid: 0,
+                pid_start_time: None,
+                boot_id: None,
                 queued_unix_ms: now_ms,
                 started_unix_ms: if should_queue { 0 } else { now_ms },
                 finished_unix_ms: None,
@@ -1463,12 +1568,16 @@ impl TaskManager {
             .map_err(|e| format!("failed to spawn background command: {e}"))?;
 
         let pid = child.id();
+        let pid_start_time = read_proc_start_time(pid);
+        let boot_id = read_boot_id();
         let started_unix_ms = now_unix_ms();
 
         {
             let mut store = self.inner.lock().unwrap();
             if let Some(entry) = store.tasks.get_mut(task_id) {
                 entry.pid = pid;
+                entry.pid_start_time = pid_start_time;
+                entry.boot_id = boot_id;
                 entry.started_unix_ms = started_unix_ms;
                 entry.status = TaskStatus::Running;
                 let _ = save_task_metadata(dir, entry);
@@ -1557,6 +1666,8 @@ impl TaskManager {
             .map_err(|e| format!("failed to spawn background command: {e}"))?;
 
         let pid = child.id();
+        let pid_start_time = read_proc_start_time(pid);
+        let boot_id = read_boot_id();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let started_unix_ms = now_unix_ms();
@@ -1565,6 +1676,8 @@ impl TaskManager {
             let mut store = self.inner.lock().unwrap();
             if let Some(entry) = store.tasks.get_mut(task_id) {
                 entry.pid = pid;
+                entry.pid_start_time = pid_start_time;
+                entry.boot_id = boot_id;
                 entry.started_unix_ms = started_unix_ms;
                 entry.status = TaskStatus::Running;
             }
@@ -1879,7 +1992,7 @@ impl TaskManager {
         enum StopState {
             AlreadyDone(String),
             CancelledQueued,
-            KillRunning(u32),
+            KillRunning(u32, Option<u64>, Option<String>),
         }
 
         let state = {
@@ -1928,7 +2041,7 @@ impl TaskManager {
                     {
                         let _ = save_task_metadata(dir, entry);
                     }
-                    StopState::KillRunning(entry.pid)
+                    StopState::KillRunning(entry.pid, entry.pid_start_time, entry.boot_id.clone())
                 }
             }
         };
@@ -1947,68 +2060,59 @@ impl TaskManager {
                     None => Ok(format!("cancelled queued {task_id} (status: stopped)")),
                 }
             }
-            StopState::KillRunning(pid) => {
+            StopState::KillRunning(pid, pid_start_time, boot_id) => {
                 #[cfg(unix)]
                 if pid > 0 {
-                    let pgid = pid as i32;
-                    terminate_process_group(pgid);
-                    let mut store = self.inner.lock().unwrap();
-                    let deadline = Instant::now() + Duration::from_millis(500);
-                    while Instant::now() < deadline {
+                    if !is_task_process_still_ours(pid, pid_start_time, boot_id.as_deref()) {
+                        self.mark_running_stopped(task_id);
+                    } else {
+                        let pgid = pid as i32;
+                        terminate_process_group(pgid);
+                        let mut store = self.inner.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while Instant::now() < deadline {
+                            if store
+                                .tasks
+                                .get(task_id)
+                                .map(|t| t.status != TaskStatus::Running)
+                                .unwrap_or(true)
+                            {
+                                break;
+                            }
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
+                            store = guard;
+                        }
                         if store
                             .tasks
                             .get(task_id)
-                            .map(|t| t.status != TaskStatus::Running)
-                            .unwrap_or(true)
+                            .map(|t| t.status == TaskStatus::Running)
+                            .unwrap_or(false)
                         {
-                            break;
-                        }
-                        let rem = deadline.saturating_duration_since(Instant::now());
-                        let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
-                        store = guard;
-                    }
-                    if store
-                        .tasks
-                        .get(task_id)
-                        .map(|t| t.status == TaskStatus::Running)
-                        .unwrap_or(false)
-                    {
-                        drop(store);
-                        kill_process_group(pgid);
-                        let mut store = self.inner.lock().unwrap();
-                        let kill_deadline = Instant::now() + Duration::from_millis(300);
-                        while Instant::now() < kill_deadline {
-                            if !is_pid_or_pgid_alive(pid) {
-                                let mut released_gpu = false;
-                                if store.gpu_active.as_deref() == Some(task_id) {
-                                    store.gpu_active = None;
-                                    released_gpu = true;
-                                }
-                                let mut hist_opt = None;
-                                if let Some(entry) = store.tasks.get_mut(task_id)
-                                    && entry.status == TaskStatus::Running
-                                {
-                                    entry.status = TaskStatus::Stopped;
-                                    entry.finished_unix_ms = Some(now_unix_ms());
-                                    if entry.persisted
-                                        && let Some(ref dir) = self.tasks_dir
-                                    {
-                                        let _ = save_task_metadata(dir, entry);
+                            drop(store);
+                            if !is_task_process_still_ours(pid, pid_start_time, boot_id.as_deref())
+                            {
+                                self.mark_running_stopped(task_id);
+                            } else {
+                                kill_process_group(pgid);
+                                let mut store = self.inner.lock().unwrap();
+                                let kill_deadline = Instant::now() + Duration::from_millis(300);
+                                while Instant::now() < kill_deadline {
+                                    if !is_task_process_still_ours(
+                                        pid,
+                                        pid_start_time,
+                                        boot_id.as_deref(),
+                                    ) {
+                                        drop(store);
+                                        self.mark_running_stopped(task_id);
+                                        break;
                                     }
-                                    hist_opt = entry_for_history(entry);
+                                    let rem =
+                                        kill_deadline.saturating_duration_since(Instant::now());
+                                    let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
+                                    store = guard;
                                 }
-                                if let Some(h) = hist_opt {
-                                    store.push_gpu_history(h, self.tasks_dir.as_deref());
-                                }
-                                drop(store);
-                                if released_gpu {
-                                    self.pump_gpu_queue();
-                                }
-                                break;
                             }
-                            let rem = kill_deadline.saturating_duration_since(Instant::now());
-                            let (guard, _) = self.cv.wait_timeout(store, rem).unwrap();
-                            store = guard;
                         }
                     }
                 }
@@ -2029,6 +2133,37 @@ impl TaskManager {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn mark_running_stopped(self: &Arc<Self>, task_id: &str) {
+        let mut store = self.inner.lock().unwrap();
+        let mut released_gpu = false;
+        if store.gpu_active.as_deref() == Some(task_id) {
+            store.gpu_active = None;
+            released_gpu = true;
+        }
+        let mut hist_opt = None;
+        if let Some(entry) = store.tasks.get_mut(task_id)
+            && entry.status == TaskStatus::Running
+        {
+            entry.status = TaskStatus::Stopped;
+            entry.finished_unix_ms = Some(now_unix_ms());
+            if entry.persisted
+                && let Some(ref dir) = self.tasks_dir
+            {
+                let _ = save_task_metadata(dir, entry);
+            }
+            hist_opt = entry_for_history(entry);
+        }
+        if let Some(h) = hist_opt {
+            store.push_gpu_history(h, self.tasks_dir.as_deref());
+        }
+        drop(store);
+        if released_gpu {
+            self.pump_gpu_queue();
+        }
+        self.cv.notify_all();
     }
 
     pub(crate) fn shutdown_all(&self) {
@@ -2052,10 +2187,10 @@ impl TaskManager {
             return;
         }
 
-        let running_pids: Vec<u32> = {
+        let running_targets: Vec<(u32, Option<u64>, Option<String>)> = {
             let mut store = self.inner.lock().unwrap();
             store.gpu_queue.clear();
-            let mut pids = Vec::new();
+            let mut targets = Vec::new();
             for entry in store.tasks.values_mut() {
                 if entry.status == TaskStatus::Queued {
                     entry.status = TaskStatus::Stopped;
@@ -2074,22 +2209,24 @@ impl TaskManager {
                         let _ = save_task_metadata(dir, entry);
                     }
                     if entry.pid > 0 {
-                        pids.push(entry.pid);
+                        targets.push((entry.pid, entry.pid_start_time, entry.boot_id.clone()));
                     }
                 }
             }
-            pids
+            targets
         };
-        if running_pids.is_empty() {
+        if running_targets.is_empty() {
             return;
         }
         eprintln!(
             "[localscale] stopping {} background task(s)...",
-            running_pids.len()
+            running_targets.len()
         );
         #[cfg(unix)]
-        for pid in running_pids {
-            kill_process_group(pid as i32);
+        for (pid, pid_start_time, boot_id) in running_targets {
+            if is_task_process_still_ours(pid, pid_start_time, boot_id.as_deref()) {
+                kill_process_group(pid as i32);
+            }
         }
     }
 
@@ -2421,7 +2558,7 @@ fn spawn_restored_watcher(mgr: Arc<TaskManager>, task_id: String) {
             let Some(ref dir) = mgr.tasks_dir else {
                 return;
             };
-            let (pid, stop_req) = {
+            let (pid, pid_start_time, boot_id, stop_req) = {
                 let store = mgr.inner.lock().unwrap();
                 let Some(entry) = store.tasks.get(&task_id) else {
                     return;
@@ -2429,11 +2566,17 @@ fn spawn_restored_watcher(mgr: Arc<TaskManager>, task_id: String) {
                 if entry.status != TaskStatus::Running {
                     return;
                 }
-                (entry.pid, entry.stop_requested)
+                (
+                    entry.pid,
+                    entry.pid_start_time,
+                    entry.boot_id.clone(),
+                    entry.stop_requested,
+                )
             };
 
             let exit_code = read_exit_code_file(dir, &task_id);
-            let alive = exit_code.is_none() && is_pid_or_pgid_alive(pid);
+            let alive = exit_code.is_none()
+                && is_task_process_still_ours(pid, pid_start_time, boot_id.as_deref());
             if alive {
                 continue;
             }
@@ -2598,4 +2741,82 @@ pub(crate) fn tool_stop_task(args: &JsonValue, tasks: &Arc<TaskManager>) -> Resu
         .and_then(|v| v.as_str())
         .map(str::to_string);
     tasks.stop_any_job(task_id, reason, "stop_task")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_stat_start_time_handles_spaces_and_parens() {
+        // Synthetic /proc/{pid}/stat with comm containing spaces and nested parens.
+        // Fields after ')': [0]=S [1]=1 [2]=2 [3]=3 [4]=4 [5]=5 [6]=6 [7]=7 [8]=8
+        //   [9]=9 [10]=10 [11]=11 [12]=12 [13]=13 [14]=14 [15]=15 [16]=16 [17]=17
+        //   [18]=18 [19]=987654 (starttime, field 22)
+        let stat =
+            "1234 (my (weird) proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
+        assert_eq!(parse_proc_stat_start_time(stat), Some(987654));
+
+        let simple = "42 (sh) R 1 42 42 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 12345 1000 50";
+        assert_eq!(parse_proc_stat_start_time(simple), Some(12345));
+
+        assert_eq!(parse_proc_stat_start_time("invalid"), None);
+        assert_eq!(parse_proc_stat_start_time("1 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn process_identity_matches_detects_boot_id_and_start_time_mismatch() {
+        assert!(!process_identity_matches(
+            Some(100),
+            Some(100),
+            Some("boot-a"),
+            Some("boot-b"),
+        ));
+        assert!(!process_identity_matches(
+            Some(100),
+            Some(200),
+            Some("boot-a"),
+            Some("boot-a"),
+        ));
+        assert!(process_identity_matches(
+            Some(100),
+            Some(100),
+            Some("boot-a"),
+            Some("boot-a"),
+        ));
+        // Backward compatibility when recorded metadata is absent or current stat is unavailable
+        assert!(process_identity_matches(
+            None,
+            Some(200),
+            None,
+            Some("boot-a")
+        ));
+        assert!(process_identity_matches(
+            Some(100),
+            None,
+            Some("boot-a"),
+            Some("boot-a")
+        ));
+    }
+
+    #[test]
+    fn task_entry_json_roundtrip_preserves_and_defaults_identity_fields() {
+        let legacy_json = r#"{"id":"task_1","seq":1,"command":"echo hi","cwd":".","pid":4242,"started_unix_ms":1000,"status":"running","stop_requested":false}"#;
+        let parsed = JsonValue::parse(legacy_json).unwrap();
+        let entry = TaskEntry::from_json(&parsed).expect("legacy task should parse");
+        assert_eq!(entry.pid_start_time, None);
+        assert_eq!(entry.boot_id, None);
+
+        let mut modern = entry;
+        modern.pid_start_time = Some(778899);
+        modern.boot_id = Some("01234567-89ab-cdef-0123-456789abcdef".to_string());
+        let serialized = modern.to_json().to_json_string();
+        let reparsed = JsonValue::parse(&serialized).unwrap();
+        let roundtrip = TaskEntry::from_json(&reparsed).expect("modern task should parse");
+        assert_eq!(roundtrip.pid_start_time, Some(778899));
+        assert_eq!(
+            roundtrip.boot_id.as_deref(),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+    }
 }

@@ -266,24 +266,30 @@ pub(crate) fn tool_git_inspect_ctx(
         None => DEFAULT_MAX_LINES,
     };
 
-    let repo_root = match resolve_config_target(config, cwd_raw, true)
+    let (mount_root, repo_root) = match resolve_config_target(config, cwd_raw, true)
         .map_err(|e| ToolError::Message(format!("invalid cwd '{cwd_raw}': {e}")))?
     {
         ResolvedTarget::VirtualRoot => {
             if let Some(raw_p) = path_opt {
                 let probe = resolve_config_real_path(config, raw_p, false)
                     .map_err(|e| ToolError::Message(format!("invalid path '{raw_p}': {e}")))?;
+                let canon_probe = canonicalize_or_normalize(&probe);
+                let mount = config.matching_mount(&canon_probe).ok_or_else(|| {
+                    ToolError::Message(format!("path '{raw_p}' is outside workspace mounts"))
+                })?;
                 let dir = if probe.is_dir() {
                     probe.as_path()
                 } else {
                     probe.parent().unwrap_or(probe.as_path())
                 };
-                resolve_repo_root(dir, ctx)?
+                let repo = resolve_repo_root(dir, ctx)?;
+                (canonicalize_or_self(&mount.path), repo)
             } else {
                 let mut mounts = config.effective_mounts();
                 mounts.sort_by(|a, b| a.name.cmp(&b.name));
                 if mounts.len() == 1 {
-                    resolve_repo_root(&mounts[0].path, ctx)?
+                    let repo = resolve_repo_root(&mounts[0].path, ctx)?;
+                    (canonicalize_or_self(&mounts[0].path), repo)
                 } else if mode == "brief" {
                     let mount_paths: Vec<PathBuf> = mounts.into_iter().map(|m| m.path).collect();
                     return run_multi_root_brief(
@@ -300,24 +306,27 @@ pub(crate) fn tool_git_inspect_ctx(
                 }
             }
         }
-        ResolvedTarget::Real { path, .. } => {
+        ResolvedTarget::Real { mount, path } => {
             let dir = if path.is_file() {
                 path.parent().unwrap_or(path.as_path())
             } else {
                 path.as_path()
             };
-            resolve_repo_root(dir, ctx)?
+            let repo = resolve_repo_root(dir, ctx)?;
+            (canonicalize_or_self(&mount.path), repo)
         }
     };
 
+    let mount_rel = compute_mount_rel(&mount_root, &repo_root)?;
+
     match mode {
-        "brief" => run_brief(&repo_root, limit, ctx),
+        "brief" => run_brief(&repo_root, &mount_root, mount_rel.as_deref(), limit, ctx),
         "diff" => {
             let rel_path = match path_opt {
                 Some(raw_p) => Some(resolve_repo_relative_path(
                     config, raw_p, &repo_root, false,
                 )?),
-                None => None,
+                None => mount_rel.clone(),
             };
             run_diff(
                 &repo_root,
@@ -333,7 +342,7 @@ pub(crate) fn tool_git_inspect_ctx(
                 Some(raw_p) => Some(resolve_repo_relative_path(
                     config, raw_p, &repo_root, false,
                 )?),
-                None => None,
+                None => mount_rel.clone(),
             };
             run_log(
                 &repo_root,
@@ -606,6 +615,35 @@ fn path_to_git_slash(path: &Path) -> String {
         .join("/")
 }
 
+fn canonicalize_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path))
+}
+
+fn compute_mount_rel(mount_root: &Path, repo_root: &Path) -> Result<Option<String>, ToolError> {
+    let canon_mount = canonicalize_or_self(mount_root);
+    let canon_repo = canonicalize_or_self(repo_root);
+    if canon_mount == canon_repo || canon_repo.starts_with(&canon_mount) {
+        return Ok(None);
+    }
+    let rel = canon_mount.strip_prefix(&canon_repo).map_err(|_| {
+        ToolError::Message(format!(
+            "refusing to escape mount boundary: mount '{}' is outside git repository '{}'",
+            canon_mount.display(),
+            canon_repo.display()
+        ))
+    })?;
+    let rel_str = path_to_git_slash(rel);
+    if rel_str.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(rel_str))
+    }
+}
+
 fn run_multi_root_brief<'a>(
     roots: impl Iterator<Item = &'a Path>,
     limit: usize,
@@ -614,13 +652,24 @@ fn run_multi_root_brief<'a>(
     let mut sections = Vec::new();
     for root in roots {
         check_cancelled(ctx)?;
-        match resolve_repo_root(root, ctx) {
+        let mount_root = canonicalize_or_self(root);
+        match resolve_repo_root(&mount_root, ctx) {
             Ok(repo_root) => {
-                let brief = run_brief(&repo_root, limit.min(DEFAULT_BRIEF_LIMIT), ctx)?;
+                let mount_rel = compute_mount_rel(&mount_root, &repo_root)?;
+                let brief = run_brief(
+                    &repo_root,
+                    &mount_root,
+                    mount_rel.as_deref(),
+                    limit.min(DEFAULT_BRIEF_LIMIT),
+                    ctx,
+                )?;
                 sections.push(brief);
             }
             Err(_) => {
-                sections.push(format!("repo: {} (not a git repository)", root.display()));
+                sections.push(format!(
+                    "repo: {} (not a git repository)",
+                    mount_root.display()
+                ));
             }
         }
     }
@@ -629,24 +678,32 @@ fn run_multi_root_brief<'a>(
 
 fn run_brief(
     repo_root: &Path,
+    mount_root: &Path,
+    mount_rel: Option<&str>,
     limit: usize,
     ctx: &mut ExecContext<'_>,
 ) -> Result<String, ToolError> {
-    let status_out = run_git(repo_root, &["status", "--porcelain=v1", "-b"], ctx)?;
+    let mut status_args = vec!["status", "--porcelain=v1", "-b"];
+    if let Some(rel) = mount_rel {
+        status_args.push("--");
+        status_args.push(rel);
+    }
+    let status_out = run_git(repo_root, &status_args, ctx)?;
     let (status_stdout, _) = ensure_git_ok(status_out, "status")?;
     let parsed_status = parse_porcelain_status(&status_stdout);
 
-    let head_out = run_git(
-        repo_root,
-        &[
-            "log",
-            "-n",
-            "1",
-            "--date=iso-strict",
-            "--format=%H%x1f%h%x1f%ad%x1f%s",
-        ],
-        ctx,
-    )?;
+    let mut head_args = vec![
+        "log",
+        "-n",
+        "1",
+        "--date=iso-strict",
+        "--format=%H%x1f%h%x1f%ad%x1f%s",
+    ];
+    if let Some(rel) = mount_rel {
+        head_args.push("--");
+        head_args.push(rel);
+    }
+    let head_out = run_git(repo_root, &head_args, ctx)?;
     let head_line = if head_out.status_code == Some(0) {
         let trimmed = head_out.stdout.trim();
         if trimmed.is_empty() {
@@ -664,21 +721,27 @@ fn run_brief(
     };
 
     let limit_str = limit.to_string();
-    let log_out = run_git(
-        repo_root,
-        &[
-            "log",
-            "-n",
-            &limit_str,
-            "--date=short",
-            "--format=%h %ad %s",
-            "--shortstat",
-        ],
-        ctx,
-    )?;
+    let mut log_args = vec![
+        "log",
+        "-n",
+        &limit_str,
+        "--date=short",
+        "--format=%h %ad %s",
+        "--shortstat",
+    ];
+    if let Some(rel) = mount_rel {
+        log_args.push("--");
+        log_args.push(rel);
+    }
+    let log_out = run_git(repo_root, &log_args, ctx)?;
 
+    let display_repo = if mount_rel.is_some() {
+        mount_root
+    } else {
+        repo_root
+    };
     let mut out = String::new();
-    out.push_str(&format!("repo: {}\n", repo_root.display()));
+    out.push_str(&format!("repo: {}\n", display_repo.display()));
     out.push_str(&format!("branch: {}\n", parsed_status.branch_header));
     out.push_str(&format!("head: {head_line}\n"));
     out.push_str(&format!(
@@ -1061,4 +1124,294 @@ fn cap_lines(text: &str, max_lines: usize, byte_truncated: bool) -> String {
         }
     ));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SecretSource, TailscaleMode, WorkspaceMount, finalize_mounts};
+    use crate::ownership::OwnershipRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "localscale_git_test_{}_{}_{}",
+            std::process::id(),
+            label,
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap_or(dir)
+    }
+
+    fn git_cmd(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git command should run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn make_config(mount_dir: &Path, read_only: bool) -> Config {
+        let mount = WorkspaceMount::parse_spec(&mount_dir.to_string_lossy(), read_only).unwrap();
+        let (root, mounts) = finalize_mounts(vec![mount]).unwrap();
+        Config {
+            bind: "127.0.0.1:0".to_string(),
+            root,
+            mounts,
+            public_url: None,
+            secret: "test-secret".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            kill_tasks_on_exit: true,
+            allow_ts_users: Vec::new(),
+            default_timeout_secs: 15,
+            max_timeout_secs: 30,
+            allow_exec: false,
+            allow_static_bearer: true,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+            instructions_file: None,
+            load_global_instructions: false,
+            require_lease: false,
+            ownership: Arc::new(OwnershipRegistry::new_in_memory()),
+        }
+    }
+
+    #[test]
+    fn git_inspect_confined_to_subdirectory_mount() {
+        let repo = make_temp_dir("subdir_sandbox");
+        let allowed = repo.join("allowed");
+        let sibling = repo.join("secret_sibling");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(allowed.join("app.txt"), "allowed v1\n").unwrap();
+        std::fs::write(sibling.join("credentials.txt"), "TOP_SECRET_V1\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "initial commit"]);
+        let first_commit = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+        // Second commit touches only secret_sibling
+        std::fs::write(sibling.join("credentials.txt"), "TOP_SECRET_V2\n").unwrap();
+        std::fs::write(sibling.join("keys.pem"), "PRIVATE_KEY_DATA\n").unwrap();
+        git_cmd(&repo, &["add", "secret_sibling"]);
+        git_cmd(&repo, &["commit", "-m", "secret sibling update"]);
+
+        // Third commit touches only allowed
+        std::fs::write(allowed.join("app.txt"), "allowed v2\n").unwrap();
+        git_cmd(&repo, &["add", "allowed"]);
+        git_cmd(&repo, &["commit", "-m", "allowed update"]);
+
+        // Unstaged, staged, and untracked changes in both dirs
+        std::fs::write(allowed.join("app.txt"), "allowed unstaged\n").unwrap();
+        std::fs::write(allowed.join("staged.txt"), "allowed staged\n").unwrap();
+        std::fs::write(allowed.join("untracked.txt"), "allowed untracked\n").unwrap();
+        git_cmd(&repo, &["add", "allowed/staged.txt"]);
+
+        std::fs::write(sibling.join("credentials.txt"), "SECRET_UNSTAGED\n").unwrap();
+        std::fs::write(sibling.join("secret_staged.txt"), "SECRET_STAGED\n").unwrap();
+        std::fs::write(sibling.join("secret_untracked.txt"), "SECRET_UNTRACKED\n").unwrap();
+        git_cmd(&repo, &["add", "secret_sibling/secret_staged.txt"]);
+
+        let cfg = make_config(&allowed, false);
+        let mut ctx = ExecContext::none();
+
+        // 1. brief mode without path must not leak secret_sibling
+        let brief = tool_git_inspect_ctx(
+            &JsonValue::object(vec![("mode", JsonValue::str("brief"))]),
+            &cfg,
+            &mut ctx,
+        )
+        .expect("brief should succeed");
+        assert!(
+            brief.contains("app.txt"),
+            "brief missing allowed file: {brief}"
+        );
+        assert!(
+            brief.contains("allowed update"),
+            "brief missing allowed commit: {brief}"
+        );
+        assert!(
+            !brief.contains("secret_sibling"),
+            "brief leaked sibling dir: {brief}"
+        );
+        assert!(
+            !brief.contains("credentials.txt"),
+            "brief leaked sibling file: {brief}"
+        );
+        assert!(
+            !brief.contains("secret_staged.txt"),
+            "brief leaked staged sibling file: {brief}"
+        );
+        assert!(
+            !brief.contains("secret_untracked.txt"),
+            "brief leaked untracked sibling file: {brief}"
+        );
+        assert!(
+            !brief.contains("secret sibling update"),
+            "brief leaked sibling commit: {brief}"
+        );
+
+        // 2. diff mode without path (working tree) must not leak secret_sibling
+        let diff_wt = tool_git_inspect_ctx(
+            &JsonValue::object(vec![("mode", JsonValue::str("diff"))]),
+            &cfg,
+            &mut ctx,
+        )
+        .expect("diff working tree should succeed");
+        assert!(
+            diff_wt.contains("allowed unstaged"),
+            "diff missing allowed change: {diff_wt}"
+        );
+        assert!(
+            !diff_wt.contains("secret_sibling"),
+            "diff leaked sibling dir: {diff_wt}"
+        );
+        assert!(
+            !diff_wt.contains("SECRET_UNSTAGED"),
+            "diff leaked sibling content: {diff_wt}"
+        );
+
+        // 3. diff mode staged without path must not leak secret_sibling
+        let diff_staged = tool_git_inspect_ctx(
+            &JsonValue::object(vec![
+                ("mode", JsonValue::str("diff")),
+                ("staged", JsonValue::Bool(true)),
+            ]),
+            &cfg,
+            &mut ctx,
+        )
+        .expect("diff staged should succeed");
+        assert!(
+            diff_staged.contains("allowed staged"),
+            "staged diff missing allowed: {diff_staged}"
+        );
+        assert!(
+            !diff_staged.contains("SECRET_STAGED"),
+            "staged diff leaked sibling content: {diff_staged}"
+        );
+
+        // 4. diff mode with base_ref set to earlier commit must not leak secret_sibling
+        let diff_base = tool_git_inspect_ctx(
+            &JsonValue::object(vec![
+                ("mode", JsonValue::str("diff")),
+                ("base_ref", JsonValue::str(&first_commit)),
+            ]),
+            &cfg,
+            &mut ctx,
+        )
+        .expect("diff with base_ref should succeed");
+        assert!(
+            diff_base.contains("allowed/app.txt"),
+            "base diff missing allowed: {diff_base}"
+        );
+        assert!(
+            !diff_base.contains("secret_sibling"),
+            "base diff leaked sibling dir: {diff_base}"
+        );
+        assert!(
+            !diff_base.contains("TOP_SECRET_V2"),
+            "base diff leaked sibling content: {diff_base}"
+        );
+        assert!(
+            !diff_base.contains("PRIVATE_KEY_DATA"),
+            "base diff leaked sibling key: {diff_base}"
+        );
+
+        // 5. diff mode with empty tree hash must not leak secret_sibling
+        let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let diff_empty = tool_git_inspect_ctx(
+            &JsonValue::object(vec![
+                ("mode", JsonValue::str("diff")),
+                ("base_ref", JsonValue::str(empty_tree)),
+            ]),
+            &cfg,
+            &mut ctx,
+        )
+        .expect("diff with empty tree should succeed");
+        assert!(
+            diff_empty.contains("allowed/app.txt"),
+            "empty-tree diff missing allowed: {diff_empty}"
+        );
+        assert!(
+            !diff_empty.contains("secret_sibling"),
+            "empty-tree diff leaked sibling: {diff_empty}"
+        );
+        assert!(
+            !diff_empty.contains("TOP_SECRET"),
+            "empty-tree diff leaked sibling content: {diff_empty}"
+        );
+
+        // 6. log mode without path must not leak secret_sibling commits or stats
+        let log = tool_git_inspect_ctx(
+            &JsonValue::object(vec![("mode", JsonValue::str("log"))]),
+            &cfg,
+            &mut ctx,
+        )
+        .expect("log should succeed");
+        assert!(
+            log.contains("allowed update"),
+            "log missing allowed commit: {log}"
+        );
+        assert!(
+            !log.contains("secret_sibling"),
+            "log leaked sibling dir: {log}"
+        );
+        assert!(
+            !log.contains("credentials.txt"),
+            "log leaked sibling file: {log}"
+        );
+        assert!(
+            !log.contains("secret sibling update"),
+            "log leaked sibling commit: {log}"
+        );
+
+        // 7. explicit path escaping mount must be rejected
+        let escape_err = tool_git_inspect_ctx(
+            &JsonValue::object(vec![
+                ("mode", JsonValue::str("diff")),
+                ("path", JsonValue::str("../secret_sibling/credentials.txt")),
+            ]),
+            &cfg,
+            &mut ctx,
+        );
+        assert!(escape_err.is_err(), "escaping path must be rejected");
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn compute_mount_rel_refuses_escape() {
+        let dir_a = make_temp_dir("escape_a");
+        let dir_b = make_temp_dir("escape_b");
+        assert!(compute_mount_rel(&dir_a, &dir_a).unwrap().is_none());
+        let err = compute_mount_rel(&dir_a, &dir_b).unwrap_err();
+        let msg = match err {
+            ToolError::Message(m) => m,
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(msg.contains("mount boundary"), "unexpected error: {msg}");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
 }

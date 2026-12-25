@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::config::{
-    Config, KEEPALIVE_IDLE_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_HEADERS,
+    KEEPALIVE_IDLE_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_HEADER_LINE_BYTES, MAX_HEADERS,
     MAX_KEEPALIVE_REQUESTS, MAX_REQUEST_LINE_BYTES, MAX_TOTAL_HEADER_BYTES,
 };
 use crate::crypto::{base64_decode, url_decode};
@@ -71,27 +71,59 @@ pub(crate) struct HttpConn<'a, W: Write = TcpStream> {
     pub(crate) keep_alive: bool,
 }
 
-pub(crate) fn infer_base_url(req: &HttpRequest, config: &Config) -> String {
-    if let Some(ref u) = config.public_url {
-        return u.clone();
+fn is_safe_host_value(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '"' | '\'' | '/' | '\\' | '@' | '?' | '#' | ',')
+        })
+}
+
+pub(crate) fn infer_base_url(
+    peer: Option<SocketAddr>,
+    req: &HttpRequest,
+    config_public_url: Option<&str>,
+    bind: &str,
+) -> String {
+    if let Some(u) = config_public_url {
+        return u.to_string();
     }
-    let host = req
-        .headers
-        .get("x-forwarded-host")
-        .or_else(|| req.headers.get("host"))
-        .map(|s| s.trim())
-        .unwrap_or(config.bind.as_str());
-    let scheme = req
-        .headers
-        .get("x-forwarded-proto")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| {
-            if host.to_ascii_lowercase().contains(".ts.net") {
-                "https".to_string()
-            } else {
-                "http".to_string()
-            }
-        });
+    let trust_forwarded = peer.is_some_and(|p| p.ip().is_loopback());
+    let host = if trust_forwarded {
+        req.headers
+            .get("x-forwarded-host")
+            .map(|s| s.trim())
+            .filter(|h| is_safe_host_value(h) && is_allowed_host(h, config_public_url))
+            .or_else(|| {
+                req.headers
+                    .get("host")
+                    .map(|s| s.trim())
+                    .filter(|h| is_safe_host_value(h))
+            })
+            .unwrap_or(bind)
+    } else {
+        req.headers
+            .get("host")
+            .map(|s| s.trim())
+            .filter(|h| is_safe_host_value(h))
+            .unwrap_or(bind)
+    };
+    let forwarded_proto = if trust_forwarded {
+        req.headers
+            .get("x-forwarded-proto")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|p| p == "http" || p == "https")
+    } else {
+        None
+    };
+    let scheme = forwarded_proto.unwrap_or_else(|| {
+        if host.to_ascii_lowercase().contains(".ts.net") {
+            "https".to_string()
+        } else {
+            "http".to_string()
+        }
+    });
     format!("{scheme}://{host}")
 }
 
@@ -433,7 +465,11 @@ pub(crate) fn is_tailscale_ip(hostname: &str) -> bool {
 }
 
 pub(crate) fn is_allowed_host(host_header: &str, public_url: Option<&str>) -> bool {
-    let host = host_header.trim().to_ascii_lowercase();
+    let trimmed = host_header.trim();
+    if !is_safe_host_value(trimmed) {
+        return false;
+    }
+    let host = trimmed.to_ascii_lowercase();
     let hostname = if host.starts_with('[') {
         host.split(']').next().unwrap_or("").trim_start_matches('[')
     } else {
@@ -485,5 +521,69 @@ pub(crate) fn parse_basic_auth(header: Option<&String>) -> (Option<String>, Opti
     match decoded.split_once(':') {
         Some((id, sec)) => (Some(url_decode(id)), Some(url_decode(sec))),
         None => (None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddrV4;
+
+    #[test]
+    fn infer_base_url_rejects_untrusted_and_poisoned_forwarded_headers() {
+        let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50000));
+        let remote = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 9), 50000));
+
+        let mut req = HttpRequest::default();
+        req.headers.insert("host".into(), "127.0.0.1:8787".into());
+        req.headers
+            .insert("x-forwarded-host".into(), "evil.example.com".into());
+        req.headers
+            .insert("x-forwarded-proto".into(), "javascript".into());
+
+        // Loopback rejects disallowed X-Forwarded-Host and invalid X-Forwarded-Proto
+        assert_eq!(
+            infer_base_url(Some(loopback), &req, None, "127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+
+        // Remote peer ignores forwarded headers completely even if host is allowed
+        req.headers
+            .insert("x-forwarded-host".into(), "box.tail12345.ts.net".into());
+        req.headers
+            .insert("x-forwarded-proto".into(), "https".into());
+        assert_eq!(
+            infer_base_url(Some(remote), &req, None, "127.0.0.1:8787"),
+            "http://127.0.0.1:8787"
+        );
+
+        // Loopback accepts allowed X-Forwarded-Host and valid http/https proto
+        assert_eq!(
+            infer_base_url(Some(loopback), &req, None, "127.0.0.1:8787"),
+            "https://box.tail12345.ts.net"
+        );
+
+        // Host/XFH containing quotes, slash, whitespace, or control chars are rejected
+        for bad in [
+            "127.0.0.1\"injected",
+            "127.0.0.1/path",
+            "127.0.0.1 evil",
+            "127.0.0.1\r\nX: y",
+            "127.0.0.1,evil.com",
+            "user@127.0.0.1",
+        ] {
+            assert!(!is_allowed_host(bad, None), "expected reject for {bad:?}");
+        }
+
+        // Configured public_url always wins
+        assert_eq!(
+            infer_base_url(
+                Some(loopback),
+                &req,
+                Some("https://cfg.example.com"),
+                "127.0.0.1:8787"
+            ),
+            "https://cfg.example.com"
+        );
     }
 }

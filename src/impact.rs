@@ -1449,3 +1449,361 @@ fn format_report(
 
     out
 }
+
+/// Computes a structured JSON 1-hop / 2-hop / test blast-radius analysis scoped strictly to `repo_canon`.
+pub(crate) fn compute_anatomy_impact_json(
+    repo_canon: &Path,
+    repo_ws_prefix: &str,
+    state_dir: Option<&Path>,
+    rel_file_in_repo: &str,
+    symbol_query: &str,
+    hops: usize,
+) -> Result<JsonValue, ToolError> {
+    let clamped_hops = hops.clamp(1, MAX_HOPS);
+    let target_abs = crate::tools::resolve_workspace_path(repo_canon, rel_file_in_repo, true)
+        .map_err(ToolError::Message)?;
+    if !target_abs.is_file() {
+        return Err(ToolError::Message(format!(
+            "target path '{}' is not a file",
+            rel_file_in_repo
+        )));
+    }
+    let norm_target_rel = target_abs
+        .strip_prefix(repo_canon)
+        .unwrap_or(&target_abs)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let mut cache: HashMap<PathBuf, FileCacheEntry> = HashMap::new();
+    let entry = load_file_into_cache(&mut cache, &target_abs, &norm_target_rel)?;
+    let symbols_ref = ensure_symbols_extracted(entry);
+    let matched = find_matching_symbol(symbols_ref, symbol_query).ok();
+    let leaf = leaf_ident(matched.map(|s| s.name.as_str()).unwrap_or(symbol_query)).to_string();
+
+    let def = if let Some(span) = matched {
+        ResolvedTargetDef {
+            rel_path: norm_target_rel.clone(),
+            abs_path: target_abs.clone(),
+            query: symbol_query.to_string(),
+            proposed_signature: None,
+            qualified_name: span.qualified_name.clone(),
+            leaf_name: leaf,
+            kind: span.kind,
+            signature: span.signature.trim().to_string(),
+            span_lines: Some((span.start_line, span.end_line)),
+            decl_line: Some(span.decl_line),
+            found_definition: true,
+        }
+    } else {
+        ResolvedTargetDef {
+            rel_path: norm_target_rel.clone(),
+            abs_path: target_abs.clone(),
+            query: symbol_query.to_string(),
+            proposed_signature: None,
+            qualified_name: symbol_query.to_string(),
+            leaf_name: leaf,
+            kind: "symbol",
+            signature: String::new(),
+            span_lines: None,
+            decl_line: None,
+            found_definition: false,
+        }
+    };
+
+    let mut raw_files: Vec<(String, PathBuf)> = Vec::new();
+    collect_workspace_files(
+        repo_canon,
+        repo_canon,
+        false,
+        &mut raw_files,
+        MAX_SCAN_FILES,
+    );
+    let mut scanned_files: Vec<(String, PathBuf)> = raw_files
+        .into_iter()
+        .filter(|(_, abs)| is_candidate_source_file(abs))
+        .map(|(rel, abs)| (normalize_rel_path(&rel), abs))
+        .collect();
+    if !scanned_files.iter().any(|(_, abs)| abs == &def.abs_path) {
+        scanned_files.push((def.rel_path.clone(), def.abs_path.clone()));
+    }
+
+    let idx_snapshot =
+        crate::index::load_or_refresh_workspace_index(repo_canon, state_dir, &scanned_files);
+
+    let ctx = ExecContext::new(None, None, None);
+    let target_leaf = def.leaf_name.clone();
+    let (hop1_hits, _) = scan_references_for_ident(
+        &scanned_files,
+        Some(&idx_snapshot),
+        &target_leaf,
+        Some(&def),
+        DEFAULT_MAX_HITS_PER_SYMBOL,
+        &mut cache,
+        &ctx,
+    )?;
+
+    let fmt_ws_spec = |rel_file: &str, sym_opt: Option<&str>| -> String {
+        let base = if repo_ws_prefix.is_empty() || repo_ws_prefix == "." {
+            rel_file.to_string()
+        } else {
+            format!("{}/{}", repo_ws_prefix.trim_end_matches('/'), rel_file)
+        };
+        match sym_opt.filter(|s| !s.is_empty() && *s != "<top-level>") {
+            Some(s) => format!("{base}::{s}"),
+            None => base,
+        }
+    };
+
+    let target_node_id = format!("{}::{}", def.rel_path, def.qualified_name);
+    let mut hop1_direct_count = 0usize;
+    let mut hop1_import_count = 0usize;
+    let mut test_count = 0usize;
+    let mut hop2_count = 0usize;
+    let mut affected_files: BTreeSet<String> = BTreeSet::new();
+    let mut file_stats: BTreeMap<String, (usize, usize, usize, usize, BTreeSet<String>)> =
+        BTreeMap::new();
+    let mut nodes_json: Vec<JsonValue> = Vec::new();
+    let mut edges_json: Vec<JsonValue> = Vec::new();
+    let mut seen_node_keys: BTreeSet<(String, String, &'static str)> = BTreeSet::new();
+    let mut hop2_seeds: Vec<(Hop2Seed, String)> = Vec::new();
+    let mut seen_hop2_leaves: BTreeSet<String> = BTreeSet::new();
+
+    for hit in &hop1_hits {
+        if hit.category == RefCategory::Comment {
+            continue;
+        }
+        let tier = match hit.category {
+            RefCategory::DirectCall => {
+                hop1_direct_count += 1;
+                "hop1"
+            }
+            RefCategory::TestCall => {
+                test_count += 1;
+                "test"
+            }
+            RefCategory::Import => {
+                hop1_import_count += 1;
+                "import"
+            }
+            RefCategory::Comment => continue,
+        };
+        affected_files.insert(hit.rel_path.clone());
+        let st = file_stats.entry(hit.rel_path.clone()).or_default();
+        match tier {
+            "hop1" => st.0 += 1,
+            "test" => st.2 += 1,
+            "import" => st.3 += 1,
+            _ => {}
+        }
+        let sym_opt = if hit.enclosing_key != "<top-level>" && !hit.enclosing_key.is_empty() {
+            st.4.insert(hit.enclosing_key.clone());
+            Some(hit.enclosing_key.as_str())
+        } else {
+            None
+        };
+        let caller_id = match sym_opt {
+            Some(s) => format!("{}::{s}", hit.rel_path),
+            None => hit.rel_path.clone(),
+        };
+        let spec = fmt_ws_spec(&hit.rel_path, sym_opt);
+        if tier != "import" {
+            if seen_node_keys.insert((hit.rel_path.clone(), hit.enclosing_key.clone(), tier)) {
+                nodes_json.push(JsonValue::object(vec![
+                    ("id", JsonValue::str(&caller_id)),
+                    ("file_id", JsonValue::str(&hit.rel_path)),
+                    ("path", JsonValue::str(&hit.rel_path)),
+                    (
+                        "symbol",
+                        sym_opt.map(JsonValue::str).unwrap_or(JsonValue::Null),
+                    ),
+                    ("kind", JsonValue::str(hit.enclosing_kind.unwrap_or("file"))),
+                    ("tier", JsonValue::str(tier)),
+                    ("line", JsonValue::int(hit.line_no as i64)),
+                    ("preview", JsonValue::str(&hit.preview)),
+                    ("target_spec", JsonValue::str(&spec)),
+                    ("claim_scope_spec", JsonValue::str(&spec)),
+                ]));
+            }
+            edges_json.push(JsonValue::object(vec![
+                ("from", JsonValue::str(&caller_id)),
+                ("to", JsonValue::str(&target_node_id)),
+                ("from_file", JsonValue::str(&hit.rel_path)),
+                ("to_file", JsonValue::str(&def.rel_path)),
+                ("tier", JsonValue::str(tier)),
+                ("line", JsonValue::int(hit.line_no as i64)),
+                ("preview", JsonValue::str(&hit.preview)),
+            ]));
+        }
+
+        if clamped_hops >= 2
+            && hit.category == RefCategory::DirectCall
+            && hop2_seeds.len() < MAX_HOP2_SEEDS
+            && let Some(ref enc_leaf) = hit.enclosing_leaf
+            && enc_leaf != &target_leaf
+            && !is_trivial_enclosing_kind(hit.enclosing_kind)
+            && seen_hop2_leaves.insert(enc_leaf.clone())
+        {
+            hop2_seeds.push((
+                Hop2Seed {
+                    leaf: enc_leaf.clone(),
+                    source_rel_path: hit.rel_path.clone(),
+                    source_line: hit.line_no,
+                    source_enclosing: hit.enclosing_label.clone(),
+                },
+                caller_id,
+            ));
+        }
+    }
+
+    if clamped_hops >= 2 {
+        for (seed, seed_node_id) in hop2_seeds {
+            let (hits, _) = scan_references_for_ident(
+                &scanned_files,
+                Some(&idx_snapshot),
+                &seed.leaf,
+                None,
+                DEFAULT_MAX_HITS_PER_SYMBOL,
+                &mut cache,
+                &ctx,
+            )?;
+            for hit in hits {
+                if hit.category == RefCategory::Comment || hit.category == RefCategory::Import {
+                    continue;
+                }
+                if hit.rel_path == seed.source_rel_path
+                    && hit.enclosing_leaf.as_deref() == Some(seed.leaf.as_str())
+                {
+                    continue;
+                }
+                let tier = if hit.category == RefCategory::TestCall {
+                    test_count += 1;
+                    "test"
+                } else {
+                    hop2_count += 1;
+                    "hop2"
+                };
+                affected_files.insert(hit.rel_path.clone());
+                let st = file_stats.entry(hit.rel_path.clone()).or_default();
+                if tier == "test" {
+                    st.2 += 1;
+                } else {
+                    st.1 += 1;
+                }
+                let sym_opt = if hit.enclosing_key != "<top-level>" && !hit.enclosing_key.is_empty()
+                {
+                    st.4.insert(hit.enclosing_key.clone());
+                    Some(hit.enclosing_key.as_str())
+                } else {
+                    None
+                };
+                let caller_id = match sym_opt {
+                    Some(s) => format!("{}::{s}", hit.rel_path),
+                    None => hit.rel_path.clone(),
+                };
+                let spec = fmt_ws_spec(&hit.rel_path, sym_opt);
+                if seen_node_keys.insert((hit.rel_path.clone(), hit.enclosing_key.clone(), tier)) {
+                    nodes_json.push(JsonValue::object(vec![
+                        ("id", JsonValue::str(&caller_id)),
+                        ("file_id", JsonValue::str(&hit.rel_path)),
+                        ("path", JsonValue::str(&hit.rel_path)),
+                        (
+                            "symbol",
+                            sym_opt.map(JsonValue::str).unwrap_or(JsonValue::Null),
+                        ),
+                        ("kind", JsonValue::str(hit.enclosing_kind.unwrap_or("file"))),
+                        ("tier", JsonValue::str(tier)),
+                        ("line", JsonValue::int(hit.line_no as i64)),
+                        ("preview", JsonValue::str(&hit.preview)),
+                        ("target_spec", JsonValue::str(&spec)),
+                        ("claim_scope_spec", JsonValue::str(&spec)),
+                    ]));
+                }
+                edges_json.push(JsonValue::object(vec![
+                    ("from", JsonValue::str(&caller_id)),
+                    ("to", JsonValue::str(&seed_node_id)),
+                    ("from_file", JsonValue::str(&hit.rel_path)),
+                    ("to_file", JsonValue::str(&seed.source_rel_path)),
+                    ("tier", JsonValue::str(tier)),
+                    ("line", JsonValue::int(hit.line_no as i64)),
+                    ("preview", JsonValue::str(&hit.preview)),
+                ]));
+            }
+        }
+    }
+
+    let file_impacts_json: Vec<JsonValue> = file_stats
+        .into_iter()
+        .map(|(path, (d1, d2, tst, imp, syms))| {
+            let tier = if d1 > 0 {
+                "hop1"
+            } else if d2 > 0 {
+                "hop2"
+            } else if tst > 0 {
+                "test"
+            } else {
+                "import"
+            };
+            JsonValue::object(vec![
+                ("path", JsonValue::str(&path)),
+                ("tier", JsonValue::str(tier)),
+                ("direct_hits", JsonValue::int(d1 as i64)),
+                ("hop2_hits", JsonValue::int(d2 as i64)),
+                ("test_hits", JsonValue::int(tst as i64)),
+                ("import_hits", JsonValue::int(imp as i64)),
+                (
+                    "symbols",
+                    JsonValue::Array(syms.into_iter().map(|s| JsonValue::str(&s)).collect()),
+                ),
+            ])
+        })
+        .collect();
+
+    let (start_line, end_line, loc) = def
+        .span_lines
+        .map(|(s, e)| (s, e, e.saturating_sub(s) + 1))
+        .unwrap_or((0, 0, 0));
+    let target_spec = fmt_ws_spec(&def.rel_path, Some(&def.qualified_name));
+
+    Ok(JsonValue::object(vec![
+        (
+            "target",
+            JsonValue::object(vec![
+                ("repo_path", JsonValue::str(repo_ws_prefix)),
+                ("path", JsonValue::str(&def.rel_path)),
+                ("symbol", JsonValue::str(&def.qualified_name)),
+                ("qualified_name", JsonValue::str(&def.qualified_name)),
+                ("kind", JsonValue::str(def.kind)),
+                ("signature", JsonValue::str(&def.signature)),
+                ("start_line", JsonValue::int(start_line as i64)),
+                ("end_line", JsonValue::int(end_line as i64)),
+                ("loc", JsonValue::int(loc as i64)),
+                ("found_definition", JsonValue::Bool(def.found_definition)),
+                ("target_spec", JsonValue::str(&target_spec)),
+                ("claim_scope_spec", JsonValue::str(&target_spec)),
+            ]),
+        ),
+        ("hops", JsonValue::int(clamped_hops as i64)),
+        (
+            "summary",
+            JsonValue::object(vec![
+                (
+                    "hop1_direct_count",
+                    JsonValue::int(hop1_direct_count as i64),
+                ),
+                (
+                    "hop1_import_count",
+                    JsonValue::int(hop1_import_count as i64),
+                ),
+                ("test_count", JsonValue::int(test_count as i64)),
+                ("hop2_count", JsonValue::int(hop2_count as i64)),
+                (
+                    "affected_file_count",
+                    JsonValue::int(affected_files.len() as i64),
+                ),
+            ]),
+        ),
+        ("nodes", JsonValue::Array(nodes_json)),
+        ("file_impacts", JsonValue::Array(file_impacts_json)),
+        ("edges", JsonValue::Array(edges_json)),
+    ]))
+}

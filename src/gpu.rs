@@ -1,5 +1,5 @@
-use crate::config::{now_unix, now_unix_ms};
-use crate::crypto::{constant_time_eq, html_escape, parse_form_urlencoded, random_hex};
+use crate::config::{TailscaleMode, now_unix, now_unix_ms};
+use crate::crypto::{constant_time_eq, html_escape, parse_form_urlencoded, random_hex, sha256};
 use crate::http::{HttpConn, HttpRequest, parse_basic_auth, write_http_response};
 use crate::json::JsonValue;
 use crate::logging::{audit_log, security_log, truncate_log_val};
@@ -334,34 +334,11 @@ pub(crate) fn probe_nvidia_smi() -> LiveGpuProbe {
     }
 }
 
-pub(crate) fn is_loopback_peer(peer: Option<SocketAddr>, req: &HttpRequest) -> bool {
-    // If behind Tailscale Serve / Funnel or any reverse proxy forwarding headers, treat as remote
-    if req.headers.contains_key("x-forwarded-for")
-        || req.headers.contains_key("x-forwarded-host")
-        || req.headers.contains_key("tailscale-user-login")
-    {
-        return false;
-    }
-    let host_is_local = req
-        .headers
-        .get("host")
-        .map(|h| {
-            let low = h.trim().to_ascii_lowercase();
-            let hostname = if low.starts_with('[') {
-                low.split(']').next().unwrap_or("").trim_start_matches('[')
-            } else {
-                low.split(':').next().unwrap_or("")
-            };
-            hostname == "127.0.0.1" || hostname == "localhost" || hostname == "::1"
-        })
-        .unwrap_or(false);
-    peer.map(|p| p.ip().is_loopback()).unwrap_or(false) && host_is_local
-}
-
-/// Checks whether a dashboard HTTP request is authorized:
-/// 1. Direct local loopback browser access (`http://127.0.0.1:8787/gpu`) is allowed directly.
-/// 2. Remote Tailnet / Funnel requests accept either an OAuth Bearer token or HTTP Basic Auth
-///    with any username and `--secret` passphrase.
+/// Checks whether a dashboard HTTP request is authorized.
+///
+/// Authentication is required on all interfaces including loopback:
+/// accepts either an OAuth Bearer token (via `check_mcp_auth`) or HTTP Basic Auth
+/// with any username and `--secret` passphrase.
 type DashboardAuthErr = (u16, &'static str, Vec<(&'static str, String)>, &'static str);
 
 pub(crate) fn check_gpu_dashboard_auth(
@@ -370,12 +347,8 @@ pub(crate) fn check_gpu_dashboard_auth(
     base_url: &str,
     state: &AppState,
 ) -> Result<(), DashboardAuthErr> {
-    if is_loopback_peer(peer, req) {
-        return Ok(());
-    }
-
     if req.headers.contains_key("authorization") {
-        if check_mcp_auth(&req.headers, base_url, state).is_ok() {
+        if check_mcp_auth(peer, &req.headers, base_url, state).is_ok() {
             return Ok(());
         }
         let (_user, pass_opt) = parse_basic_auth(req.headers.get("authorization"));
@@ -400,12 +373,23 @@ pub(crate) fn check_gpu_dashboard_auth(
                     .unwrap()
                     .record_success_key(&rl_key);
                 if !state.config.allow_ts_users.is_empty() {
+                    if state.config.tailscale_mode == TailscaleMode::Off
+                        || !peer.is_some_and(|p| p.ip().is_loopback())
+                    {
+                        return Err((
+                            403,
+                            "Forbidden",
+                            vec![],
+                            "Tailscale user header is only trusted from local Tailscale proxy",
+                        ));
+                    }
                     let login = req
                         .headers
                         .get("tailscale-user-login")
                         .map(|s| s.to_ascii_lowercase())
                         .unwrap_or_default();
-                    if !state.config.allow_ts_users.iter().any(|u| u == &login) {
+                    if login.is_empty() || !state.config.allow_ts_users.iter().any(|u| u == &login)
+                    {
                         return Err((403, "Forbidden", vec![], "Tailscale user is not allowed"));
                     }
                 }
@@ -433,15 +417,83 @@ pub(crate) fn check_gpu_dashboard_auth(
     ))
 }
 
-fn verify_same_origin_post(req: &HttpRequest, config_public_url: Option<&str>) -> bool {
-    if let Some(origin) = req.headers.get("origin") {
-        let stripped = origin
-            .trim()
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        return crate::http::is_allowed_host(stripped, config_public_url);
+fn parse_origin(raw: &str, allow_path: bool) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
     }
-    true
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return None,
+    };
+    let authority = if allow_path {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        &rest[..end]
+    } else {
+        rest
+    };
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '\\'))
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_host, tail) = after_open.split_once(']')?;
+        if ipv6_host.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let p_str = tail.strip_prefix(':')?;
+            if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let p = p_str.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        };
+        (ipv6_host.to_ascii_lowercase(), port)
+    } else if let Some((h, p_str)) = authority.split_once(':') {
+        if h.is_empty() || p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        (h.to_ascii_lowercase(), p)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    Some((scheme, host, port))
+}
+
+fn verify_same_origin_post(
+    req: &HttpRequest,
+    base_url: &str,
+    config_public_url: Option<&str>,
+) -> bool {
+    let Some(origin_raw) = req.headers.get("origin") else {
+        return false;
+    };
+    let Some(origin) = parse_origin(origin_raw, false) else {
+        return false;
+    };
+    if let Some(pub_url) = config_public_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_origin(pub_url, true) == Some(origin);
+    }
+    if let Some(expected_base) = parse_origin(base_url, true) {
+        return origin == expected_base;
+    }
+    false
 }
 
 pub(crate) fn handle_gpu_dashboard_get(
@@ -468,14 +520,56 @@ pub(crate) fn handle_gpu_dashboard_get(
         );
     }
 
-    let csrf = issue_dashboard_csrf(state);
-    let html = render_gpu_dashboard_html(&csrf);
+    let (csrf_nonce, csrf_token) = match issue_dashboard_csrf(state) {
+        Ok(pair) => pair,
+        Err(e) => {
+            security_log(&format!("failed to issue GPU CSRF token: {e}"));
+            return write_http_response(
+                stream,
+                500,
+                "Internal Server Error",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                br#"{"error":"failed to generate CSRF token"}"#,
+            );
+        }
+    };
+    let csp_nonce = match random_hex(16) {
+        Ok(n) => n,
+        Err(e) => {
+            security_log(&format!("failed to generate GPU CSP nonce: {e}"));
+            return write_http_response(
+                stream,
+                500,
+                "Internal Server Error",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                br#"{"error":"failed to generate CSP nonce"}"#,
+            );
+        }
+    };
+
+    let mut set_cookie =
+        format!("{GPU_CSRF_COOKIE_NAME}={csrf_nonce}; HttpOnly; SameSite=Strict; Path=/gpu");
+    if base_url.to_ascii_lowercase().starts_with("https://") {
+        set_cookie.push_str("; Secure");
+    }
+    let csp = format!(
+        "default-src 'self'; script-src 'nonce-{csp_nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    );
+    let html = render_gpu_dashboard_html(&csrf_token, &csp_nonce);
     write_http_response(
         stream,
         200,
         "OK",
         "text/html; charset=utf-8",
-        &[("Cache-Control", "no-store"), ("X-Frame-Options", "DENY")],
+        &[
+            ("Cache-Control", "no-store"),
+            ("Content-Security-Policy", &csp),
+            ("X-Frame-Options", "DENY"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Set-Cookie", &set_cookie),
+        ],
         html.as_bytes(),
     )
 }
@@ -539,7 +633,7 @@ pub(crate) fn handle_gpu_api_stop(
         );
     }
 
-    if !verify_same_origin_post(req, state.config.public_url.as_deref()) {
+    if !verify_same_origin_post(req, base_url, state.config.public_url.as_deref()) {
         return write_http_response(
             stream,
             403,
@@ -607,7 +701,7 @@ pub(crate) fn handle_gpu_api_stop(
         )
     };
 
-    if !validate_dashboard_csrf(state, &csrf_tok) {
+    if !validate_dashboard_csrf(state, req, &csrf_tok) {
         return write_http_response(
             stream,
             403,
@@ -676,35 +770,82 @@ pub(crate) fn handle_gpu_api_stop(
     }
 }
 
-fn issue_dashboard_csrf(state: &AppState) -> String {
-    let tok = random_hex(16).unwrap_or_else(|_| "local-csrf".to_string());
-    let now = now_unix();
-    let mut store = state.oauth.lock().unwrap();
-    store.csrf_tokens.retain(|_, exp| *exp > now);
-    if store.csrf_tokens.len() < crate::config::MAX_PENDING_CSRF_TOKENS {
-        // Dashboard page stays open for hours; keep CSRF token valid for 24h
-        store.csrf_tokens.insert(tok.clone(), now + 24 * 3600);
+const GPU_CSRF_COOKIE_NAME: &str = "localscale_gpu_csrf";
+
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = sha256(key);
+        k_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
     }
-    tok
+    let mut inner_buf = Vec::with_capacity(BLOCK_SIZE + message.len());
+    for b in k_block {
+        inner_buf.push(b ^ 0x36);
+    }
+    inner_buf.extend_from_slice(message);
+    let inner_hash = sha256(&inner_buf);
+
+    let mut outer_buf = [0u8; BLOCK_SIZE + 32];
+    for (i, b) in k_block.iter().enumerate() {
+        outer_buf[i] = b ^ 0x5c;
+    }
+    outer_buf[BLOCK_SIZE..].copy_from_slice(&inner_hash);
+    let digest = sha256(&outer_buf);
+
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
-fn validate_dashboard_csrf(state: &AppState, token: &str) -> bool {
+fn compute_gpu_csrf_token(secret: &str, nonce: &str) -> String {
+    hmac_sha256_hex(
+        secret.as_bytes(),
+        format!("localscale-gpu-csrf-v1:{nonce}").as_bytes(),
+    )
+}
+
+fn extract_cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn issue_dashboard_csrf(state: &AppState) -> Result<(String, String), String> {
+    let nonce = random_hex(16)?;
+    let token = compute_gpu_csrf_token(&state.config.secret, &nonce);
+    Ok((nonce, token))
+}
+
+fn validate_dashboard_csrf(state: &AppState, req: &HttpRequest, token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
-    let now = now_unix();
-    let mut store = state.oauth.lock().unwrap();
-    store.csrf_tokens.retain(|_, exp| *exp > now);
-    // Non-destructive check so multiple tasks can be stopped without reloading the page
-    store
-        .csrf_tokens
-        .get(token)
-        .map(|&exp| exp > now)
-        .unwrap_or(false)
+    let Some(cookie_hdr) = req.headers.get("cookie") else {
+        return false;
+    };
+    let Some(nonce) = extract_cookie_value(cookie_hdr, GPU_CSRF_COOKIE_NAME) else {
+        return false;
+    };
+    if nonce.len() < 16 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let expected = compute_gpu_csrf_token(&state.config.secret, nonce);
+    constant_time_eq(token.as_bytes(), expected.as_bytes())
 }
 
-fn render_gpu_dashboard_html(csrf_token: &str) -> String {
+fn render_gpu_dashboard_html(csrf_token: &str, csp_nonce: &str) -> String {
     let escaped_csrf = html_escape(csrf_token);
+    let escaped_nonce = html_escape(csp_nonce);
     format!(
         r##"<!DOCTYPE html>
 <html lang="ja">
@@ -927,14 +1068,47 @@ fn render_gpu_dashboard_html(csrf_token: &str) -> String {
     cursor: pointer;
   }}
   .empty {{ color: var(--muted); font-size: 13px; padding: 8px 0; }}
+  .nav-pills {{
+    display: inline-flex;
+    align-items: center;
+    background: #0b0e14;
+    border: 1px solid #243047;
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }}
+  .nav-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #8b9bb4;
+    text-decoration: none;
+    white-space: nowrap;
+  }}
+  .nav-pill:hover {{ color: #e6edf3; background: rgba(255,255,255,0.04); }}
+  .nav-pill.active {{
+    background: rgba(77,163,255,0.14);
+    color: #4da3ff;
+    border: 1px solid rgba(77,163,255,0.35);
+  }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <div>
-      <h1>Localscale Single-GPU Queue &amp; Time Budget</h1>
-      <div class="sub" id="updated-at">Connecting...</div>
+    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+      <div>
+        <h1>Localscale Single-GPU Queue &amp; Time Budget</h1>
+        <div class="sub" id="updated-at">Connecting...</div>
+      </div>
+      <nav class="nav-pills" aria-label="Localscale Console">
+        <a class="nav-pill active" href="/gpu">GPU Queue (/gpu)</a>
+        <a class="nav-pill" href="/anatomy">Anatomy 設計図 (/anatomy)</a>
+      </nav>
     </div>
     <div class="hw-strip" id="hw-strip"></div>
   </header>
@@ -996,7 +1170,7 @@ fn render_gpu_dashboard_html(csrf_token: &str) -> String {
   </form>
 </dialog>
 
-<script>
+<script nonce="{escaped_nonce}">
 const CSRF_TOKEN = "{escaped_csrf}";
 let targetTaskId = null;
 
@@ -1012,9 +1186,12 @@ function fmtDur(secs) {{
 }}
 
 function esc(s) {{
-  const d = document.createElement("div");
-  d.textContent = s == null ? "" : String(s);
-  return d.innerHTML;
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }}
 
 const dlg = document.getElementById("stop-dialog");
@@ -1029,7 +1206,7 @@ document.querySelectorAll(".preset-btn").forEach(btn => {{
 
 document.getElementById("dlg-cancel").addEventListener("click", () => dlg.close());
 
-window.openStopModal = function(taskId, label, isQueued) {{
+function openStopModal(taskId, label, isQueued) {{
   targetTaskId = taskId;
   document.getElementById("stop-title").textContent =
     (isQueued ? "待機中ジョブを取り消し: " : "実行中GPUジョブを停止: ") + taskId + " (" + label + ")";
@@ -1038,7 +1215,7 @@ window.openStopModal = function(taskId, label, isQueued) {{
     : "ダッシュボードから手動停止";
   dlg.showModal();
   reasonInput.select();
-}};
+}}
 
 document.getElementById("stop-form").addEventListener("submit", async (ev) => {{
   ev.preventDefault();
@@ -1082,9 +1259,9 @@ function render(d) {{
   if (d.hw && d.hw.available) {{
     hw.innerHTML =
       `<span class="pill">${{esc(d.hw.name)}}</span>` +
-      `<span class="pill">VRAM ${{d.hw.mem_used_mib}} / ${{d.hw.mem_total_mib}} MiB</span>` +
-      `<span class="pill">Util ${{d.hw.util_pct}}%</span>` +
-      `<span class="pill">${{esc(d.hw.power_w)}} W · ${{d.hw.temp_c}}°C</span>`;
+      `<span class="pill">VRAM ${{esc(d.hw.mem_used_mib)}} / ${{esc(d.hw.mem_total_mib)}} MiB</span>` +
+      `<span class="pill">Util ${{esc(d.hw.util_pct)}}%</span>` +
+      `<span class="pill">${{esc(d.hw.power_w)}} W · ${{esc(d.hw.temp_c)}}°C</span>`;
   }} else {{
     hw.innerHTML = `<span class="pill">GPU Hardware Probe N/A</span>`;
   }}
@@ -1153,18 +1330,18 @@ function render(d) {{
     const pct = Math.min(100, (el / Math.max(1, active.budget_secs)) * 100);
     const badge = over
       ? `<span class="badge b-over">OVER BUDGET +${{fmtDur(el - active.budget_secs)}}</span>`
-      : `<span class="badge b-run">RUNNING (${{active.mode}})</span>`;
+      : `<span class="badge b-run">RUNNING (${{esc(active.mode)}})</span>`;
     aqHtml += `
       <div class="job-row">
         <div class="job-top">
           <div>${{badge}}<span class="job-title">${{esc(active.id)}} · ${{esc(active.label)}}</span></div>
-          <button class="btn-stop" onclick='openStopModal(${{JSON.stringify(active.id)}}, ${{JSON.stringify(active.label)}}, false)'>停止 (理由を記録)</button>
+          <button class="btn-stop" type="button" data-job-id="${{esc(active.id)}}" data-job-label="${{esc(active.label)}}" data-job-queued="0">停止 (理由を記録)</button>
         </div>
         <div class="prog-track"><div class="prog-fill ${{over ? "over" : ""}}" style="width:${{pct}}%"></div></div>
         <div class="meta">
           経過: <b>${{fmtDur(el)}}</b> / 予定予算: <b>${{fmtDur(active.budget_secs)}}</b>
           ${{active.auto_detected ? "(自動検知)" : "(明示指定)"}}
-          · pid=${{active.pid}} · cwd=${{esc(active.cwd)}}
+          · pid=${{esc(active.pid)}} · cwd=${{esc(active.cwd)}}
         </div>
         <div class="meta" style="margin-top:4px">cmd: ${{esc(active.command)}}</div>
       </div>`;
@@ -1179,10 +1356,10 @@ function render(d) {{
       <div class="job-row">
         <div class="job-top">
           <div>
-            <span class="badge b-queue">QUEUED #${{idx + 1}} (${{q.mode}})</span>
+            <span class="badge b-queue">QUEUED #${{idx + 1}} (${{esc(q.mode)}})</span>
             <span class="job-title">${{esc(q.id)}} · ${{esc(q.label)}}</span>
           </div>
-          <button class="btn-stop" onclick='openStopModal(${{JSON.stringify(q.id)}}, ${{JSON.stringify(q.label)}}, true)'>待機キャンセル</button>
+          <button class="btn-stop" type="button" data-job-id="${{esc(q.id)}}" data-job-label="${{esc(q.label)}}" data-job-queued="1">待機キャンセル</button>
         </div>
         <div class="meta">
           予定予算: <b>${{fmtDur(q.budget_secs)}}</b> · 開始見込み: あと約 <b>${{fmtDur(waitSec)}}</b> (現在 ${{fmtDur(waitedSoFar)}} 待機中) · cwd=${{esc(q.cwd)}}
@@ -1195,6 +1372,15 @@ function render(d) {{
     aqHtml = `<div class="empty">アクティブなGPUジョブはありません。</div>`;
   }}
   aq.innerHTML = aqHtml;
+  aq.querySelectorAll(".btn-stop").forEach(btn => {{
+    btn.addEventListener("click", () => {{
+      openStopModal(
+        btn.getAttribute("data-job-id") || "",
+        btn.getAttribute("data-job-label") || "",
+        btn.getAttribute("data-job-queued") === "1"
+      );
+    }});
+  }});
 
   // History
   const hl = document.getElementById("history-list");
@@ -1216,7 +1402,7 @@ function render(d) {{
               <span class="badge ${{bCls}}">${{esc(h.status)}}</span>
               <span class="job-title">${{esc(h.id)}} · ${{esc(h.label)}}</span>
             </div>
-            <div class="meta">完了 ${{finishedTime}} · 実測 <b>${{fmtDur(h.actual_secs)}}</b> / 予算 ${{fmtDur(h.budget_secs)}}</div>
+            <div class="meta">完了 ${{esc(finishedTime)}} · 実測 <b>${{fmtDur(h.actual_secs)}}</b> / 予算 ${{fmtDur(h.budget_secs)}}</div>
           </div>
           <div style="position:relative;height:8px;background:#1b2230;border-radius:4px;overflow:hidden;margin:6px 0">
             <div style="position:absolute;left:0;top:0;bottom:0;width:${{budPct}}%;background:rgba(255,255,255,0.12)"></div>
@@ -1235,4 +1421,416 @@ setInterval(refresh, 2000);
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::time::UNIX_EPOCH;
+
+    use crate::config::{Config, SecretSource, WorkspaceMount, finalize_mounts};
+    use crate::crypto::base64_encode;
+    use crate::mcp::McpSessionHub;
+    use crate::oauth::{AuthRateLimiter, OAuthStore};
+    use crate::ownership::OwnershipRegistry;
+    use crate::tasks::TaskManager;
+
+    fn make_test_state(
+        tag: &str,
+        tailscale_mode: TailscaleMode,
+        allow_ts_users: Vec<String>,
+    ) -> (std::path::PathBuf, AppState) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "localscale_gpu_sec_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mount = WorkspaceMount::parse_spec(&dir.to_string_lossy(), false).unwrap();
+        let (canon_root, mounts) = finalize_mounts(vec![mount]).unwrap();
+        let config = Config {
+            bind: "127.0.0.1:8787".to_string(),
+            root: canon_root,
+            mounts,
+            public_url: None,
+            secret: "gpu-sec-test-secret".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            kill_tasks_on_exit: true,
+            allow_ts_users,
+            default_timeout_secs: 15,
+            max_timeout_secs: 30,
+            allow_exec: false,
+            allow_static_bearer: true,
+            tailscale_mode,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+            instructions_file: None,
+            load_global_instructions: false,
+            require_lease: false,
+            ownership: Arc::new(OwnershipRegistry::new_in_memory()),
+        };
+        let (tasks, _, _) = TaskManager::new(None, true).unwrap();
+        let state = AppState {
+            config,
+            oauth: Mutex::new(OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks,
+            mcp_hub: Arc::new(McpSessionHub::default()),
+        };
+        (dir, state)
+    }
+
+    fn make_req(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpRequest {
+        let mut map = HashMap::new();
+        for (k, v) in headers {
+            map.insert(k.to_ascii_lowercase(), (*v).to_string());
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            version: "HTTP/1.1".to_string(),
+            headers: map,
+            body: body.to_vec(),
+        }
+    }
+
+    fn extract_header_value<'a>(raw_resp: &'a str, name: &str) -> Option<&'a str> {
+        let head = raw_resp
+            .split_once("\r\n\r\n")
+            .map(|(h, _)| h)
+            .unwrap_or(raw_resp);
+        for line in head.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case(name)
+            {
+                return Some(v.trim());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn gpu_html_escapes_all_five_chars_and_uses_csp_nonce_without_inline_onclick() {
+        let html = render_gpu_dashboard_html("tok123", "nonceabc");
+        assert!(html.contains(r#"<script nonce="nonceabc">"#));
+        assert!(html.contains(r#"const CSRF_TOKEN = "tok123";"#));
+        assert!(!html.contains("onclick='openStopModal"));
+        assert!(!html.contains("onclick="));
+        assert!(html.contains(r#"data-job-id=""#));
+        assert!(html.contains(r#"data-job-label=""#));
+        assert!(html.contains(r#"data-job-queued="0""#));
+        assert!(html.contains(r#"data-job-queued="1""#));
+        assert!(html.contains(r#".replace(/&/g, "&amp;")"#));
+        assert!(html.contains(r#".replace(/</g, "&lt;")"#));
+        assert!(html.contains(r#".replace(/>/g, "&gt;")"#));
+        assert!(html.contains(r#".replace(/"/g, "&quot;")"#));
+        assert!(html.contains(r#".replace(/'/g, "&#39;")"#));
+    }
+
+    #[test]
+    fn verify_same_origin_post_rejects_missing_and_foreign_ts_net_origins() {
+        let req_no_origin = make_req("POST", "/gpu/api/stop", &[("host", "127.0.0.1:8787")], b"");
+        assert!(!verify_same_origin_post(
+            &req_no_origin,
+            "http://127.0.0.1:8787",
+            None
+        ));
+
+        let req_ts_attacker = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "myhost.tail1234.ts.net"),
+                ("origin", "https://attacker.tail9999.ts.net"),
+            ],
+            b"",
+        );
+        assert!(!verify_same_origin_post(
+            &req_ts_attacker,
+            "https://myhost.tail1234.ts.net",
+            None
+        ));
+
+        let req_ts_attacker_vs_loopback = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "127.0.0.1:8787"),
+                ("origin", "https://attacker.tail9999.ts.net"),
+            ],
+            b"",
+        );
+        assert!(!verify_same_origin_post(
+            &req_ts_attacker_vs_loopback,
+            "http://127.0.0.1:8787",
+            None
+        ));
+
+        let req_ts_ok = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "myhost.tail1234.ts.net"),
+                ("origin", "https://myhost.tail1234.ts.net"),
+            ],
+            b"",
+        );
+        assert!(verify_same_origin_post(
+            &req_ts_ok,
+            "https://myhost.tail1234.ts.net",
+            None
+        ));
+
+        let req_local_default_port = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[("host", "127.0.0.1"), ("origin", "http://127.0.0.1:80")],
+            b"",
+        );
+        assert!(verify_same_origin_post(
+            &req_local_default_port,
+            "http://127.0.0.1",
+            None
+        ));
+
+        let req_pub_mismatch = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "127.0.0.1:8787"),
+                ("origin", "http://127.0.0.1:8787"),
+            ],
+            b"",
+        );
+        assert!(!verify_same_origin_post(
+            &req_pub_mismatch,
+            "http://127.0.0.1:8787",
+            Some("https://myhost.tail1234.ts.net")
+        ));
+    }
+
+    fn run_gpu_handler(f: impl FnOnce(&mut HttpConn<'_>) -> io::Result<()>) -> String {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        {
+            let mut conn = HttpConn {
+                writer: &mut server,
+                keep_alive: false,
+            };
+            f(&mut conn).unwrap();
+        }
+        drop(server);
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn gpu_dashboard_requires_auth_on_loopback_and_enforces_cookie_bound_csrf() {
+        let (dir, state) = make_test_state("auth_csrf", TailscaleMode::Off, Vec::new());
+        let loopback = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234));
+        let base_url = "http://127.0.0.1:8787";
+
+        // 1. Unauthenticated loopback GET /gpu must fail with 401
+        let unauth_req = make_req("GET", "/gpu", &[("host", "127.0.0.1:8787")], b"");
+        let unauth_resp = run_gpu_handler(|conn| {
+            handle_gpu_dashboard_get(conn, loopback, &unauth_req, base_url, &state)
+        });
+        assert!(
+            unauth_resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{unauth_resp}"
+        );
+
+        // 2. Basic Auth GET /gpu succeeds with CSP nonce, security headers, and HttpOnly SameSite=Strict cookie
+        let auth_val = format!("Basic {}", base64_encode(b"user:gpu-sec-test-secret"));
+        let auth_req = make_req(
+            "GET",
+            "/gpu",
+            &[("host", "127.0.0.1:8787"), ("authorization", &auth_val)],
+            b"",
+        );
+        let ok_resp = run_gpu_handler(|conn| {
+            handle_gpu_dashboard_get(conn, loopback, &auth_req, base_url, &state)
+        });
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
+        let csp = extract_header_value(&ok_resp, "content-security-policy").unwrap();
+        assert!(csp.contains("script-src 'nonce-"), "{csp}");
+        assert_eq!(
+            extract_header_value(&ok_resp, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            extract_header_value(&ok_resp, "x-frame-options"),
+            Some("DENY")
+        );
+        assert_eq!(
+            extract_header_value(&ok_resp, "referrer-policy"),
+            Some("no-referrer")
+        );
+        let set_cookie = extract_header_value(&ok_resp, "set-cookie").unwrap();
+        assert!(
+            set_cookie.starts_with("localscale_gpu_csrf="),
+            "{set_cookie}"
+        );
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(set_cookie.contains("SameSite=Strict"), "{set_cookie}");
+        assert!(set_cookie.contains("Path=/gpu"), "{set_cookie}");
+        assert!(!set_cookie.contains("; Secure"), "{set_cookie}");
+
+        let nonce = set_cookie
+            .strip_prefix("localscale_gpu_csrf=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let body = ok_resp.split_once("\r\n\r\n").unwrap().1;
+        let csrf_token = body
+            .split(r#"const CSRF_TOKEN = ""#)
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("CSRF token embedded in HTML");
+        assert_eq!(csrf_token.len(), 64);
+
+        let stop_body = format!(r#"{{"task_id":"missing-job","csrf_token":"{csrf_token}"}}"#);
+        let cookie_hdr = format!("localscale_gpu_csrf={nonce}");
+
+        // 3. Valid Basic Auth + matching Origin + valid cookie-bound CSRF passes guards (404 missing job)
+        let stop_ok_req = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "127.0.0.1:8787"),
+                ("origin", "http://127.0.0.1:8787"),
+                ("authorization", &auth_val),
+                ("content-type", "application/json"),
+                ("cookie", &cookie_hdr),
+            ],
+            stop_body.as_bytes(),
+        );
+        let stop_ok_resp = run_gpu_handler(|conn| {
+            handle_gpu_api_stop(conn, loopback, &stop_ok_req, base_url, &state)
+        });
+        assert!(
+            stop_ok_resp.starts_with("HTTP/1.1 404 Not Found"),
+            "{stop_ok_resp}"
+        );
+
+        // 4. Missing cookie fails with 403
+        let stop_no_cookie_req = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "127.0.0.1:8787"),
+                ("origin", "http://127.0.0.1:8787"),
+                ("authorization", &auth_val),
+                ("content-type", "application/json"),
+            ],
+            stop_body.as_bytes(),
+        );
+        let stop_no_cookie_resp = run_gpu_handler(|conn| {
+            handle_gpu_api_stop(conn, loopback, &stop_no_cookie_req, base_url, &state)
+        });
+        assert!(
+            stop_no_cookie_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "{stop_no_cookie_resp}"
+        );
+
+        // 5. Mismatched cookie fails with 403
+        let stop_bad_cookie_req = make_req(
+            "POST",
+            "/gpu/api/stop",
+            &[
+                ("host", "127.0.0.1:8787"),
+                ("origin", "http://127.0.0.1:8787"),
+                ("authorization", &auth_val),
+                ("content-type", "application/json"),
+                (
+                    "cookie",
+                    "localscale_gpu_csrf=00112233445566778899aabbccddeeff",
+                ),
+            ],
+            stop_body.as_bytes(),
+        );
+        let stop_bad_cookie_resp = run_gpu_handler(|conn| {
+            handle_gpu_api_stop(conn, loopback, &stop_bad_cookie_req, base_url, &state)
+        });
+        assert!(
+            stop_bad_cookie_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "{stop_bad_cookie_resp}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_dashboard_rejects_spoofed_tailscale_user_header() {
+        let auth_val = format!("Basic {}", base64_encode(b"user:gpu-sec-test-secret"));
+        let loopback = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51234));
+        let remote = Some(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+            51234,
+        ));
+        let req = make_req(
+            "GET",
+            "/gpu",
+            &[
+                ("host", "myhost.tail1234.ts.net"),
+                ("authorization", &auth_val),
+                ("tailscale-user-login", "alice@example.com"),
+            ],
+            b"",
+        );
+
+        let (dir_off, state_off) = make_test_state(
+            "ts_off",
+            TailscaleMode::Off,
+            vec!["alice@example.com".to_string()],
+        );
+        assert_eq!(
+            check_gpu_dashboard_auth(loopback, &req, "https://myhost.tail1234.ts.net", &state_off)
+                .unwrap_err()
+                .0,
+            403
+        );
+        let _ = fs::remove_dir_all(&dir_off);
+
+        let (dir_serve, state_serve) = make_test_state(
+            "ts_serve",
+            TailscaleMode::Serve,
+            vec!["alice@example.com".to_string()],
+        );
+        assert_eq!(
+            check_gpu_dashboard_auth(remote, &req, "https://myhost.tail1234.ts.net", &state_serve)
+                .unwrap_err()
+                .0,
+            403
+        );
+        assert!(
+            check_gpu_dashboard_auth(
+                loopback,
+                &req,
+                "https://myhost.tail1234.ts.net",
+                &state_serve
+            )
+            .is_ok()
+        );
+        let _ = fs::remove_dir_all(&dir_serve);
+    }
 }

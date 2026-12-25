@@ -12,6 +12,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -34,6 +35,7 @@ const DEFAULT_MAX_CONTINUATION_TOKENS: usize = 48;
 /// Default minimum Q16.16 Laplace lower confidence bound required to push (`~0.70`).
 pub(crate) const DEFAULT_MIN_PUSH_LCB_Q16: u32 = 45_875;
 
+#[cfg(test)]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
@@ -107,21 +109,7 @@ fn index_state_path(canon_root: &Path, state_dir: &Path) -> PathBuf {
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("mtp_state"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, path)
+    crate::config::atomic_write_private_file(path, bytes).map_err(std::io::Error::other)
 }
 
 fn load_oracle_from_disk(canon_root: &Path, state_dir: &Path) -> Option<OracleWorkspaceState> {
@@ -419,6 +407,43 @@ pub(crate) fn active_forbidden_identifiers(
     }
 
     forbidden.into_iter().collect()
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QuarantinedSpanInfo {
+    pub(crate) rel_path: String,
+    pub(crate) symbol: Option<String>,
+    pub(crate) quarantine_hits: u32,
+}
+
+pub(crate) fn active_quarantined_spans(
+    workspace_root: &Path,
+    state_dir: Option<&Path>,
+) -> Vec<QuarantinedSpanInfo> {
+    let canon_root = canonicalize_root(workspace_root);
+    let mut guard = oracle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let state = ensure_oracle_loaded(&mut guard, &canon_root, state_dir);
+    let mut latest_by_key: HashMap<(String, Option<String>), &OracleSpanRecord> = HashMap::new();
+    for rec in &state.records {
+        if rec.invalid_at_epoch.is_none() {
+            latest_by_key.insert((rec.rel_path.clone(), rec.symbol.clone()), rec);
+        }
+    }
+    let mut out: Vec<QuarantinedSpanInfo> = latest_by_key
+        .into_values()
+        .filter(|r| r.tier == VerificationTier::Quarantined)
+        .map(|r| QuarantinedSpanInfo {
+            rel_path: r.rel_path.clone(),
+            symbol: r.symbol.clone(),
+            quarantine_hits: r.quarantine_hits,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    out
 }
 
 fn oracle_span_status(

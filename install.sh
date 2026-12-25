@@ -67,6 +67,18 @@ detect_target() {
   echo "${arch_part}-${os_part}"
 }
 
+sha256_file() {
+  if need_cmd sha256sum; then
+    sha256sum "$1" | awk '{print $1}'
+  elif need_cmd shasum; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif need_cmd openssl; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    return 1
+  fi
+}
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP_DIR"
@@ -81,8 +93,39 @@ installed=0
 # 1. Try prebuilt release tarball if available
 if [ "$FROM_SOURCE" -eq 0 ] && need_cmd curl && need_cmd tar; then
   if target="$(detect_target 2>/dev/null)"; then
-    release_url="https://github.com/${REPO}/releases/latest/download/${BIN_NAME}-${target}.tar.gz"
+    base_url="https://github.com/${REPO}/releases/latest/download"
+    asset_name="${BIN_NAME}-${target}.tar.gz"
+    release_url="${base_url}/${asset_name}"
+    checksums_url="${base_url}/SHA256SUMS.txt"
     if curl -fsSL "$release_url" -o "$TMP_DIR/release.tar.gz" 2>/dev/null; then
+      if ! curl -fsSL "$checksums_url" -o "$TMP_DIR/SHA256SUMS.txt" 2>/dev/null; then
+        echo "error: failed to download SHA256SUMS.txt from $checksums_url; aborting before extraction" >&2
+        exit 1
+      fi
+      expected_sha="$(awk -v name="$asset_name" '
+        {
+          f = $2
+          sub(/^\*/, "", f)
+          if (f == name && $1 ~ /^[0-9a-fA-F]{64}$/) {
+            print tolower($1)
+            exit
+          }
+        }
+      ' "$TMP_DIR/SHA256SUMS.txt")"
+      if [ -z "$expected_sha" ]; then
+        echo "error: SHA256SUMS.txt does not contain a valid SHA-256 entry for $asset_name; aborting before extraction" >&2
+        exit 1
+      fi
+      if ! actual_sha="$(sha256_file "$TMP_DIR/release.tar.gz")"; then
+        echo "error: no SHA-256 tool found (need sha256sum, shasum, or openssl) to verify $asset_name; aborting before extraction" >&2
+        exit 1
+      fi
+      actual_sha="$(printf '%s' "$actual_sha" | tr 'A-F' 'a-f')"
+      if [ "$actual_sha" != "$expected_sha" ]; then
+        echo "error: SHA-256 checksum mismatch for $asset_name (expected $expected_sha, got $actual_sha); aborting before extraction" >&2
+        exit 1
+      fi
+      echo "Verified SHA-256 checksum for $asset_name"
       tar -xzf "$TMP_DIR/release.tar.gz" -C "$TMP_DIR"
       if [ -f "$TMP_DIR/$BIN_NAME" ]; then
         cp "$TMP_DIR/$BIN_NAME" "$DEST"

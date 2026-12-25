@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+mod anatomy;
+mod anatomy_ui;
 mod cli;
 mod codemode;
 mod config;
@@ -41,13 +43,17 @@ mod tools;
 mod tx;
 mod tx_engine;
 
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, IsTerminal};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::anatomy::{
+    handle_anatomy_api_graph, handle_anatomy_api_impact, handle_anatomy_api_repos,
+    handle_anatomy_get,
+};
 use crate::config::{
     DEFAULT_SCOPE, KEEPALIVE_IDLE_TIMEOUT_SECS, MAX_CONCURRENT_CONNECTIONS, MAX_KEEPALIVE_REQUESTS,
     MAX_SSE_STREAMS, SERVER_NAME, SERVER_VERSION, SecretSource, TailscaleMode, parse_args,
@@ -67,7 +73,7 @@ use crate::mcp::{
 use crate::oauth::{
     AppState, AuthRateLimiter, OAuthStore, check_mcp_auth, handle_auth_server_metadata,
     handle_oauth_authorize_get, handle_oauth_authorize_post, handle_oauth_register,
-    handle_oauth_token, handle_protected_resource_metadata,
+    handle_oauth_token, handle_protected_resource_metadata, sanitize_www_auth_base_url,
 };
 use crate::tailscale::{
     SHUTDOWN_REQUESTED, TailscaleGuard, format_tailscale_public_url, inspect_tailscale_status,
@@ -253,11 +259,18 @@ pub fn run_from_env() {
             eprintln!("  passphrase     : loaded from {}", p.display());
         }
         SecretSource::GeneratedAndSaved(p) => {
-            eprintln!(
-                "  passphrase     : {} (generated & saved to {})",
-                config.secret,
-                p.display()
-            );
+            if io::stderr().is_terminal() {
+                eprintln!(
+                    "  passphrase     : {} (generated & saved to {})",
+                    config.secret,
+                    p.display()
+                );
+            } else {
+                eprintln!(
+                    "  passphrase     : secret saved to {} (mode 0600); omitted from non-TTY logs",
+                    p.display()
+                );
+            }
         }
         SecretSource::GeneratedEphemeral => {
             eprintln!(
@@ -461,9 +474,26 @@ fn handle_single_request(
     state: &AppState,
 ) -> io::Result<()> {
     // Host header validation against DNS rebinding
-    if let Some(host) = req.headers.get("host")
-        && !is_allowed_host(host, state.config.public_url.as_deref())
-    {
+    let Some(host) = req
+        .headers
+        .get("host")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        security_log(&format!(
+            "rejected 400 missing Host header path={}",
+            truncate_log_val(&req.path, 80)
+        ));
+        return write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[],
+            br#"{"error":"missing Host header"}"#,
+        );
+    };
+    if !is_allowed_host(host, state.config.public_url.as_deref()) {
         security_log(&format!(
             "rejected 403 host={:?} path={}",
             truncate_log_val(host, 80),
@@ -476,6 +506,30 @@ fn handle_single_request(
             "application/json",
             &[],
             br#"{"error":"forbidden host header"}"#,
+        );
+    }
+
+    let trust_forwarded = peer_addr.is_some_and(|p| p.ip().is_loopback());
+    if trust_forwarded
+        && let Some(xfh) = req
+            .headers
+            .get("x-forwarded-host")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        && !is_allowed_host(xfh, state.config.public_url.as_deref())
+    {
+        security_log(&format!(
+            "rejected 403 x-forwarded-host={:?} path={}",
+            truncate_log_val(xfh, 80),
+            truncate_log_val(&req.path, 80)
+        ));
+        return write_http_response(
+            stream,
+            403,
+            "Forbidden",
+            "application/json",
+            &[],
+            br#"{"error":"forbidden x-forwarded-host header"}"#,
         );
     }
 
@@ -500,7 +554,12 @@ fn handle_single_request(
         );
     }
 
-    let base_url = infer_base_url(req, &state.config);
+    let base_url = infer_base_url(
+        peer_addr,
+        req,
+        state.config.public_url.as_deref(),
+        &state.config.bind,
+    );
 
     // Health check
     if req.method == "GET" && req.path == "/health" {
@@ -543,12 +602,12 @@ fn handle_single_request(
                 br#"{"error":"method_not_allowed"}"#,
             );
         }
-        return handle_oauth_register(stream, req, state);
+        return handle_oauth_register(stream, peer_addr, req, state);
     }
 
     if req.path == "/oauth/authorize" {
         return match req.method.as_str() {
-            "GET" => handle_oauth_authorize_get(stream, req, state),
+            "GET" => handle_oauth_authorize_get(stream, peer_addr, req, &base_url, state),
             "POST" => handle_oauth_authorize_post(stream, peer_addr, req, &base_url, state),
             _ => write_http_response(
                 stream,
@@ -572,7 +631,7 @@ fn handle_single_request(
                 br#"{"error":"method_not_allowed"}"#,
             );
         }
-        return handle_oauth_token(stream, req, &base_url, state);
+        return handle_oauth_token(stream, peer_addr, req, &base_url, state);
     }
 
     // ------------------------------------------------------------------------
@@ -621,6 +680,65 @@ fn handle_single_request(
     }
 
     // ------------------------------------------------------------------------
+    // Zero-Dependency Codebase Blueprint Dashboard (/anatomy, /api/anatomy/*)
+    // ------------------------------------------------------------------------
+    if req.path == "/anatomy" || req.path == "/anatomy/" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_anatomy_get(stream, peer_addr, req, &base_url, state);
+    }
+
+    if req.path == "/api/anatomy/repos" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_anatomy_api_repos(stream, peer_addr, req, &base_url, state);
+    }
+
+    if req.path == "/api/anatomy/graph" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_anatomy_api_graph(stream, peer_addr, req, &base_url, state);
+    }
+
+    if req.path == "/api/anatomy/impact" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_anatomy_api_impact(stream, peer_addr, req, &base_url, state);
+    }
+
+    // ------------------------------------------------------------------------
     // MCP Endpoint (/mcp or /)
     // ------------------------------------------------------------------------
     if req.path != "/mcp" && req.path != "/" {
@@ -635,15 +753,16 @@ fn handle_single_request(
     }
 
     // Authenticate before processing MCP methods
-    if let Err((status, reason, msg)) = check_mcp_auth(&req.headers, &base_url, state) {
+    if let Err((status, reason, msg)) = check_mcp_auth(peer_addr, &req.headers, &base_url, state) {
         security_log(&format!(
             "rejected {status} method={} path={} reason={msg:?}",
             req.method,
             truncate_log_val(&req.path, 80)
         ));
         let body = format!(r#"{{"error":{}}}"#, json_escape(msg));
+        let safe_base_url = sanitize_www_auth_base_url(&base_url);
         let www_auth = format!(
-            r#"Bearer resource_metadata="{base_url}/.well-known/oauth-protected-resource/mcp", scope="{DEFAULT_SCOPE}""#
+            r#"Bearer resource_metadata="{safe_base_url}/.well-known/oauth-protected-resource/mcp", scope="{DEFAULT_SCOPE}""#
         );
         let extra = if status == 401 {
             vec![("WWW-Authenticate", www_auth.as_str())]
@@ -2505,9 +2624,13 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let host = format!("127.0.0.1:{port}");
+        let origin = format!("http://{host}");
+        let basic_auth = base64_encode(b"localscale:gpu_secret");
         let st_srv = Arc::clone(&state);
         let srv_handle = std::thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let (srv_stream, _) = listener.accept().unwrap();
                 let _ = super::handle_connection(srv_stream, &st_srv);
             }
@@ -2523,15 +2646,36 @@ mod tests {
         };
 
         // Remote forwarded request without auth must be rejected with 401
-        let unauth = send_http(
-            "GET /gpu HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: close\r\n\r\n",
-        );
+        let unauth = send_http(&format!(
+            "GET /gpu HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: close\r\n\r\n"
+        ));
         assert!(unauth.contains("HTTP/1.1 401 Unauthorized"), "{unauth}");
 
-        // Direct loopback GET /gpu succeeds without passphrase and embeds CSRF token
-        let html_resp =
-            send_http("GET /gpu HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        // Direct loopback GET /gpu without auth must also be rejected with 401
+        let unauth_loopback = send_http(&format!(
+            "GET /gpu HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(
+            unauth_loopback.contains("HTTP/1.1 401 Unauthorized"),
+            "{unauth_loopback}"
+        );
+
+        // Authenticated loopback GET /gpu succeeds and embeds CSRF token + Set-Cookie
+        let html_resp = send_http(&format!(
+            "GET /gpu HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {basic_auth}\r\nConnection: close\r\n\r\n"
+        ));
         assert!(html_resp.contains("HTTP/1.1 200 OK"), "{html_resp}");
+        let csrf_cookie = html_resp
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if !k.trim().eq_ignore_ascii_case("set-cookie") {
+                    return None;
+                }
+                let nv = v.trim().split(';').next()?.trim();
+                nv.strip_prefix("localscale_gpu_csrf=").map(str::to_string)
+            })
+            .expect("localscale_gpu_csrf cookie in /gpu response");
         let csrf = html_resp
             .lines()
             .find_map(|l| {
@@ -2551,7 +2695,7 @@ mod tests {
         ])
         .to_json_string();
         let stop_q_resp = send_http(&format!(
-            "POST /gpu/api/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{stop_q_body}",
+            "POST /gpu/api/stop HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {basic_auth}\r\nOrigin: {origin}\r\nCookie: localscale_gpu_csrf={csrf_cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{stop_q_body}",
             stop_q_body.len()
         ));
         assert!(stop_q_resp.contains(r#""ok":true"#), "{stop_q_resp}");
@@ -2563,19 +2707,19 @@ mod tests {
                 "reason",
                 JsonValue::str("時間予算超過のためダッシュボードから手動停止"),
             ),
-            ("csrf_token", JsonValue::String(csrf)),
+            ("csrf_token", JsonValue::String(csrf.clone())),
         ])
         .to_json_string();
         let stop_r_resp = send_http(&format!(
-            "POST /gpu/api/stop HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{stop_r_body}",
+            "POST /gpu/api/stop HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {basic_auth}\r\nOrigin: {origin}\r\nCookie: localscale_gpu_csrf={csrf_cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{stop_r_body}",
             stop_r_body.len()
         ));
         assert!(stop_r_resp.contains(r#""ok":true"#), "{stop_r_resp}");
 
         // Verify status API reflects history + reasons
-        let api_resp = send_http(
-            "GET /gpu/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
-        );
+        let api_resp = send_http(&format!(
+            "GET /gpu/api/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {basic_auth}\r\nConnection: close\r\n\r\n"
+        ));
         assert!(api_resp.contains("HTTP/1.1 200 OK"), "{api_resp}");
         assert!(
             api_resp.contains("時間予算超過のためダッシュボードから手動停止"),
@@ -3394,11 +3538,19 @@ export const formatTag = (name: string): string => {
         let mut req_xff = HttpRequest::default();
         req_xff.headers.insert(
             "x-forwarded-for".into(),
-            "[2001:0db8::0001]:443, 10.0.0.1".into(),
+            "198.51.100.1, [2001:0db8::0001]:443".into(),
         );
         assert_eq!(
             extract_rate_limit_key(Some(loopback_v6), &req_xff),
             "ip:2001:db8::1"
+        );
+        req_xff.headers.insert(
+            "x-forwarded-for".into(),
+            "[2001:0db8::0001]:443, 10.0.0.1".into(),
+        );
+        assert_eq!(
+            extract_rate_limit_key(Some(loopback_v6), &req_xff),
+            "ip:10.0.0.1"
         );
 
         assert_eq!(
@@ -3420,6 +3572,20 @@ export const formatTag = (name: string): string => {
         assert_eq!(lru.bucket_count(), MAX_RATE_LIMIT_BUCKETS);
         assert!(lru.check_locked_key(locked_key, 110).is_some());
         assert!(!lru.buckets.contains_key("ip:192.0.2.1"));
+
+        // Part A: Cycling >256 locked buckets triggers global cooldown instead of evicting locked buckets
+        let mut flood = AuthRateLimiter::default();
+        for i in 0..MAX_RATE_LIMIT_BUCKETS {
+            let k = format!("ip:203.0.113.{i}");
+            for _ in 0..AUTH_FAIL_THRESHOLD {
+                flood.record_failure_key(&k, 200);
+            }
+        }
+        assert_eq!(flood.bucket_count(), MAX_RATE_LIMIT_BUCKETS);
+        assert!(flood.record_failure_key("ip:198.51.100.254", 205).is_some());
+        assert_eq!(flood.bucket_count(), MAX_RATE_LIMIT_BUCKETS);
+        assert!(flood.check_locked_key("ip:203.0.113.0", 205).is_some());
+        assert!(flood.check_locked_key("ip:198.51.100.254", 205).is_some());
 
         // Part B: Cleanroom staging & fast_rmeta + full apply_transaction E2E
         let base = env::temp_dir().join(format!(
@@ -5265,5 +5431,70 @@ export const formatTag = (name: string): string => {
 
         tasks.shutdown_all();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_host_returns_400_and_poisoned_xfh_returns_403() {
+        use std::io::Read;
+        use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        let cfg = test_config(PathBuf::from("."), false);
+        let state = AppState {
+            config: cfg,
+            oauth: Mutex::new(OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks: Arc::new(TaskManager::default()),
+            mcp_hub: Arc::new(McpSessionHub::default()),
+        };
+        let loopback = Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            50000,
+        )));
+        let run = |req: &HttpRequest| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (mut srv, _) = listener.accept().unwrap();
+            {
+                let mut conn = HttpConn {
+                    writer: &mut srv,
+                    keep_alive: false,
+                };
+                super::handle_single_request(&mut conn, loopback, req, &state).unwrap();
+            }
+            drop(srv);
+            let mut out = String::new();
+            client.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        let no_host = HttpRequest {
+            method: "GET".into(),
+            path: "/health".into(),
+            ..Default::default()
+        };
+        let resp_400 = run(&no_host);
+        assert!(
+            resp_400.starts_with("HTTP/1.1 400 Bad Request"),
+            "{resp_400}"
+        );
+
+        let mut bad_xfh = HttpRequest {
+            method: "GET".into(),
+            path: "/health".into(),
+            ..Default::default()
+        };
+        bad_xfh
+            .headers
+            .insert("host".into(), "127.0.0.1:8787".into());
+        bad_xfh
+            .headers
+            .insert("x-forwarded-host".into(), "evil.example.com".into());
+        let resp_403 = run(&bad_xfh);
+        assert!(resp_403.starts_with("HTTP/1.1 403 Forbidden"), "{resp_403}");
     }
 }

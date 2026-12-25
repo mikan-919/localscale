@@ -475,6 +475,35 @@ impl RegistryState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ActiveScopeKind {
+    Directory(PathBuf),
+    File(PathBuf),
+    Symbol { file: PathBuf, symbol: String },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveScopeEntry {
+    pub(crate) target: ActiveScopeKind,
+    pub(crate) display: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveLeaseSnapshot {
+    pub(crate) lease_id: String,
+    pub(crate) parent_lease_id: Option<String>,
+    pub(crate) owner: String,
+    pub(crate) note: String,
+    pub(crate) expires_in_secs: u64,
+    pub(crate) scopes: Vec<ActiveScopeEntry>,
+}
+
+pub(crate) fn anatomy_symbols_overlap(a: &str, b: &str) -> bool {
+    let na = normalize_symbol_key(a);
+    let nb = normalize_symbol_key(b);
+    symbols_overlap(&na, &nb)
+}
+
 #[derive(Debug)]
 pub(crate) struct OwnershipRegistry {
     inner: Mutex<RegistryState>,
@@ -693,7 +722,7 @@ impl OwnershipRegistry {
             lines.push(format!(
                 "- {} owner={}{} expires_in={}s scopes=[{}]{}",
                 lease.public_id(),
-                lease.owner,
+                sanitize_owner(&lease.owner, 128),
                 parent,
                 lease.expires_at.saturating_sub(now),
                 scopes,
@@ -701,6 +730,38 @@ impl OwnershipRegistry {
             ));
         }
         Some(lines.join("\n"))
+    }
+
+    pub(crate) fn active_leases_snapshot(&self, config: &Config) -> Vec<ActiveLeaseSnapshot> {
+        let now = now_unix();
+        let mut state = self.lock_state();
+        let _ = state.prune_expired(now);
+        state
+            .leases
+            .iter()
+            .map(|lease| ActiveLeaseSnapshot {
+                lease_id: lease.public_id(),
+                parent_lease_id: lease.parent_epoch.map(|pe| format!("L{pe}")),
+                owner: lease.owner.clone(),
+                note: lease.note.clone(),
+                expires_in_secs: lease.expires_at.saturating_sub(now),
+                scopes: lease
+                    .scopes
+                    .iter()
+                    .map(|s| ActiveScopeEntry {
+                        target: match s {
+                            ScopeTarget::Directory(d) => ActiveScopeKind::Directory(d.clone()),
+                            ScopeTarget::File(f) => ActiveScopeKind::File(f.clone()),
+                            ScopeTarget::Symbol { file, symbol } => ActiveScopeKind::Symbol {
+                                file: file.clone(),
+                                symbol: symbol.clone(),
+                            },
+                        },
+                        display: s.display_for(config),
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 }
 
@@ -713,6 +774,16 @@ fn non_empty_arg<'a>(args: &'a JsonValue, key: &str) -> Option<&'a str> {
 
 fn sanitize_text(raw: &str, max_len: usize) -> String {
     raw.trim().chars().take(max_len).collect()
+}
+
+fn sanitize_owner(raw: &str, max_len: usize) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| if c.is_control() || c == '`' { ' ' } else { c })
+        .take(max_len)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn parse_ttl(args: &JsonValue) -> Result<u64, String> {
@@ -1002,7 +1073,8 @@ pub(crate) fn tool_claim_scope(args: &JsonValue, config: &Config) -> Result<Stri
             }
 
             let owner = non_empty_arg(args, "owner")
-                .map(|s| sanitize_text(s, 128))
+                .map(|s| sanitize_owner(s, 128))
+                .filter(|s| !s.is_empty())
                 .ok_or("claim requires non-empty 'owner'")?;
             if state.leases.len() >= MAX_ACTIVE_LEASES {
                 return Err(format!("active lease limit ({MAX_ACTIVE_LEASES}) reached"));
@@ -1135,20 +1207,34 @@ pub(crate) fn tool_claim_scope(args: &JsonValue, config: &Config) -> Result<Stri
                     .and_then(|v| v.as_str())
                     .ok_or("force_break requires 'lease_id'")?,
             )?;
+            let breaker = non_empty_arg(args, "owner")
+                .map(|s| sanitize_owner(s, 128))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
             let reason = non_empty_arg(args, "reason")
                 .map(|s| sanitize_text(s, MAX_TEXT_LEN))
                 .unwrap_or_else(|| "manual force_break".to_string());
             let mut state = reg.lock_state();
             let _ = state.prune_expired(now);
-            if state.find_idx_by_epoch(epoch).is_none() {
+            let Some(target_idx) = state.find_idx_by_epoch(epoch) else {
                 return Err(format!("lease L{epoch} not found or already expired"));
-            }
+            };
+            let broken_owner = state.leases[target_idx].owner.clone();
+            let target_scopes = state.leases[target_idx]
+                .scopes
+                .iter()
+                .map(|s| s.display_for(config))
+                .collect::<Vec<_>>()
+                .join(",");
             let to_remove = state.collect_descendant_epochs(epoch);
             let removed = to_remove.len();
             state.leases.retain(|l| !to_remove.contains(&l.epoch));
             reg.persist_locked(&state)?;
             security_log(&format!(
-                "event=ownership_force_break lease=L{epoch} broken_count={removed} reason={}",
+                "event=ownership_force_break lease=L{epoch} broken_owner={} by={} scopes=[{}] broken_count={removed} reason={}",
+                truncate_log_val(&broken_owner, 64),
+                truncate_log_val(&breaker, 64),
+                truncate_log_val(&target_scopes, 160),
                 truncate_log_val(&reason, 80)
             ));
             Ok(JsonValue::object(vec![
@@ -1161,5 +1247,109 @@ pub(crate) fn tool_claim_scope(args: &JsonValue, config: &Config) -> Result<Stri
         other => Err(format!(
             "unknown claim_scope action '{other}' (expected claim, renew, release, list, force_break)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SecretSource, TailscaleMode};
+    use std::sync::Arc;
+
+    fn test_config(root: PathBuf) -> Config {
+        Config {
+            bind: "127.0.0.1:0".to_string(),
+            root,
+            mounts: Vec::new(),
+            public_url: None,
+            secret: "ownership-test-secret".to_string(),
+            secret_source: SecretSource::CliOrEnv,
+            state_dir: None,
+            kill_tasks_on_exit: true,
+            allow_ts_users: Vec::new(),
+            default_timeout_secs: 5,
+            max_timeout_secs: 10,
+            allow_exec: false,
+            allow_static_bearer: false,
+            tailscale_mode: TailscaleMode::Off,
+            tailscale_https_port: 443,
+            tailscale_bg: false,
+            tailscale_bin: "tailscale".to_string(),
+            instructions_file: None,
+            load_global_instructions: false,
+            require_lease: false,
+            ownership: Arc::new(OwnershipRegistry::new_in_memory()),
+        }
+    }
+
+    #[test]
+    fn sanitize_owner_and_markdown_prevent_injection() {
+        let dirty = "alice\n# Injected Heading\r\x1b[31m`cmd`\x07";
+        let sanitized = sanitize_owner(dirty, 128);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\x07'));
+        assert!(!sanitized.contains('`'));
+        assert!(!sanitized.chars().any(char::is_control));
+
+        // Ensure defensive sanitization in format_active_leases_section even for raw dirty Lease
+        let root =
+            std::env::temp_dir().join(format!("localscale_ownership_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&root);
+        let cfg = test_config(root.clone());
+        let now = now_unix();
+        {
+            let mut state = cfg.ownership.lock_state();
+            state.leases.push(Lease {
+                epoch: 1,
+                token: "own_1_deadbeef".to_string(),
+                owner: dirty.to_string(),
+                note: "work".to_string(),
+                scopes: vec![ScopeTarget::File(root.join("a.rs"))],
+                created_at: now,
+                expires_at: now + 600,
+                parent_epoch: None,
+            });
+        }
+        let section = cfg
+            .ownership
+            .format_active_leases_section(&cfg)
+            .expect("active lease section");
+        let lines: Vec<&str> = section.lines().collect();
+        assert_eq!(lines.len(), 2, "unexpected injected line: {section:?}");
+        assert_eq!(lines[0], "## Active Scope Leases");
+        assert!(lines[1].starts_with("- L1 owner="));
+        assert!(!lines[1].contains('\x1b'));
+        assert!(!lines[1].contains('\x07'));
+        assert!(!lines[1].contains('\r'));
+        assert!(!lines[1].contains('`'));
+        assert!(!lines[1].chars().any(char::is_control));
+
+        // Also ensure claim_scope sanitizes owner on creation
+        let claim_args = JsonValue::object(vec![
+            ("action", JsonValue::str("claim")),
+            ("owner", JsonValue::str(dirty)),
+            ("scopes", JsonValue::Array(vec![JsonValue::str("b.rs")])),
+        ]);
+        let _ = fs::write(root.join("b.rs"), "fn main() {}\n");
+        let resp = tool_claim_scope(&claim_args, &cfg).expect("claim should succeed");
+        let parsed = JsonValue::parse(&resp).expect("valid json");
+        let stored_owner = parsed.get("owner").and_then(|v| v.as_str()).unwrap();
+        assert!(!stored_owner.contains('\n'));
+        assert!(!stored_owner.contains('\r'));
+        assert!(!stored_owner.contains('\x1b'));
+        assert!(!stored_owner.contains('`'));
+
+        // Owner consisting only of control chars/backticks is rejected
+        let empty_after_sanitize = JsonValue::object(vec![
+            ("action", JsonValue::str("claim")),
+            ("owner", JsonValue::str("\x1b\n\r`")),
+            ("scopes", JsonValue::Array(vec![JsonValue::str("c.rs")])),
+        ]);
+        let _ = fs::write(root.join("c.rs"), "fn c() {}\n");
+        assert!(tool_claim_scope(&empty_after_sanitize, &cfg).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

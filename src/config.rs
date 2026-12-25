@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::random_hex;
@@ -28,7 +29,6 @@ pub(crate) const MAX_KEEPALIVE_REQUESTS: usize = 100;
 pub(crate) const KEEPALIVE_IDLE_TIMEOUT_SECS: u64 = 15;
 pub(crate) const MAX_REGISTERED_CLIENTS: usize = 128;
 pub(crate) const MAX_PENDING_AUTH_CODES: usize = 256;
-pub(crate) const MAX_PENDING_CSRF_TOKENS: usize = 256;
 
 pub(crate) const AUTH_CODE_TTL_SECS: u64 = 300; // 5 minutes
 pub(crate) const CSRF_TOKEN_TTL_SECS: u64 = 600; // 10 minutes
@@ -315,6 +315,27 @@ pub(crate) fn finalize_mounts(
     Ok((primary_root, deduped))
 }
 
+fn current_euid_linux() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                // Fields are: real, effective, saved set, filesystem UIDs.
+                let mut fields = rest.split_whitespace();
+                let _real = fields.next()?;
+                let effective = fields.next()?;
+                return effective.parse::<u32>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 pub(crate) fn default_state_dir() -> PathBuf {
     if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(xdg).join("localscale");
@@ -325,30 +346,198 @@ pub(crate) fn default_state_dir() -> PathBuf {
             .join("state")
             .join("localscale");
     }
-    env::temp_dir().join("localscale-state")
+    let suffix = current_euid_linux()
+        .map(|uid| uid.to_string())
+        .or_else(|| {
+            env::var("USER")
+                .ok()
+                .map(|u| {
+                    u.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| std::process::id().to_string());
+    env::temp_dir().join(format!("localscale-state-{suffix}"))
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create state dir '{}': {e}", dir.display()))?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlink for private dir '{}'",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "private dir path '{}' is not a directory",
+                    dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .map_err(|e| format!("failed to create state dir '{}': {e}", dir.display()))?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to stat private dir '{}': {e}",
+                dir.display()
+            ));
+        }
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("failed to inspect private dir '{}': {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink for private dir '{}'",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "private dir path '{}' is not a directory",
+            dir.display()
+        ));
+    }
     #[cfg(unix)]
     {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        if let Some(euid) = current_euid_linux()
+            && meta.uid() != euid
+        {
+            return Err(format!(
+                "refusing private dir '{}' owned by uid {} (expected {euid})",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            format!(
+                "failed to set mode 0700 on private dir '{}': {e}",
+                dir.display()
+            )
+        })?;
     }
     Ok(())
 }
 
+pub(crate) fn create_private_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create temp parent dir '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let parent_meta = fs::metadata(parent).map_err(|e| {
+        format!(
+            "failed to inspect temp parent dir '{}': {e}",
+            parent.display()
+        )
+    })?;
+    if !parent_meta.is_dir() {
+        return Err(format!(
+            "temp parent '{}' is not a directory",
+            parent.display()
+        ));
+    }
+
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let safe_prefix = if safe_prefix.is_empty() {
+        "localscale"
+    } else {
+        safe_prefix.as_str()
+    };
+
+    let mut last_err = String::new();
+    for _ in 0..8 {
+        let suffix = random_hex(12)?;
+        let candidate = parent.join(format!("{safe_prefix}_{suffix}"));
+        let mut builder = DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let meta = fs::symlink_metadata(&candidate).map_err(|e| {
+                        format!(
+                            "failed to inspect private temp dir '{}': {e}",
+                            candidate.display()
+                        )
+                    })?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "refusing non-directory private temp dir '{}'",
+                            candidate.display()
+                        ));
+                    }
+                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).map_err(
+                        |e| {
+                            let _ = fs::remove_dir(&candidate);
+                            format!(
+                                "failed to set mode 0700 on private temp dir '{}': {e}",
+                                candidate.display()
+                            )
+                        },
+                    )?;
+                }
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to create private temp dir under '{}': {e}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique private temp dir under '{}' after 8 attempts: {last_err}",
+        parent.display()
+    ))
+}
+
 pub(crate) fn atomic_write_private_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let parent = path
         .parent()
         .ok_or_else(|| format!("invalid file path '{}'", path.display()))?;
-    ensure_private_dir(parent)?;
+    if !parent.as_os_str().is_empty() {
+        ensure_private_dir(parent)?;
+    }
 
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand = random_hex(8)?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}.{rand}"));
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         opts.mode(0o600);
@@ -357,14 +546,26 @@ pub(crate) fn atomic_write_private_file(path: &Path, content: &[u8]) -> Result<(
     let mut f = opts
         .open(&tmp_path)
         .map_err(|e| format!("failed to open temp file '{}': {e}", tmp_path.display()))?;
-    f.write_all(content)
-        .map_err(|e| format!("failed to write '{}': {e}", tmp_path.display()))?;
-    let _ = f.sync_all();
+    let write_res = (|| -> Result<(), String> {
+        f.write_all(content)
+            .map_err(|e| format!("failed to write '{}': {e}", tmp_path.display()))?;
+        let _ = f.sync_all();
+        #[cfg(unix)]
+        {
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    format!(
+                        "failed to set mode 0600 on temp file '{}': {e}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        Ok(())
+    })();
     drop(f);
-
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
     fs::rename(&tmp_path, path).map_err(|e| {
@@ -455,7 +656,8 @@ pub(crate) fn print_usage() {
          \x20 localscale tx (--spec <JSON|-> | --patch <PATCH|->) [--cleanroom] [--fast-rmeta] [--partial] [--dry-run]\n\
          \x20 localscale draft --prefix <CODE> [--root <DIR>] [--instruction <GOAL>] [--max-tokens <N>] [--json]\n\
          \x20 localscale graft --prefix <CODE> [--mtp <PIECES:SCORE>...] [--bvocab <FILE>] [--instruction <GOAL>] [--json]\n\
-         \x20 localscale dfa-mask [--root <DIR>] [--bvocab <FILE>] [--vocab-size <N>] [--out-bin <FILE>] [--json]"
+         \x20 localscale dfa-mask [--root <DIR>] [--bvocab <FILE>] [--vocab-size <N>] [--out-bin <FILE>] [--json]\n\
+         \x20 localscale anatomy [--repo <REPO>] [--port <PORT>] [--root <DIR>] [--json]"
     );
 }
 
@@ -715,4 +917,94 @@ pub(crate) fn build_local_cli_config(
         require_lease: false,
         ownership: Arc::new(ownership_reg),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_private_temp_dir_is_unique_and_0700() {
+        let base = env::temp_dir().join(format!("localscale_cfg_test_{}", std::process::id()));
+        let _guard = TempDirGuard(base.clone());
+
+        let d1 = create_private_temp_dir(&base, "priv_test").unwrap();
+        let d2 = create_private_temp_dir(&base, "priv_test").unwrap();
+        assert_ne!(d1, d2);
+        assert!(d1.is_dir());
+        assert!(d2.is_dir());
+
+        #[cfg(unix)]
+        {
+            for d in [&d1, &d2] {
+                let meta = fs::symlink_metadata(d).unwrap();
+                assert!(!meta.file_type().is_symlink());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_private_dir_rejects_symlinks_and_enforces_0700() {
+        let base = create_private_temp_dir(&env::temp_dir(), "localscale_sym_test").unwrap();
+        let _guard = TempDirGuard(base.clone());
+
+        let real_dir = base.join("real");
+        fs::create_dir(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&real_dir).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let link_to_dir = base.join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_to_dir).unwrap();
+        let err = ensure_private_dir(&link_to_dir).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("nonexistent"), &dangling).unwrap();
+        let err = ensure_private_dir(&dangling).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn atomic_write_private_file_sets_0600_and_writes_content() {
+        let base = create_private_temp_dir(&env::temp_dir(), "localscale_awp_test").unwrap();
+        let _guard = TempDirGuard(base.clone());
+
+        let target = base.join("nested").join("secret");
+        atomic_write_private_file(&target, b"super-secret\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "super-secret\n");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::symlink_metadata(target.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+    }
 }

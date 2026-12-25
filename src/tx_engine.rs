@@ -1078,6 +1078,26 @@ fn save_dirty_manifest(warm_root: &Path, paths: &HashSet<PathBuf>) -> Result<(),
     atomic_write_file_bytes(&warm_root.join(DIRTY_MANIFEST_NAME), content.as_bytes())
 }
 
+fn ephemeral_warm_cleanroom_base() -> Result<PathBuf, String> {
+    static BASE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    let lock = BASE.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard
+        && fs::symlink_metadata(existing).is_ok()
+        && crate::config::ensure_private_dir(existing).is_ok()
+    {
+        return Ok(existing.clone());
+    }
+    let parent = if Path::new("/dev/shm").is_dir() {
+        PathBuf::from("/dev/shm")
+    } else {
+        env::temp_dir()
+    };
+    let dir = crate::config::create_private_temp_dir(&parent, "localscale_warm_cr")?;
+    *guard = Some(dir.clone());
+    Ok(dir)
+}
+
 /// Allocates and delta-syncs a persistent warm cleanroom for `source_root`.
 ///
 /// Unmodified files whose `(len, mtime)` are unchanged and were not touched by
@@ -1090,18 +1110,11 @@ pub(crate) fn prepare_warm_cleanroom(
     deletes: &HashSet<PathBuf>,
 ) -> Result<WarmCleanroomLease, String> {
     let base_dir = if let Some(dir) = state_dir {
+        crate::config::ensure_private_dir(dir)?;
         dir.to_path_buf()
-    } else if Path::new("/dev/shm").is_dir() {
-        PathBuf::from("/dev/shm")
     } else {
-        env::temp_dir()
+        ephemeral_warm_cleanroom_base()?
     };
-    fs::create_dir_all(&base_dir).map_err(|e| {
-        format!(
-            "failed to create warm cleanroom base '{}': {e}",
-            base_dir.display()
-        )
-    })?;
 
     let canon_root = fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
     let root_sha = sha256_hex_short(canon_root.to_string_lossy().as_bytes());
@@ -1135,15 +1148,15 @@ pub(crate) fn prepare_warm_cleanroom(
         rustc_incr_dir: rustc_incr_dir.clone(),
     };
 
-    fs::create_dir_all(&root_dir)
+    crate::config::ensure_private_dir(&root_dir)
         .map_err(|e| format!("failed to create warm root '{}': {e}", root_dir.display()))?;
-    fs::create_dir_all(&target_dir).map_err(|e| {
+    crate::config::ensure_private_dir(&target_dir).map_err(|e| {
         format!(
             "failed to create warm target '{}': {e}",
             target_dir.display()
         )
     })?;
-    fs::create_dir_all(&rustc_incr_dir).map_err(|e| {
+    crate::config::ensure_private_dir(&rustc_incr_dir).map_err(|e| {
         format!(
             "failed to create warm incr dir '{}': {e}",
             rustc_incr_dir.display()
@@ -1261,8 +1274,6 @@ pub(crate) fn run_verify_mux(
     edition: &str,
     timeout_secs: u64,
 ) -> Result<Vec<VerifyMuxCandidateResult>, String> {
-    static MUX_SEQ: AtomicU64 = AtomicU64::new(0);
-
     if candidates.is_empty() {
         return Err("run_verify_mux requires at least 1 candidate".to_string());
     }
@@ -1273,11 +1284,8 @@ pub(crate) fn run_verify_mux(
         ));
     }
 
-    let pid = std::process::id();
-    let seq = MUX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = env::temp_dir().join(format!("localscale_verify_mux_{pid}_{seq}"));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("failed to create verify_mux temp dir: {e}"))?;
+    let tmp_dir =
+        crate::config::create_private_temp_dir(&env::temp_dir(), "localscale_verify_mux")?;
     let _guard = TempDirGuard(tmp_dir.clone());
 
     let mut wrapper = String::from("#![allow(dead_code, unused_imports, unused_variables)]\n");
@@ -1614,15 +1622,35 @@ fn resolve_source_for_packet(
         }
     }
 
-    // 2. Fallback to disk under workspace_roots or direct path.
-    if raw.is_absolute()
-        && let Ok(text) = fs::read_to_string(raw)
-    {
-        return Some(text);
+    // 2. Fallback to disk, strictly confined to canonicalized workspace_roots.
+    let canon_roots: Vec<PathBuf> = workspace_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .collect();
+    if canon_roots.is_empty() {
+        return None;
+    }
+
+    let is_inside_allowed_root =
+        |canon: &Path| -> bool { canon_roots.iter().any(|root| canon.starts_with(root)) };
+
+    if raw.is_absolute() {
+        if let Ok(canon) = fs::canonicalize(raw)
+            && is_inside_allowed_root(&canon)
+            && canon.is_file()
+            && let Ok(text) = fs::read_to_string(&canon)
+        {
+            return Some(text);
+        }
+        return None;
     }
     for root in workspace_roots {
         let candidate = root.join(raw);
-        if let Ok(text) = fs::read_to_string(&candidate) {
+        if let Ok(canon) = fs::canonicalize(&candidate)
+            && is_inside_allowed_root(&canon)
+            && canon.is_file()
+            && let Ok(text) = fs::read_to_string(&canon)
+        {
             return Some(text);
         }
     }
@@ -2172,5 +2200,93 @@ pub const X: u32 = 1;
         assert!(rendered.contains("[E0308]"));
         assert!(rendered.contains("> 3 |     let x: i32 = \"42\";"));
         assert!(rendered.contains("fix suggestion: `42`"));
+    }
+
+    #[test]
+    fn resolve_source_for_packet_confines_reads_to_workspace_roots() {
+        let base =
+            crate::config::create_private_temp_dir(&env::temp_dir(), "ls_pkt_confine").unwrap();
+        let _guard = TempDirGuard(base.clone());
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = repo.join("src/ok.rs");
+        let secret_file = outside.join("secret.txt");
+        fs::write(&inside_file, b"pub fn ok() {}\n").unwrap();
+        fs::write(&secret_file, b"TOP_SECRET_VALUE\n").unwrap();
+
+        let roots: Vec<&Path> = vec![repo.as_path()];
+        let overlay = HashMap::new();
+
+        // Legitimate relative and absolute paths inside workspace root are allowed.
+        assert_eq!(
+            resolve_source_for_packet("src/ok.rs", &roots, &overlay).as_deref(),
+            Some("pub fn ok() {}\n")
+        );
+        assert_eq!(
+            resolve_source_for_packet(&inside_file.to_string_lossy(), &roots, &overlay).as_deref(),
+            Some("pub fn ok() {}\n")
+        );
+
+        // Absolute paths outside roots are rejected.
+        assert!(
+            resolve_source_for_packet(&secret_file.to_string_lossy(), &roots, &overlay).is_none()
+        );
+        assert!(resolve_source_for_packet("/etc/hosts", &roots, &overlay).is_none());
+
+        // Relative traversal escaping roots is rejected.
+        assert!(resolve_source_for_packet("../outside/secret.txt", &roots, &overlay).is_none());
+        assert!(
+            resolve_source_for_packet("src/../../outside/secret.txt", &roots, &overlay).is_none()
+        );
+
+        // Empty roots refuse disk reads.
+        assert!(resolve_source_for_packet(&inside_file.to_string_lossy(), &[], &overlay).is_none());
+
+        // Symlink inside root pointing outside root is rejected.
+        #[cfg(unix)]
+        {
+            let link = repo.join("src/escape_link.rs");
+            std::os::unix::fs::symlink(&secret_file, &link).unwrap();
+            assert!(resolve_source_for_packet("src/escape_link.rs", &roots, &overlay).is_none());
+        }
+    }
+
+    #[test]
+    fn ephemeral_warm_cleanroom_uses_private_0700_base_dir() {
+        let base =
+            crate::config::create_private_temp_dir(&env::temp_dir(), "ls_warm_eph_test").unwrap();
+        let _guard = TempDirGuard(base.clone());
+        let src_root = base.join("repo");
+        fs::create_dir_all(src_root.join("src")).unwrap();
+        fs::write(src_root.join("src/lib.rs"), b"pub fn hi() {}\n").unwrap();
+
+        let lease =
+            prepare_warm_cleanroom(&src_root, None, &HashMap::new(), &HashSet::new()).unwrap();
+        let warm_base = lease.root_dir.parent().unwrap();
+        assert!(warm_base.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(warm_base)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::symlink_metadata(&lease.root_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
     }
 }

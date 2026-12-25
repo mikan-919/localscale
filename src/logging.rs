@@ -35,7 +35,7 @@ pub(crate) fn security_log(msg: &str) {
 pub(crate) fn truncate_log_val(s: &str, max_chars: usize) -> String {
     let cleaned: String = s
         .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     if cleaned.chars().count() <= max_chars {
         cleaned
@@ -321,5 +321,31 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
             }
         }
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_log_val_strips_control_and_escape_sequences() {
+        let ansi = "ok\x1b[31mred\x1b[0m";
+        let cleaned = truncate_log_val(ansi, 64);
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.chars().any(char::is_control));
+        assert_eq!(cleaned, "ok [31mred [0m");
+
+        let osc = "hdr\x1b]0;evil-title\x07end\r\n\0\u{9b}2J";
+        let cleaned_osc = truncate_log_val(osc, 64);
+        assert!(!cleaned_osc.contains('\x1b'));
+        assert!(!cleaned_osc.contains('\x07'));
+        assert!(!cleaned_osc.contains('\r'));
+        assert!(!cleaned_osc.contains('\n'));
+        assert!(!cleaned_osc.contains('\0'));
+        assert!(!cleaned_osc.contains('\u{9b}'));
+        assert!(!cleaned_osc.chars().any(char::is_control));
+
+        assert_eq!(truncate_log_val("abcdef", 4), "abcd...");
     }
 }

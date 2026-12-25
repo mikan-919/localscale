@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use crate::config::{
     ACCESS_TOKEN_TTL_SECS, AUTH_CODE_TTL_SECS, AUTH_FAIL_THRESHOLD, AUTH_LOCKOUT_BASE_SECS,
     AUTH_LOCKOUT_MAX_SECS, CSRF_TOKEN_TTL_SECS, Config, DEFAULT_SCOPE, MAX_PENDING_AUTH_CODES,
-    MAX_PENDING_CSRF_TOKENS, MAX_REGISTERED_CLIENTS, REFRESH_TOKEN_TTL_SECS, SERVER_NAME,
+    MAX_REGISTERED_CLIENTS, REFRESH_TOKEN_TTL_SECS, SERVER_NAME, TailscaleMode,
     atomic_write_private_file, now_unix,
 };
 use crate::crypto::{
-    constant_time_eq, html_escape, parse_form_urlencoded, pkce_s256, random_hex, url_encode,
+    constant_time_eq, html_escape, parse_form_urlencoded, pkce_s256, random_hex, sha256, url_encode,
 };
 use crate::http::{HttpConn, HttpRequest, parse_basic_auth, write_http_response};
 use crate::json::JsonValue;
@@ -51,9 +51,143 @@ pub(crate) struct TokenEntry {
 pub(crate) struct OAuthStore {
     pub(crate) clients: HashMap<String, RegisteredClient>,
     pub(crate) auth_codes: HashMap<String, AuthCodeEntry>,
+    #[allow(dead_code)]
     pub(crate) csrf_tokens: HashMap<String, u64>,
     pub(crate) access_tokens: HashMap<String, TokenEntry>,
     pub(crate) refresh_tokens: HashMap<String, TokenEntry>,
+}
+
+const OAUTH_CSRF_COOKIE_NAME: &str = "localscale_oauth_csrf";
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = sha256(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(BLOCK_SIZE + message.len());
+    for &b in &k_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(message);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = [0u8; BLOCK_SIZE + 32];
+    for (i, &b) in k_block.iter().enumerate() {
+        outer[i] = b ^ 0x5c;
+    }
+    outer[BLOCK_SIZE..].copy_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    let digest = hmac_sha256(key, message);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn oauth_csrf_sig(secret: &str, payload: &str, client_id: &str, redirect_uri: &str) -> String {
+    let msg = format!(
+        "localscale-oauth-csrf-v1:{}:{payload}:{}:{client_id}:{}:{redirect_uri}",
+        payload.len(),
+        client_id.len(),
+        redirect_uri.len(),
+    );
+    hmac_sha256_hex(secret.as_bytes(), msg.as_bytes())
+}
+
+fn get_cookie<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    let raw = headers.get("cookie")?;
+    for part in raw.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+/// Parses `(scheme, ascii_lowercase_host, effective_port)` from an absolute `http://` or `https://` URL.
+/// Rejects userinfo (`@`), backslashes, control chars, whitespace, and empty hosts.
+fn parse_url_origin(uri: &str) -> Option<(String, String, u16)> {
+    if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (scheme_raw, rest) = uri.split_once("://")?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (v6, tail) = after_bracket.split_once(']')?;
+        if v6.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let p = tail.strip_prefix(':')?;
+            if p.is_empty() {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        (format!("[{}]", v6.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if h.is_empty() || p.is_empty() {
+            return None;
+        }
+        (h.to_ascii_lowercase(), Some(p.parse::<u16>().ok()?))
+    } else {
+        (authority.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() || (!host.starts_with('[') && (host.contains('[') || host.contains(']'))) {
+        return None;
+    }
+    let port = port_opt.unwrap_or(default_port);
+    if port == 0 {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+fn is_same_origin(candidate_url: &str, base_url: &str) -> bool {
+    match (parse_url_origin(candidate_url), parse_url_origin(base_url)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_loopback_redirect_uri(uri: &str) -> bool {
+    if uri.contains('#') {
+        return false;
+    }
+    let Some((scheme, host, _port)) = parse_url_origin(uri) else {
+        return false;
+    };
+    scheme == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Sanitizes a base URL for safe embedding inside an HTTP `WWW-Authenticate` header parameter.
+pub(crate) fn sanitize_www_auth_base_url(base_url: &str) -> String {
+    base_url
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n') && !c.is_control())
+        .collect()
 }
 
 pub(crate) const MAX_RATE_LIMIT_BUCKETS: usize = 256;
@@ -68,6 +202,7 @@ pub(crate) struct RateLimitBucket {
 #[derive(Default)]
 pub(crate) struct AuthRateLimiter {
     pub(crate) buckets: HashMap<String, RateLimitBucket>,
+    pub(crate) global_locked_until: u64,
     touch_seq: u64,
 }
 
@@ -78,11 +213,16 @@ impl AuthRateLimiter {
     }
 
     pub(crate) fn check_locked_key(&self, key: &str, now: u64) -> Option<u64> {
-        let bucket = self.buckets.get(key)?;
-        if bucket.locked_until > now {
-            Some(bucket.locked_until - now)
-        } else {
-            None
+        let global_rem = (self.global_locked_until > now).then(|| self.global_locked_until - now);
+        let bucket_rem = self
+            .buckets
+            .get(key)
+            .and_then(|b| (b.locked_until > now).then(|| b.locked_until - now));
+        match (global_rem, bucket_rem) {
+            (Some(g), Some(b)) => Some(g.max(b)),
+            (Some(g), None) => Some(g),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 
@@ -91,30 +231,33 @@ impl AuthRateLimiter {
         let seq = self.touch_seq;
 
         if !self.buckets.contains_key(key) && self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
-            let unlocked_victim = self
-                .buckets
-                .iter()
-                .filter(|(_, b)| b.locked_until <= now)
-                .min_by(|(ka, ba), (kb, bb)| {
-                    ba.last_touch_seq
-                        .cmp(&bb.last_touch_seq)
-                        .then_with(|| ka.cmp(kb))
-                })
-                .map(|(k, _)| k.clone());
+            // First prune expired lockouts so stale entries don't occupy capacity.
+            self.buckets
+                .retain(|_, b| b.locked_until == 0 || b.locked_until > now);
 
-            let victim = unlocked_victim.or_else(|| {
-                self.buckets
+            if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+                // Evict only an unlocked bucket (LRU). NEVER evict a currently-locked bucket.
+                let unlocked_victim = self
+                    .buckets
                     .iter()
+                    .filter(|(_, b)| b.locked_until <= now)
                     .min_by(|(ka, ba), (kb, bb)| {
                         ba.last_touch_seq
                             .cmp(&bb.last_touch_seq)
                             .then_with(|| ka.cmp(kb))
                     })
-                    .map(|(k, _)| k.clone())
-            });
+                    .map(|(k, _)| k.clone());
 
-            if let Some(v) = victim {
-                self.buckets.remove(&v);
+                if let Some(v) = unlocked_victim {
+                    self.buckets.remove(&v);
+                } else {
+                    // All tracked buckets are actively locked: trigger a global cooldown
+                    // rather than evicting any locked bucket.
+                    self.global_locked_until = self
+                        .global_locked_until
+                        .max(now.saturating_add(AUTH_LOCKOUT_MAX_SECS));
+                    return Some(self.global_locked_until.saturating_sub(now));
+                }
             }
         }
 
@@ -152,11 +295,57 @@ impl AuthRateLimiter {
     }
 }
 
+/// Returns the normalized `Tailscale-User-Login` header **only** when Tailscale mode is
+/// enabled (`config.tailscale_mode != TailscaleMode::Off`) and the direct TCP peer is
+/// loopback (`127.0.0.1` / `::1`).
+pub(crate) fn trusted_tailscale_user(
+    peer: Option<SocketAddr>,
+    headers: &HashMap<String, String>,
+    config: &Config,
+) -> Option<String> {
+    if config.tailscale_mode == TailscaleMode::Off {
+        return None;
+    }
+    if !peer.is_some_and(|a| a.ip().is_loopback()) {
+        return None;
+    }
+    headers
+        .get("tailscale-user-login")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+pub(crate) fn check_allowed_ts_user(
+    peer: Option<SocketAddr>,
+    headers: &HashMap<String, String>,
+    config: &Config,
+) -> Result<(), &'static str> {
+    if config.allow_ts_users.is_empty() {
+        return Ok(());
+    }
+    let Some(login) = trusted_tailscale_user(peer, headers, config) else {
+        return Err(
+            "Tailscale user identity is required (trusted loopback proxy with Tailscale enabled)",
+        );
+    };
+    if !config
+        .allow_ts_users
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(&login))
+    {
+        return Err("Tailscale user is not allowed");
+    }
+    Ok(())
+}
+
 /// Extracts a spoofing-resistant per-client rate-limit bucket key.
 ///
 /// Proxy-injected headers (`Tailscale-User-Login`, `X-Forwarded-For`) are trusted
 /// **only** when the direct TCP peer is loopback (`127.0.0.1` / `::1`), i.e.,
 /// forwarded by the local `tailscale funnel` / `tailscale serve` daemon.
+/// For `X-Forwarded-For`, the **rightmost** (proxy-appended) valid IP is used so clients
+/// cannot bypass rate limits by prepending spoofed entries.
 pub(crate) fn extract_rate_limit_key(peer: Option<SocketAddr>, req: &HttpRequest) -> String {
     let Some(addr) = peer else {
         return "unknown".to_string();
@@ -173,27 +362,24 @@ pub(crate) fn extract_rate_limit_key(peer: Option<SocketAddr>, req: &HttpRequest
         return format!("ts:{}", truncate_log_val(&login.to_ascii_lowercase(), 96));
     }
     if let Some(xff) = req.headers.get("x-forwarded-for")
-        && let Some(ip) = parse_xff_first_ip(xff)
+        && let Some(ip) = parse_xff_last_ip(xff)
     {
         return format!("ip:{ip}");
     }
     "loopback".to_string()
 }
 
-fn parse_xff_first_ip(xff: &str) -> Option<IpAddr> {
-    let first = xff.split(',').next()?.trim();
-    if first.is_empty() {
-        return None;
-    }
-    if let Ok(sa) = first.parse::<SocketAddr>() {
+fn parse_xff_last_ip(xff: &str) -> Option<IpAddr> {
+    let last = xff.rsplit(',').map(str::trim).find(|s| !s.is_empty())?;
+    if let Ok(sa) = last.parse::<SocketAddr>() {
         return Some(sa.ip());
     }
-    if let Some(inner) = first.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    if let Some(inner) = last.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
         && let Ok(ip) = inner.parse::<IpAddr>()
     {
         return Some(ip);
     }
-    first.parse::<IpAddr>().ok()
+    last.parse::<IpAddr>().ok()
 }
 
 pub(crate) struct AppState {
@@ -560,27 +746,73 @@ pub(crate) fn handle_auth_server_metadata(
 }
 
 pub(crate) fn is_safe_redirect_uri(uri: &str) -> bool {
-    let low = uri.to_ascii_lowercase();
-    if low.starts_with("https://") {
-        return uri.len() > 8 && !uri.contains('#') && !uri.chars().any(|c| c.is_control());
+    if uri.contains('#') || uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
     }
-    if low.starts_with("http://localhost:")
-        || low.starts_with("http://localhost/")
-        || low == "http://localhost"
-        || low.starts_with("http://127.0.0.1:")
-        || low.starts_with("http://127.0.0.1/")
-        || low.starts_with("http://[::1]:")
+    let Some((scheme, host, _port)) = parse_url_origin(uri) else {
+        return false;
+    };
+    if scheme == "https" {
+        return true;
+    }
+    scheme == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn is_valid_https_client_id_metadata_url(client_id: &str) -> Option<(String, String, u16)> {
+    if client_id.contains('#')
+        || client_id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
-        return !uri.contains('#') && !uri.chars().any(|c| c.is_control());
+        return None;
     }
-    false
+    let origin = parse_url_origin(client_id)?;
+    if origin.0 != "https" {
+        return None;
+    }
+    Some(origin)
+}
+
+pub(crate) fn validate_client_and_redirect(
+    store: &OAuthStore,
+    client_id: &str,
+    redirect_uri: &str,
+) -> Result<String, &'static str> {
+    if let Some(c) = store.clients.get(client_id) {
+        if !c.redirect_uris.iter().any(|u| u == redirect_uri) {
+            return Err("redirect_uri does not match registered client.");
+        }
+        return Ok(c.client_name.clone());
+    }
+    if let Some(client_origin) = is_valid_https_client_id_metadata_url(client_id) {
+        if !is_safe_redirect_uri(redirect_uri) {
+            return Err("redirect_uri must be https:// or localhost http://.");
+        }
+        if is_loopback_redirect_uri(redirect_uri) {
+            return Ok(client_id.to_string());
+        }
+        if let Some(redir_origin) = parse_url_origin(redirect_uri)
+            && redir_origin == client_origin
+        {
+            return Ok(client_id.to_string());
+        }
+        return Err(
+            "redirect_uri origin must match HTTPS client_id metadata URL origin (or be loopback).",
+        );
+    }
+    Err("Unknown client_id (register via POST /oauth/register first).")
 }
 
 pub(crate) fn handle_oauth_register(
     stream: &mut HttpConn<'_>,
+    peer: Option<SocketAddr>,
     req: &HttpRequest,
     state: &AppState,
 ) -> io::Result<()> {
+    if let Err(msg) = check_allowed_ts_user(peer, &req.headers, &state.config) {
+        security_log(&format!("rejected 403 /oauth/register: {msg}"));
+        return oauth_json_error(stream, 403, "access_denied", msg);
+    }
     let body_str = match std::str::from_utf8(&req.body) {
         Ok(s) => s,
         Err(_) => return oauth_json_error(stream, 400, "invalid_client_metadata", "invalid UTF-8"),
@@ -728,9 +960,16 @@ pub(crate) fn handle_oauth_register(
 
 pub(crate) fn handle_oauth_authorize_get(
     stream: &mut HttpConn<'_>,
+    peer: Option<SocketAddr>,
     req: &HttpRequest,
+    base_url: &str,
     state: &AppState,
 ) -> io::Result<()> {
+    if let Err(msg) = check_allowed_ts_user(peer, &req.headers, &state.config) {
+        security_log(&format!("rejected 403 GET /oauth/authorize: {msg}"));
+        return write_html_error(stream, 403, msg);
+    }
+
     let params = parse_form_urlencoded(&req.query);
     let response_type = params
         .get("response_type")
@@ -771,45 +1010,30 @@ pub(crate) fn handle_oauth_authorize_get(
     // Validate client_id and redirect_uri
     let client_label = {
         let store = state.oauth.lock().unwrap();
-        if let Some(c) = store.clients.get(client_id) {
-            if !c.redirect_uris.iter().any(|u| u == redirect_uri) {
-                return write_html_error(
-                    stream,
-                    400,
-                    "redirect_uri does not match registered client.",
-                );
-            }
-            c.client_name.clone()
-        } else if client_id.starts_with("https://") && is_safe_redirect_uri(redirect_uri) {
-            // Client ID Metadata Document style client_id (user verifies redirect_uri on consent screen)
-            client_id.to_string()
-        } else {
-            return write_html_error(
-                stream,
-                400,
-                "Unknown client_id (register via POST /oauth/register first).",
-            );
+        match validate_client_and_redirect(&store, client_id, redirect_uri) {
+            Ok(label) => label,
+            Err(msg) => return write_html_error(stream, 400, msg),
         }
     };
 
-    let csrf_token = match random_hex(16) {
+    // Stateless HMAC-SHA256 cookie-bound CSRF token bound to client_id & redirect_uri
+    let nonce = match random_hex(16) {
         Ok(t) => t,
         Err(e) => return write_html_error(stream, 500, &e),
     };
-    {
-        let now = now_unix();
-        let mut store = state.oauth.lock().unwrap();
-        store.csrf_tokens.retain(|_, exp| *exp > now);
-        if store.csrf_tokens.len() >= MAX_PENDING_CSRF_TOKENS {
-            return write_html_error(
-                stream,
-                429,
-                "Too many pending authorization sessions. Please retry shortly.",
-            );
-        }
-        store
-            .csrf_tokens
-            .insert(csrf_token.clone(), now + CSRF_TOKEN_TTL_SECS);
+    let issued_at = now_unix();
+    let cookie_payload = format!("{issued_at}.{nonce}");
+    let csrf_token = oauth_csrf_sig(
+        &state.config.secret,
+        &cookie_payload,
+        client_id,
+        redirect_uri,
+    );
+    let mut set_cookie = format!(
+        "{OAUTH_CSRF_COOKIE_NAME}={cookie_payload}; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age={CSRF_TOKEN_TTL_SECS}"
+    );
+    if base_url.starts_with("https://") {
+        set_cookie.push_str("; Secure");
     }
 
     const LOGO_SVG: &str = include_str!("../assets/logo.svg");
@@ -892,6 +1116,7 @@ pub(crate) fn handle_oauth_authorize_get(
         &[
             ("Cache-Control", "no-store"),
             ("X-Frame-Options", "DENY"),
+            ("Set-Cookie", &set_cookie),
             (
                 "Content-Security-Policy",
                 "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'",
@@ -908,6 +1133,39 @@ pub(crate) fn handle_oauth_authorize_post(
     base_url: &str,
     state: &AppState,
 ) -> io::Result<()> {
+    if let Err(msg) = check_allowed_ts_user(peer, &req.headers, &state.config) {
+        security_log(&format!("rejected 403 POST /oauth/authorize: {msg}"));
+        return write_html_error(stream, 403, msg);
+    }
+
+    // Reject cross-site browser requests via Sec-Fetch-Site / Origin / Referer
+    if req
+        .headers
+        .get("sec-fetch-site")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        security_log("rejected /oauth/authorize POST: Sec-Fetch-Site: cross-site");
+        return write_html_error(stream, 403, "Cross-site authorization request rejected.");
+    }
+    if let Some(origin) = req.headers.get("origin").map(|s| s.trim()) {
+        if !is_same_origin(origin, base_url) {
+            security_log(&format!(
+                "rejected /oauth/authorize POST: mismatched Origin={:?}",
+                truncate_log_val(origin, 80)
+            ));
+            return write_html_error(stream, 403, "Origin header mismatch (CSRF check failed).");
+        }
+    } else if let Some(referer) = req.headers.get("referer").map(|s| s.trim())
+        && !referer.is_empty()
+        && !is_same_origin(referer, base_url)
+    {
+        security_log(&format!(
+            "rejected /oauth/authorize POST: mismatched Referer={:?}",
+            truncate_log_val(referer, 80)
+        ));
+        return write_html_error(stream, 403, "Referer header mismatch (CSRF check failed).");
+    }
+
     let body_str = match std::str::from_utf8(&req.body) {
         Ok(s) => s,
         Err(_) => return write_html_error(stream, 400, "Invalid UTF-8 form body."),
@@ -932,39 +1190,54 @@ pub(crate) fn handle_oauth_authorize_post(
     let csrf_token = form.get("csrf_token").map(String::as_str).unwrap_or("");
     let now = now_unix();
 
-    // Verify & consume one-time CSRF token
-    {
-        let mut store = state.oauth.lock().unwrap();
-        store.csrf_tokens.retain(|_, exp| *exp > now);
-        let csrf_valid = store
-            .csrf_tokens
-            .remove(csrf_token)
-            .map(|exp| exp > now)
-            .unwrap_or(false);
-        if !csrf_valid {
-            security_log(&format!(
-                "rejected /oauth/authorize POST: invalid or expired CSRF token (client_id={})",
-                truncate_log_val(client_id, 64)
-            ));
-            return write_html_error(
-                stream,
-                403,
-                "Invalid or expired authorization session (CSRF check failed). Please retry from your MCP client.",
-            );
+    // Verify stateless HMAC-SHA256 cookie-bound CSRF token bound to client_id & redirect_uri
+    let csrf_valid = (|| -> bool {
+        if csrf_token.is_empty() {
+            return false;
         }
+        let Some(cookie_val) = get_cookie(&req.headers, OAUTH_CSRF_COOKIE_NAME) else {
+            return false;
+        };
+        let Some((issued_str, nonce)) = cookie_val.split_once('.') else {
+            return false;
+        };
+        let Ok(issued_at) = issued_str.parse::<u64>() else {
+            return false;
+        };
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        if issued_at > now || now.saturating_sub(issued_at) > CSRF_TOKEN_TTL_SECS {
+            return false;
+        }
+        let expected = oauth_csrf_sig(&state.config.secret, cookie_val, client_id, redirect_uri);
+        constant_time_eq(csrf_token.as_bytes(), expected.as_bytes())
+    })();
+    if !csrf_valid {
+        security_log(&format!(
+            "rejected /oauth/authorize POST: invalid or expired CSRF token (client_id={})",
+            truncate_log_val(client_id, 64)
+        ));
+        return write_html_error(
+            stream,
+            403,
+            "Invalid or expired authorization session (CSRF check failed). Please retry from your MCP client.",
+        );
     }
 
     // Re-validate client_id & redirect_uri
     {
         let store = state.oauth.lock().unwrap();
-        let valid = if let Some(c) = store.clients.get(client_id) {
-            c.redirect_uris.iter().any(|u| u == redirect_uri)
-        } else {
-            client_id.starts_with("https://") && is_safe_redirect_uri(redirect_uri)
-        };
-        if !valid {
-            return write_html_error(stream, 400, "Invalid client_id or redirect_uri.");
+        if let Err(msg) = validate_client_and_redirect(&store, client_id, redirect_uri) {
+            return write_html_error(stream, 400, msg);
         }
+    }
+
+    let mut clear_cookie = format!(
+        "{OAUTH_CSRF_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/oauth/authorize; Max-Age=0"
+    );
+    if base_url.starts_with("https://") {
+        clear_cookie.push_str("; Secure");
     }
 
     if decision != "approve" {
@@ -985,7 +1258,7 @@ pub(crate) fn handle_oauth_authorize_post(
             302,
             "Found",
             "text/plain",
-            &[("Location", &loc)],
+            &[("Location", &loc), ("Set-Cookie", &clear_cookie)],
             b"",
         );
     }
@@ -1082,17 +1355,23 @@ pub(crate) fn handle_oauth_authorize_post(
         302,
         "Found",
         "text/plain",
-        &[("Location", &loc)],
+        &[("Location", &loc), ("Set-Cookie", &clear_cookie)],
         b"",
     )
 }
 
 pub(crate) fn handle_oauth_token(
     stream: &mut HttpConn<'_>,
+    peer: Option<SocketAddr>,
     req: &HttpRequest,
     base_url: &str,
     state: &AppState,
 ) -> io::Result<()> {
+    if let Err(msg) = check_allowed_ts_user(peer, &req.headers, &state.config) {
+        security_log(&format!("rejected 403 /oauth/token: {msg}"));
+        return oauth_json_error(stream, 403, "access_denied", msg);
+    }
+
     let body_str = match std::str::from_utf8(&req.body) {
         Ok(s) => s,
         Err(_) => return oauth_json_error(stream, 400, "invalid_request", "invalid UTF-8"),
@@ -1375,6 +1654,7 @@ pub(crate) fn build_redirect_url(base: &str, params: &[(&str, &str)]) -> String 
 }
 
 pub(crate) fn check_mcp_auth(
+    peer: Option<SocketAddr>,
     headers: &HashMap<String, String>,
     base_url: &str,
     state: &AppState,
@@ -1422,14 +1702,368 @@ pub(crate) fn check_mcp_auth(
     }
 
     if !state.config.allow_ts_users.is_empty() {
-        let login = headers
-            .get("tailscale-user-login")
-            .map(|s| s.to_ascii_lowercase())
-            .ok_or((403, "Forbidden", "missing Tailscale-User-Login header"))?;
-        if !state.config.allow_ts_users.iter().any(|u| u == &login) {
-            return Err((403, "Forbidden", "Tailscale user is not allowed"));
-        }
+        check_allowed_ts_user(peer, headers, &state.config)
+            .map_err(|msg| (403, "Forbidden", msg))?;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SecretSource;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    fn test_state(tailscale_mode: TailscaleMode, allow_ts_users: Vec<String>) -> AppState {
+        AppState {
+            config: Config {
+                bind: "127.0.0.1:8787".to_string(),
+                root: PathBuf::from("."),
+                mounts: vec![],
+                public_url: None,
+                secret: "test_secret_value".to_string(),
+                secret_source: SecretSource::CliOrEnv,
+                state_dir: None,
+                kill_tasks_on_exit: true,
+                allow_ts_users,
+                default_timeout_secs: 5,
+                max_timeout_secs: 10,
+                allow_exec: false,
+                allow_static_bearer: true,
+                tailscale_mode,
+                tailscale_https_port: 443,
+                tailscale_bg: false,
+                tailscale_bin: "tailscale".to_string(),
+                instructions_file: None,
+                load_global_instructions: false,
+                require_lease: false,
+                ownership: Arc::new(crate::ownership::OwnershipRegistry::new_in_memory()),
+            },
+            oauth: Mutex::new(OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks: Arc::new(TaskManager::default()),
+            mcp_hub: Arc::new(McpSessionHub::default()),
+        }
+    }
+
+    fn run_handler(f: impl FnOnce(&mut HttpConn<'_>) -> io::Result<()>) -> String {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (mut srv, _) = listener.accept().unwrap();
+        {
+            let mut conn = HttpConn {
+                writer: &mut srv,
+                keep_alive: false,
+            };
+            f(&mut conn).unwrap();
+        }
+        drop(srv);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    fn extract_set_cookie_value(resp: &str, name: &str) -> String {
+        let prefix = format!("{name}=");
+        resp.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if !k.trim().eq_ignore_ascii_case("set-cookie") {
+                    return None;
+                }
+                v.trim()
+                    .split(';')
+                    .next()?
+                    .trim()
+                    .strip_prefix(&prefix)
+                    .map(str::to_string)
+            })
+            .expect("Set-Cookie header present")
+    }
+
+    fn extract_hidden_csrf(resp: &str) -> String {
+        let marker = r#"name="csrf_token" value=""#;
+        let idx = resp.find(marker).expect("csrf_token hidden input");
+        let rest = &resp[idx + marker.len()..];
+        let end = rest.find('"').expect("closing quote");
+        rest[..end].to_string()
+    }
+
+    fn make_auth_post(
+        body: &str,
+        cookie: Option<&str>,
+        origin: &str,
+        sec_fetch_site: Option<&str>,
+    ) -> HttpRequest {
+        let mut req = HttpRequest {
+            method: "POST".into(),
+            path: "/oauth/authorize".into(),
+            body: body.as_bytes().to_vec(),
+            ..Default::default()
+        };
+        if let Some(c) = cookie {
+            req.headers
+                .insert("cookie".into(), format!("{OAUTH_CSRF_COOKIE_NAME}={c}"));
+        }
+        req.headers.insert("origin".into(), origin.into());
+        if let Some(sfs) = sec_fetch_site {
+            req.headers.insert("sec-fetch-site".into(), sfs.into());
+        }
+        req
+    }
+
+    #[test]
+    fn oauth_csrf_cookie_binding_origin_and_no_pool_exhaustion() {
+        let state = test_state(TailscaleMode::Off, vec![]);
+        let peer = Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            50000,
+        )));
+        let base_url = "https://box.tail12345.ts.net";
+        let get_req = HttpRequest {
+            method: "GET".into(),
+            path: "/oauth/authorize".into(),
+            query: "response_type=code&client_id=https%3A%2F%2Ftrusted.ai%2Fclient.json&redirect_uri=https%3A%2F%2Ftrusted.ai%2Fcb&code_challenge=abc123&code_challenge_method=S256".into(),
+            ..Default::default()
+        };
+
+        // 300 unauthenticated GETs must succeed without hitting any 256-slot global CSRF DoS limit
+        let mut last_resp = String::new();
+        for _ in 0..300 {
+            last_resp = run_handler(|conn| {
+                handle_oauth_authorize_get(conn, peer, &get_req, base_url, &state)
+            });
+            assert!(last_resp.starts_with("HTTP/1.1 200 OK"), "{last_resp}");
+        }
+        assert!(state.oauth.lock().unwrap().csrf_tokens.is_empty());
+        assert!(last_resp.contains("; Secure"));
+        assert!(last_resp.contains("HttpOnly"));
+        assert!(last_resp.contains("SameSite=Lax"));
+
+        let cookie_val = extract_set_cookie_value(&last_resp, OAUTH_CSRF_COOKIE_NAME);
+        let csrf_val = extract_hidden_csrf(&last_resp);
+        let body = format!(
+            "csrf_token={csrf_val}&client_id=https%3A%2F%2Ftrusted.ai%2Fclient.json&redirect_uri=https%3A%2F%2Ftrusted.ai%2Fcb&code_challenge=abc123&decision=approve&secret=test_secret_value"
+        );
+
+        // Missing cookie fails CSRF check
+        let post_no_cookie = make_auth_post(&body, None, base_url, None);
+        let resp = run_handler(|conn| {
+            handle_oauth_authorize_post(conn, peer, &post_no_cookie, base_url, &state)
+        });
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+
+        // Cross-site Origin fails
+        let post_bad_origin =
+            make_auth_post(&body, Some(&cookie_val), "https://evil.example", None);
+        let resp = run_handler(|conn| {
+            handle_oauth_authorize_post(conn, peer, &post_bad_origin, base_url, &state)
+        });
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+
+        // Sec-Fetch-Site: cross-site fails even with matching Origin
+        let post_cross_site =
+            make_auth_post(&body, Some(&cookie_val), base_url, Some("cross-site"));
+        let resp = run_handler(|conn| {
+            handle_oauth_authorize_post(conn, peer, &post_cross_site, base_url, &state)
+        });
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+
+        // Reusing token for a different redirect_uri fails HMAC binding
+        let body_swapped = format!(
+            "csrf_token={csrf_val}&client_id=https%3A%2F%2Ftrusted.ai%2Fclient.json&redirect_uri=https%3A%2F%2Ftrusted.ai%2Fother&code_challenge=abc123&decision=approve&secret=test_secret_value"
+        );
+        let post_swapped = make_auth_post(&body_swapped, Some(&cookie_val), base_url, None);
+        let resp = run_handler(|conn| {
+            handle_oauth_authorize_post(conn, peer, &post_swapped, base_url, &state)
+        });
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
+
+        // Valid cookie + token + matching Origin succeeds with 302
+        let post_ok = make_auth_post(&body, Some(&cookie_val), base_url, None);
+        let resp =
+            run_handler(|conn| handle_oauth_authorize_post(conn, peer, &post_ok, base_url, &state));
+        assert!(resp.starts_with("HTTP/1.1 302 Found"), "{resp}");
+    }
+
+    #[test]
+    fn tailscale_user_spoofing_and_omission_rejected() {
+        let loopback = Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            50000,
+        )));
+        let remote = Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(198, 51, 100, 12),
+            50000,
+        )));
+        let state_ts = test_state(TailscaleMode::Serve, vec!["alice@example.com".into()]);
+        let state_off = test_state(TailscaleMode::Off, vec!["alice@example.com".into()]);
+
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), "Bearer test_secret_value".into());
+
+        // Missing header rejected with 403
+        assert_eq!(
+            check_mcp_auth(loopback, &headers, "http://127.0.0.1:8787", &state_ts)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        // Spoofed header from non-loopback peer rejected with 403
+        headers.insert("tailscale-user-login".into(), "alice@example.com".into());
+        assert_eq!(
+            check_mcp_auth(remote, &headers, "http://127.0.0.1:8787", &state_ts)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        // Header ignored when Tailscale mode is Off
+        assert_eq!(
+            check_mcp_auth(loopback, &headers, "http://127.0.0.1:8787", &state_off)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        // Trusted loopback peer with Tailscale enabled and allowed login succeeds
+        assert!(check_mcp_auth(loopback, &headers, "http://127.0.0.1:8787", &state_ts).is_ok());
+
+        // /oauth/register, GET /oauth/authorize, and /oauth/token also enforce allow_ts_users
+        let mut reg_req = HttpRequest {
+            method: "POST".into(),
+            path: "/oauth/register".into(),
+            body: br#"{"redirect_uris":["http://127.0.0.1:8080/cb"]}"#.to_vec(),
+            ..Default::default()
+        };
+        let reg_resp =
+            run_handler(|conn| handle_oauth_register(conn, loopback, &reg_req, &state_ts));
+        assert!(reg_resp.starts_with("HTTP/1.1 403 Forbidden"), "{reg_resp}");
+        reg_req
+            .headers
+            .insert("tailscale-user-login".into(), "alice@example.com".into());
+        let reg_ok = run_handler(|conn| handle_oauth_register(conn, loopback, &reg_req, &state_ts));
+        assert!(reg_ok.starts_with("HTTP/1.1 201 Created"), "{reg_ok}");
+
+        let tok_req = HttpRequest {
+            method: "POST".into(),
+            path: "/oauth/token".into(),
+            body: b"grant_type=refresh_token&refresh_token=dummy".to_vec(),
+            ..Default::default()
+        };
+        let tok_resp = run_handler(|conn| {
+            handle_oauth_token(conn, remote, &tok_req, "http://127.0.0.1:8787", &state_ts)
+        });
+        assert!(tok_resp.starts_with("HTTP/1.1 403 Forbidden"), "{tok_resp}");
+    }
+
+    #[test]
+    fn https_client_id_enforces_same_origin_or_loopback() {
+        let store = OAuthStore::default();
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "https://trusted.ai/cb"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "https://trusted.ai:443/cb"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "http://127.0.0.1:54321/callback"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "http://localhost:3000/cb"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "http://[::1]:3000/cb"
+            )
+            .is_ok()
+        );
+        // Cross-origin redirect rejected
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "https://evil.example/cb"
+            )
+            .is_err()
+        );
+        // Different port rejected
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://trusted.ai/client.json",
+                "https://trusted.ai:8443/cb"
+            )
+            .is_err()
+        );
+        // Userinfo in client_id rejected
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "https://user@trusted.ai/client.json",
+                "https://trusted.ai/cb"
+            )
+            .is_err()
+        );
+        // Non-HTTPS or empty host client_id rejected
+        assert!(
+            validate_client_and_redirect(
+                &store,
+                "http://trusted.ai/client.json",
+                "http://trusted.ai/cb"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_client_and_redirect(&store, "https:///client.json", "http://127.0.0.1:80/cb")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sanitize_www_auth_strips_quotes_and_newlines() {
+        assert_eq!(
+            sanitize_www_auth_base_url("https://ok.ts.net\"evil\r\nX-Inject: 1"),
+            "https://ok.ts.netevilX-Inject: 1"
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_rfc4231_vector_1() {
+        let key = [0x0bu8; 20];
+        let data = b"Hi There";
+        assert_eq!(
+            hmac_sha256_hex(&key, data),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
 }

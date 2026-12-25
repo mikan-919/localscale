@@ -1329,49 +1329,62 @@ const MAX_FIND_RESULTS_CAP: usize = 1000;
 const MAX_SEARCH_MATCHES_CAP: usize = 500;
 const MAX_SEARCH_LINE_CHARS: usize = 300;
 
+const MAX_GLOB_PATTERN_CHARS: usize = 4096;
+
 pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
+    let mut p = Vec::new();
+    for c in pattern.chars() {
+        if p.len() >= MAX_GLOB_PATTERN_CHARS {
+            return false;
+        }
+        p.push(c);
+    }
     let t: Vec<char> = text.chars().collect();
     glob_match_slice(&p, &t)
 }
 
 fn glob_match_slice(p: &[char], t: &[char]) -> bool {
-    if p.is_empty() {
-        return t.is_empty();
+    if p.len() > MAX_GLOB_PATTERN_CHARS {
+        return false;
     }
-    if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
-        let rest = if p.len() >= 3 && p[2] == '/' {
-            &p[3..]
+    let m = p.len();
+    let n = t.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    let mut i = 0;
+    while i < m {
+        if i + 1 < m && p[i] == '*' && p[i + 1] == '*' {
+            let step = if i + 2 < m && p[i + 2] == '/' { 3 } else { 2 };
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || curr[j - 1];
+            }
+            i += step;
+        } else if p[i] == '*' {
+            curr[0] = prev[0];
+            for j in 1..=n {
+                curr[j] = prev[j] || (curr[j - 1] && t[j - 1] != '/');
+            }
+            i += 1;
+        } else if p[i] == '?' {
+            curr[0] = false;
+            for j in 1..=n {
+                curr[j] = prev[j - 1] && t[j - 1] != '/';
+            }
+            i += 1;
         } else {
-            &p[2..]
-        };
-        if glob_match_slice(rest, t) {
-            return true;
+            let ch = p[i];
+            curr[0] = false;
+            for j in 1..=n {
+                curr[j] = prev[j - 1] && t[j - 1] == ch;
+            }
+            i += 1;
         }
-        if !t.is_empty() {
-            return glob_match_slice(p, &t[1..]);
-        }
-        return false;
+        std::mem::swap(&mut prev, &mut curr);
     }
-    if p[0] == '*' {
-        if glob_match_slice(&p[1..], t) {
-            return true;
-        }
-        if !t.is_empty() && t[0] != '/' {
-            return glob_match_slice(p, &t[1..]);
-        }
-        return false;
-    }
-    if p[0] == '?' {
-        if !t.is_empty() && t[0] != '/' {
-            return glob_match_slice(&p[1..], &t[1..]);
-        }
-        return false;
-    }
-    if !t.is_empty() && p[0] == t[0] {
-        return glob_match_slice(&p[1..], &t[1..]);
-    }
-    false
+    prev[n]
 }
 
 pub(crate) fn matches_file_pattern(pattern: &str, rel_path: &str, file_name: &str) -> bool {
@@ -2090,4 +2103,36 @@ pub(crate) fn tool_search_text_ctx(
         out.push_str(&format!("... (truncated at {max_matches} matches)\n"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_matches_standard_patterns() {
+        assert!(glob_matches("*.rs", "main.rs"));
+        assert!(!glob_matches("*.rs", "src/main.rs"));
+        assert!(glob_matches("src/**/*.rs", "src/main.rs"));
+        assert!(glob_matches("src/**/*.rs", "src/a/b/main.rs"));
+        assert!(!glob_matches("src/**/*.rs", "other/main.rs"));
+        assert!(glob_matches("a/**/b", "a/b"));
+        assert!(glob_matches("a/**/b", "a/c/d/b"));
+        assert!(glob_matches("foo?bar", "fooxbar"));
+        assert!(!glob_matches("foo?bar", "foo/bar"));
+        assert!(!glob_matches("foo?bar", "foobar"));
+        assert!(glob_matches("a**b", "a/x/y/b"));
+        assert!(glob_matches("", ""));
+        assert!(!glob_matches("", "a"));
+    }
+
+    #[test]
+    fn glob_matches_resists_exponential_backtracking_and_oversized_patterns() {
+        let pattern = format!("{}b", "*a".repeat(25));
+        let text = "a".repeat(60);
+        assert!(!glob_matches(&pattern, &text));
+
+        let huge_pattern = "a".repeat(MAX_GLOB_PATTERN_CHARS + 1);
+        assert!(!glob_matches(&huge_pattern, &huge_pattern));
+    }
 }
