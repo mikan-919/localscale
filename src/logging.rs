@@ -269,6 +269,23 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 truncate_log_val(isolation, 16)
             )
         }
+        "git_space" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("-");
+            let wave = args
+                .get("wave_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let has_tok = args
+                .get("lease_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
+            format!(
+                "action={} wave={} lease_token={}",
+                truncate_log_val(action, 24),
+                truncate_log_val(wave, 48),
+                if has_tok { "[REDACTED]" } else { "none" }
+            )
+        }
         "git_inspect" => {
             let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("brief");
             let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or(".");

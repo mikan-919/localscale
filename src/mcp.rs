@@ -9,6 +9,7 @@ use crate::config::{
 };
 use crate::crypto::random_hex;
 use crate::git::{git_inspect_tool_def, tool_git_inspect_ctx};
+use crate::git_space::{git_space_tool_def, tool_git_space_ctx};
 use crate::impact::{impact_check_tool_def, tool_impact_check_ctx};
 use crate::instructions::{
     get_instructions_tool_def, has_configured_instructions, tool_get_instructions,
@@ -814,6 +815,7 @@ pub(crate) fn handle_tools_list(config: &Config) -> JsonValue {
         pack_context_tool_def(),
         impact_check_tool_def(),
         git_inspect_tool_def(),
+        git_space_tool_def(),
         tool_def(
             "write_file",
             "Create or overwrite a UTF-8 text file inside a writable workspace mount, with optional CAS sha256 guard against concurrent edits.",
@@ -1253,6 +1255,7 @@ fn dispatch_core_tool(
         "pack_context" => tool_pack_context_ctx(args, config, ctx).map(ToolOutcome::Text),
         "impact_check" => tool_impact_check_ctx(args, config, ctx).map(ToolOutcome::Text),
         "git_inspect" => tool_git_inspect_ctx(args, config, ctx).map(ToolOutcome::Text),
+        "git_space" => tool_git_space_ctx(args, config, ctx).map(ToolOutcome::Text),
         "write_file" => tool_write_file(args, config)
             .map(ToolOutcome::Text)
             .map_err(ToolError::Message),

@@ -374,6 +374,7 @@ pub(crate) fn try_run_cli_subcommand(raw_args: &[String]) -> Option<Result<i32, 
         "graft" => Some(cmd_graft(rest)),
         "dfa-mask" => Some(cmd_dfa_mask(rest)),
         "anatomy" => Some(cmd_anatomy(rest)),
+        "space" => Some(crate::git_space::cmd_space_cli(rest)),
         _ => None,
     }
 }

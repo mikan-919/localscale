@@ -23,6 +23,7 @@ mod codemode;
 mod config;
 mod crypto;
 mod git;
+mod git_space;
 mod gpu;
 mod http;
 mod impact;
@@ -3025,7 +3026,7 @@ mod tests {
             ("id", JsonValue::int(2)),
             ("method", JsonValue::str("tools/list")),
         ]);
-        for (cfg, expected_len) in [(&cfg_rw, 19usize), (&cfg_noexec, 16usize)] {
+        for (cfg, expected_len) in [(&cfg_rw, 20usize), (&cfg_noexec, 17usize)] {
             let list_resp = dispatch_json_rpc_payload(&list_req, cfg, &tasks).unwrap();
             let tools = list_resp
                 .get("result")
@@ -3080,6 +3081,7 @@ mod tests {
                 "pack_context",
                 "impact_check",
                 "git_inspect",
+                "git_space",
                 "apply_transaction",
             ] {
                 assert!(
