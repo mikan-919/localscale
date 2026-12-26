@@ -33,7 +33,9 @@
 - **同一ファイル並列シンボル CAS & 故障隔離クリーンルーム (`apply_transaction`)**: ファイル全体の SHA 競合を起こさず同一ファイル内の別関数を並列更新できるシンボル単位 CAS（`expected_symbol_sha256`）、純テキスト Blitz パッチ（`@replace` / `@insert_after` / `@insert_before` / `@new_file`）、実ツリーを汚さない `/dev/shm` ハードリンク **永続ウォームクリーンルーム検証**（ゼロ依存クレート向けロックフリー `fast_rmeta`・128-bit Rust 意味トークンキャッシュ・最大32候補一括 `verify_mux_candidates`）、および壊れたサブエージェントの変更だけをコンパイラ診断行から自動隔離して健全な変更のみを昇格させる **`partial_promote`** を搭載。
 - **1-RTT マルチツール合成 (`code_mode`) & 9言語対応 `LSI1` Repo-Map**: Gas 制限付きインプロセス JS サブセット VM（`await tools.<name>(...)`）と宣言的 JSON パイプライン（`${step_id.field}`）により、`--no-exec`・`--ro-root`・`claim_scope` ガードを100%強制したまま多段ツール連鎖を 1 RTT に圧縮。さらに永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）による中心性ランク付き `budget_tokens` Repo-Map（`outline_symbols`）、コメント除外済み 1〜2 hop 影響解析（`impact_check`）、シェル不要 Git 検査（`git_inspect`）、および Prefix-Cache-Safe な **Epistemic Push-MTP**（`pack_context` + 25 KB 検疫ビットマスク DFA）を内蔵。
 - **単一 GPU 決定論的 FIFO キュー & 再起動耐性デタッチタスク (`run_command`, `collect_task`, `GET /gpu`)**: `gpu_budget_secs` により単一 GPU 上の学習・ベンチマークを FIFO 直列化しつつ CPU タスク（`gpu_budget_secs: 0`）は並列実行。バックグラウンド出力は `~/.local/state/localscale/tasks/`（`0600`）へ永続化され、`localscale` 再起動時も `SIGHUP` / `SIGPIPE` でジョブを落とさず追跡を継続できます。
-- **ゼロ依存・`#![forbid(unsafe_code)]`・デュアルトランスポート**: HTTP/1.1 Keep-Alive・Streamable HTTP SSE・JSON・SHA-256・PKCE S256・OAuth 2.1（RFC 9728 / 8414 / 7591 / 8707）・Tailscale Funnel/Serve 自動管理・`--stdio` MCP・直叩き CLI をすべて安全な `std` のみで実装（Linux / macOS / Windows 3 OS 対応）。
+- **ゼロワークツリー Git オブジェクト空間ステージング & Deferred Oracle Slots (`git_space`, `localscale space`)**: 作業ツリーや `.git/index` を一切書き換えずに一時 `GIT_INDEX_FILE` と `refs/localscale/space/waves/<wave_id>` 上で並列サブエージェントの変更をダイレクトに `.git/objects` へステージし、N-way `git merge-tree --write-tree` とエフェメラルクリーンルーム検証を経て `git update-ref` で原子的に HEAD へ昇格。さらに定数時間 Fencing Token 検証付きの遅延オラクルスロット（`register_oracle` / `bind_oracle` / `abort_oracle` / `list_oracles`）により、`@@LS_ORACLE:<name>@@` プレースホルダがすべて解決されるまで `integrate` を Fail-Closed でブロックします。
+- **事前 `What-If` 仮説検証・`i128` 差分制約 `UNSAT` ゲート & バグ骨格ハッシュ検疫 (`unsat.rs`, `mtp.rs`, `/mtp/*.bin`)**: `impact_check` および `apply_transaction` 実行時に、ソース内の定数と `what_if` 仮説・`invariants`（区間 `X in LO..=HI` および 2 変数差分 `HEAD + 8 <= TAIL`）を Bellman-Ford 負閉路検出＋削除法 Minimal Unsatisfiable Core (MUS) で検証し、矛盾時はディスク書き込みや `rustc` 起動の前に即時拒否。また、コンパイル失敗ハンクから位置 ID 正規化骨格ハッシュ（変数リネーム不変）を抽出して `Q16.16` 指数減衰（半減期 16 エポック）で Push-MTP 候補を抑制し、ローカルデコーダ向けにゼロ JSON バイナリフレーム（`GET /mtp/bitmask.bin` `LSMK` 25,024 B / `POST /mtp/graft.bin` `LSGF`）およびコードベース構造 Web UI（`GET /anatomy`）を提供します。
+- **ゼロ依存・`#![forbid(unsafe_code)]`・デュアルトランスポート（約 56.6K 行・134 テスト）**: HTTP/1.1 Keep-Alive・Streamable HTTP SSE・JSON・SHA-256・PKCE S256・OAuth 2.1（RFC 9728 / 8414 / 7591 / 8707）・Tailscale Funnel/Serve 自動管理・`--stdio` MCP・直叩き CLI をすべて安全な `std` のみで実装（Linux x86_64/ARM64・macOS Intel/Apple Silicon・Windows x86_64 の 5 ターゲットビルド済バイナリ配布対応）。
 
 ## クイックスタート
 
@@ -68,7 +70,7 @@ localscale
 ```
 
 ```text
-[localscale v0.7.1] listening on http://127.0.0.1:8787/mcp
+[localscale v0.7.6] listening on http://127.0.0.1:8787/mcp
   mcp endpoint   : https://<machine>.<tailnet>.ts.net/mcp
   tailscale      : funnel (managed foreground; Ctrl-C stops both)
   workspace root : /path/to/workspace (read-write)
@@ -93,8 +95,10 @@ localscale --root app=~/projects/app --ro-root ref=~/projects/reference --no-exe
 # デーモン不要の直叩き CLI（Repo-Map / コンテキスト抽出 / 影響解析 / Blitz クリーンルーム適用 / Push-MTP）
 localscale outline --root ~/projects --budget 1500
 localscale pack --root ~/projects "src/lib.rs::run_from_env::エントリ確認" --budget 2000
-localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub
-localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rmeta
+localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub --invariant "MAX_TX_OPERATIONS <= 64" --what-if "MAX_TX_OPERATIONS == 32"
+localscale tx --root ~/projects --patch changes.blitz --cleanroom --fast-rmeta --invariant "RING_BYTES in 64..=4096"
+localscale space --root ~/projects status
+localscale anatomy --root ~/projects --json
 localscale draft --root ~/projects --prefix "pub fn process_pay" --json
 localscale graft --root ~/projects --prefix "pub fn " --mtp "run,(:0.90" --json
 localscale dfa-mask --root ~/projects --json
@@ -128,7 +132,7 @@ localscale dfa-mask --root ~/projects --json
 | `--require-lease` | `LOCALSCALE_REQUIRE_LEASE` | `false` | すべての書き込み・編集・移動・削除・トランザクションで事前の `claim_scope` リース取得と `lease_token` 提示を必須化 |
 | `-V`, `--version` | - | - | バージョン情報を表示して終了 |
 
-## 提供する MCP ツール (全19ツール)
+## 提供する MCP ツール (全20ツール)
 
 | ツール名 | 説明 |
 | --- | --- |
@@ -136,9 +140,10 @@ localscale dfa-mask --root ~/projects --json
 | `claim_scope` | 複数スレッド・並列サブエージェント用の階層型スコープ排他所有権リース＆Fencing Token 管理（ディレクトリ `dir/`・ファイル `src/a.rs`・同一ファイル内シンボル `src/a.rs::fn_name` の排他予約、`parent_token` による子リース分割委譲、`renew` / `release` / `list` / `force_break`、`ownership.json` 永続化） |
 | `outline_symbols` | 9言語対応（Rust / CUDA / C++ / TypeScript / Python / Go / Markdown / TOML / JSON / YAML）のシンボル＆行番号・`[sym_sha]` 抽出、および `budget_tokens` 指定時の中心性ランク付きワークスペース Repo-Map 自動縮退 |
 | `pack_context` | `targets` または `target_specs`（`<path>[::<symbol>][::<instruction>]`）と `budget_tokens` により、複数シンボルのコード本文（`sym_sha256` 付き）＋`use`/`import`＋兄弟シグネチャ＋コメント除外済み 1-hop 呼び出し箇所を 1 RTT 抽出。末尾に Prefix-Cache-Safe な **Epistemic Push-MTP**・先読み木接ぎ木（`mtp_branches`）・25 KB 検疫ビットマスク DFA（`include_dfa_mask`）を統合 |
-| `impact_check` | 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）とコメント／文字列リテラル除外スキャナによる偽陽性ゼロの 1〜2 hop 影響範囲（Blast-Radius）解析 |
+| `impact_check` | 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）とコメント／文字列リテラル除外スキャナによる偽陽性ゼロの 1〜2 hop 影響範囲（Blast-Radius）解析に加え、`what_if` 仮説定数置換および `i128` 区間・差分論理 `invariants` の Bellman-Ford 検証＆極小矛盾コア（MUS）抽出を実行 |
 | `git_inspect` | シェル不要（`--no-exec`・読み取り専用マウント対応）の構造化 Git インスペクタ（`brief` / `diff` / `log` / シンボル名自動解決付き `symbol_history` (`git log -L`) / `blame`） |
-| `apply_transaction` | パス単位ロック・シンボル単位 CAS（`expected_symbol_sha256`）・`replace_symbol` / `insert_after_symbol` / `insert_before_symbol`・純テキスト Blitz `patch_text`・永続ウォーム差分クリーンルーム（`isolation: "cleanroom"`）・`fast_rmeta`・複数候補一括検証 `verify_mux_candidates`・故障隔離 `partial_promote`・失敗時 `MicroRepairPacket` を備えた 1 RTT 原子的トランザクションエンジン |
+| `git_space` | 作業ツリー無変更で `.git/objects` と `refs/localscale/space/waves/<wave_id>` 上に並列エージェントの編集をステージし、N-way `git merge-tree --write-tree`・クリーンルーム検証・定数時間 Fencing Token 付き **Deferred Oracle Slots**（`register_oracle` / `bind_oracle` / `abort_oracle` / `list_oracles`）の Fail-Closed 解決ゲートを経て HEAD へ昇格（`status` / `stage` / `list` / `integrate` / `abort`） |
+| `apply_transaction` | パス単位ロック・事前 `invariants` 差分論理 `UNSAT` ゲート・シンボル単位 CAS（`expected_symbol_sha256`）・`replace_symbol` / `insert_after_symbol` / `insert_before_symbol`・純テキスト Blitz `patch_text`・永続ウォーム差分クリーンルーム（`isolation: "cleanroom"`）・`fast_rmeta`・複数候補一括検証 `verify_mux_candidates`・故障隔離 `partial_promote`・失敗時 `MicroRepairPacket` を備えた 1 RTT 原子的トランザクションエンジン |
 | `code_mode` | ゼロ依存インプロセス JS サブセット VM（`code`、`await tools.<name>(args)`・Gas/出力上限付き）または宣言的 JSON パイプライン（`steps`、`${step_id.field}` 展開）による 1 RTT マルチツール合成（`--no-exec`・`--ro-root`・`claim_scope` 所有権ガードを全内部呼び出しに強制） |
 | `list_dir` | ディレクトリ内のファイル・ディレクトリ一覧を取得 |
 | `read_file` | UTF-8 テキスト・マルチモーダル画像（PNG/JPEG/GIF/WebP）・最大16パス一括読取（`offset_line` / `limit_lines` / `with_line_numbers` / ストリーミング部分読取対応） |
@@ -162,7 +167,10 @@ localscale dfa-mask --root ~/projects --json
 ## モジュール構成 (`src/`)
 
 - `main.rs` / `lib.rs`: バイナリ・ライブラリ分離エントリポイント（`#![forbid(unsafe_code)]`）・HTTP ルーティング・統合テスト
-- `cli.rs`: `stdio` MCP トランスポート（改行 JSON-RPC & `Content-Length` 自動判別）・直叩き CLI（`setup` / `outline` / `pack` / `impact` / `tx` / `draft` / `graft` / `dfa-mask`）
+- `cli.rs`: `stdio` MCP トランスポート（改行 JSON-RPC & `Content-Length` 自動判別）・直叩き CLI（`setup` / `outline` / `pack` / `impact` / `tx` / `space` / `anatomy` / `draft` / `graft` / `dfa-mask`）
+- `anatomy.rs` / `anatomy_ui.rs`: モジュール結合度・肥大化・循環依存・リース／検疫オーバーレイを備えたゼロ依存 Web UI（`GET /anatomy`, `/api/anatomy/*`）
+- `git_space.rs`: ゼロワークツリー Git オブジェクトステージング・N-way `merge-tree` 統合・Fencing Token 付き Deferred Oracle Slots（`git_space`）
+- `unsat.rs`: 厳密 `i128` 定数式評価・区間＋2変数差分論理 Bellman-Ford ソルバ・削除法極小矛盾コア（MUS）抽出エンジン
 - `config.rs`: CLI 引数解析・定数・シークレット永続化
 - `tailscale.rs`: `tailscale status --json` 解析・子プロセス管理・安全なクロスプラットフォームプロセス終了処理
 - `oauth.rs`: OAuth 2.1 エンドポイント・CSRF・レート制限・トークン永続化
@@ -173,8 +181,8 @@ localscale dfa-mask --root ~/projects --json
 - `index.rs`: 永続インクリメンタル索引（`LSI1` + Slice-by-8 CRC-32）・コメント／文字列除外識別子スキャナ・`budget_tokens` Repo-Map・Go / Markdown / TOML / JSON / YAML シンボルスキャナ
 - `symbols.rs`: 9言語パーサレスシンボル・行範囲・`[sym_sha]` スキャナ（`outline_symbols`）
 - `pack.rs`: `target_specs`・`budget_tokens`・Epistemic Push-MTP 末尾注入対応の高密度コンテキスト抽出（`pack_context`）
-- `mtp.rs`: クラウド貫通型 Epistemic Push-MTP エンジン（`LSM1` 永続逆文脈 Suffix 索引・サブワード境界ヒーリング・双時間／検疫 `ValidityOracle`・日英 Override-Intent `G4` 安全ゲート・Prefix-Cache-Safe 末尾フレーム）
-- `mtp_graft.rs`: 先読み木接ぎ木（最大128ノード `GraftedDraftTree` & 128-bit Causal Mask）・`.bvocab` バイナリ語彙ブリッジ・25,000 B（20万語彙）検疫ビットマスク DFA
+- `mtp.rs`: クラウド貫通型 Epistemic Push-MTP エンジン（`LSM1` 永続逆文脈 Suffix 索引・サブワード境界ヒーリング・双時間／検疫 `ValidityOracle`・位置 ID 正規化バグ骨格ハッシュ検疫＆`Q16.16` 指数減衰・日英 Override-Intent `G4` 安全ゲート・Prefix-Cache-Safe 末尾フレーム）
+- `mtp_graft.rs`: 先読み木接ぎ木（最大128ノード `GraftedDraftTree` & 128-bit Causal Mask）・`.bvocab` バイナリ語彙ブリッジ・25,000 B（20万語彙）検疫ビットマスク DFA・ゼロ JSON バイナリ HTTP IPC（`GET /mtp/bitmask.bin` `LSMK` / `POST /mtp/graft.bin` `LSGF`）
 - `impact.rs`: `LSI1` インデックス連携 1〜2 hop シンボル影響範囲解析（`impact_check`）
 - `git.rs`: シェル不要の読み取り専用構造化 Git インスペクタ（`git_inspect`）
 - `tx.rs` / `tx_engine.rs`: パス単位ロック・`expected_symbol_sha256`・自動インデント・Blitz `patch_text`・原子的書き込み・Unified Diff・永続ウォーム差分クリーンルーム・128-bit Rust 意味トークン検証キャッシュ・`verify_mux_candidates`・故障隔離 `partial_promote`・`MicroRepairPacket` エンジン（`apply_transaction`）

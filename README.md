@@ -21,7 +21,7 @@
   <p><strong>English</strong> · <a href="README.ja.md">日本語</a></p>
 </div>
 
-**`localscale`** is a single-binary, zero-external-dependency (`[dependencies]` is empty; `#![forbid(unsafe_code)]` enforced across ~41K LOC of Rust 2024 `std`) **concurrency & governance engine for parallel AI coding agents**, exposing 19 workspace tools over both **local `--stdio` MCP** (Claude Code, Gemini CLI, Codex, Cursor) and **remote Streamable HTTP MCP with built-in Tailscale Funnel/Serve & OAuth 2.1**.
+**`localscale`** is a single-binary, zero-external-dependency (`[dependencies]` is empty; `#![forbid(unsafe_code)]` enforced across ~56.6K LOC of Rust 2024 `std`) **concurrency & governance engine for parallel AI coding agents**, exposing 20 workspace tools over both **local `--stdio` MCP** (Claude Code, Gemini CLI, Codex, Cursor) and **remote Streamable HTTP MCP with built-in Tailscale Funnel/Serve & OAuth 2.1**.
 
 ## Why `localscale`? (From 1 Assistant to Parallel Agent Swarms)
 
@@ -30,7 +30,8 @@ Standard filesystem MCP servers and raw shell harnesses work fine for a single c
 | Multi-Agent Failure Mode | How `localscale` Solves It |
 | :--- | :--- |
 | **Silent overwrites & file-SHA thrashing** when two agents edit different functions in the same file | **Hierarchical Scope Leases (`claim_scope`)** + **Per-Symbol SHA-256 CAS (`expected_symbol_sha256`)**: lock `dir/`, `src/a.rs`, or `src/a.rs::fn_name`, subdivide parent tokens to subagents (`parent_token`), fence out stale tokens, and merge disjoint symbol edits in the same file without spurious file-SHA aborts. |
-| **Broken working trees & `cargo` lock contention** when one subagent introduces a compile error | **Warm `/dev/shm` Cleanroom & `partial_promote` (`apply_transaction`)**: stages hardlink overlays outside the live tree, verifies zero-dep crates lock-free via `fast_rmeta` (`rustc --emit=metadata` + 128-bit semantic token cache) or 32-candidate `verify_mux_candidates`, and **quarantines only the failing subagent's hunk** by compiler diagnostic line while promoting healthy sibling hunks. |
+| **Broken working trees & `cargo` lock contention** when one subagent introduces a compile error | **Zero-Worktree Git Object Staging (`git_space`) + Deferred Oracle Slots + Warm `/dev/shm` Cleanroom (`apply_transaction`)**: stage parallel waves directly into `.git/objects` under `refs/localscale/space/waves/<wave_id>` without mutating the live working tree, resolve cross-agent interface dependencies via `@@LS_ORACLE:<name>@@` fenced late-binding slots (`register_oracle` / `bind_oracle`), verify zero-dep crates lock-free via `fast_rmeta` (`rustc --emit=metadata` + 128-bit semantic token cache) or 32-candidate `verify_mux_candidates`, and **quarantine only the failing subagent's hunk** (`partial_promote`). |
+| **Pre-wave numerical / buffer invariant violations & copy-pasted bug skeletons** | **Pre-Wave `What-If` & `i128` Difference-Logic `UNSAT` Gate + Bug-Pattern Skeleton Quarantine**: check scalar bounds (`RING_BYTES in 64..=4096`) and relational offsets (`HEAD + 8 <= TAIL`) via Bellman-Ford negative-cycle & Minimal Unsatisfiable Core (MUS) extraction *before* touching disk or spawning `rustc`, while positional-ID skeleton hashing (`$0[$1] = $0[$1 + $K]`) + exponential `Q16.16` repellent decay (`2^-dt/16`) suppresses renamed bug patterns across files and serves zero-JSON binary `LSMK` (`GET /mtp/bitmask.bin`) & `LSGF` (`POST /mtp/graft.bin`) frames to local decoders. |
 | **Single-GPU CUDA OOM crashes** when parallel agents launch training or benchmark jobs together | **Deterministic Single-GPU FIFO Queue (`gpu_budget_secs` & `GET /gpu`)**: serializes GPU workloads with live VRAM/wattage telemetry and time-budget tracking while letting CPU builds/tests (`gpu_budget_secs: 0`) run immediately in parallel. |
 | **10+ RTT context bloat** dumping entire files into model context | **1-RTT `code_mode` + Persistent `LSI1` Repo-Map**: run multi-tool JS-subset scripts (`await tools.<name>(...)`) or JSON pipelines in 1 RTT (with `--no-exec`, `--ro-root`, and lease fencing enforced on every inner call), backed by a centrality-ranked `budget_tokens` Repo-Map (`outline_symbols`), false-positive-free 1–2 hop `impact_check`, shell-free `git_inspect`, and Prefix-Cache-Safe Epistemic Push-MTP (`pack_context`). |
 | **Cloud vs. local agent split** & fragile SSH tunnels | **Dual Transport + Built-in Tailscale & OAuth 2.1**: run `localscale --stdio` locally or `localscale` with zero config to auto-manage `tailscale funnel`/`serve` and self-contained OAuth 2.1 (RFC 9728 / 8414 / 7591 / 8707 + PKCE S256) with `SIGHUP`-immune disk-persisted background tasks. |
@@ -40,7 +41,7 @@ Standard filesystem MCP servers and raw shell harnesses work fine for a single c
 ### Install
 
 ```bash
-# One-liner binary install (Linux & macOS -> ~/.local/bin/localscale)
+# One-liner binary install (Linux & macOS -> ~/.local/bin/localscale; prebuilt 5-target binaries incl. Windows x86_64 on GitHub Releases)
 curl -fsSL https://raw.githubusercontent.com/mikan-919/localscale/main/install.sh | sh
 
 # From crates.io (0 external crates; compiles in seconds on Linux, macOS, Windows)
@@ -62,8 +63,10 @@ localscale --stdio --root ~/projects --require-lease
 # Or invoke the zero-daemon CLI directly from scripts or agent hooks:
 localscale outline --root ~/projects --budget 1500
 localscale pack --root ~/projects "src/tx.rs::apply_transaction::audit CAS" --budget 2000
-localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub
-localscale tx --root ~/projects --patch-file changes.blitz --cleanroom --fast-rmeta
+localscale impact --root ~/projects src/mcp.rs::dispatch_json_rpc_payload_with_hub --invariant "MAX_TX_OPERATIONS <= 64" --what-if "MAX_TX_OPERATIONS == 32"
+localscale tx --root ~/projects --patch changes.blitz --cleanroom --fast-rmeta --invariant "RING_BYTES in 64..=4096"
+localscale space --root ~/projects status
+localscale anatomy --root ~/projects --json
 ```
 
 ```json
@@ -85,7 +88,7 @@ localscale
 ```
 
 ```text
-[localscale v0.7.1] listening on http://127.0.0.1:8787/mcp
+[localscale v0.7.6] listening on http://127.0.0.1:8787/mcp
   mcp endpoint   : https://<machine>.<tailnet>.ts.net/mcp
   tailscale      : funnel (managed foreground; Ctrl-C stops both)
   workspace root : /path/to/workspace (read-write)
@@ -145,17 +148,18 @@ Register `https://<machine>.<tailnet>.ts.net/mcp` in your cloud MCP client (e.g.
 }
 ```
 
-## MCP Tool Catalog (19 Tools)
+## MCP Tool Catalog (20 Tools)
 
 | Category | Tool | Capability |
 | :--- | :--- | :--- |
 | **Governance & Ownership** | `get_instructions` | Hot-reloads layered `AGENTS.md` / `CLAUDE.md` rules (`~/.config/localscale/AGENTS.md`, workspace, and project-scoped) + active mounts + live `Active Scope Leases` in 1 RTT. |
 | | `claim_scope` | Hierarchical exclusive leases (`dir/`, `file.rs`, `file.rs::symbol`), `parent_token` subagent subdivision, capability fencing tokens, `renew` / `release` / `list` / `force_break`, persisted in `ownership.json`. |
 | **Polyglot Repo-Map & Grounding** | `outline_symbols` | Parserless symbol, signature, line-range, and `[sym_sha]` extraction across **Rust, CUDA/C/C++, TypeScript/JS, Python, Go, Markdown, TOML, JSON, and YAML**, with centrality-ranked `budget_tokens` Repo-Map compression (`LSI1` index). |
-| | `pack_context` | 1-RTT high-density context packet (`target_specs`, `budget_tokens`, `sym_sha256`, deduplicated imports, sibling signatures, 1-hop callers) + Prefix-Cache-Safe **Epistemic Push-MTP**, healed lookahead tree grafting (`mtp_branches`), and 25 KB quarantine bitmask DFA. |
-| | `impact_check` | Comment- and string-literal-stripped 1–2 hop blast-radius analyzer backed by the incremental `LSI1` (Slice-by-8 CRC-32) index. |
+| | `pack_context` | 1-RTT high-density context packet (`target_specs`, `budget_tokens`, `sym_sha256`, deduplicated imports, sibling signatures, 1-hop callers) + Prefix-Cache-Safe **Epistemic Push-MTP**, canonical bug-pattern skeleton quarantine, healed lookahead tree grafting (`mtp_branches`), and 25 KB quarantine bitmask DFA (plus zero-JSON `GET /mtp/bitmask.bin` `LSMK` & `POST /mtp/graft.bin` `LSGF` HTTP endpoints). |
+| | `impact_check` | Comment- and string-literal-stripped 1–2 hop blast-radius analyzer backed by the incremental `LSI1` (Slice-by-8 CRC-32) index, plus counterfactual `what_if` & exact `i128` interval/difference-logic `invariants` checking with Minimal Unsatisfiable Core (MUS) extraction (also visualized at `GET /anatomy`). |
 | | `git_inspect` | Shell-free read-only Git inspector (`brief`, `diff`, `log`, symbol-resolved `symbol_history` via `git log -L`, `blame`; works under `--no-exec` and `--ro-root`). |
-| **Atomic Transactions & 1-RTT Composition** | `apply_transaction` | 1..64 multi-file or same-file parallel symbol operations (`replace_symbol`, `insert_after_symbol`, `insert_before_symbol`, `edit`, `replace_lines`, `write`, `delete`, or pure-text Blitz `patch_text`), `expected_symbol_sha256` CAS, `/dev/shm` `cleanroom`, `fast_rmeta`, `verify_mux_candidates`, `partial_promote`, and `MicroRepairPacket` diagnostics. |
+| **Atomic Transactions, Zero-Worktree Git Space & 1-RTT Composition** | `apply_transaction` | 1..64 multi-file or same-file parallel symbol operations (`replace_symbol`, `insert_after_symbol`, `insert_before_symbol`, `edit`, `replace_lines`, `write`, `delete`, or pure-text Blitz `patch_text`), pre-wave `invariants` `UNSAT` gate, `expected_symbol_sha256` CAS, `/dev/shm` `cleanroom`, `fast_rmeta`, `verify_mux_candidates`, `partial_promote`, and `MicroRepairPacket` diagnostics. |
+| | `git_space` | Zero-worktree Git object-store wave staging (`status`, `stage`, `list`, `integrate`, `abort`) via temporary `GIT_INDEX_FILE` + N-way `git merge-tree --write-tree` under `refs/localscale/space/waves/<wave_id>`, plus constant-time fenced **Deferred Oracle Slots** (`register_oracle`, `bind_oracle`, `abort_oracle`, `list_oracles`) with fail-closed `@@LS_ORACLE:<name>@@` resolution before HEAD promotion. |
 | | `code_mode` | Gas-bounded in-process JS-subset VM (`code` calling `await tools.<name>(args)`) or declarative `${step_id.field}` pipeline (`steps`) compressing multi-step workflows into 1 RTT while enforcing every mount, `--no-exec`, and lease guard. |
 | **Workspace I/O & Search** | `read_file` | UTF-8 text streaming reader (`offset_line`, `limit_lines`, `with_line_numbers`), native multimodal `ImageContent` (PNG/JPEG/GIF/WebP), and up to 16-path batch reads. |
 | | `write_file` / `edit_file` | Atomic file creation and single/multi-hunk/line-range edits with `expected_sha256` CAS, `lease_token` fencing, and `dry_run` unified diffs. |
@@ -196,7 +200,7 @@ Register `https://<machine>.<tailnet>.ts.net/mcp` in your cloud MCP client (e.g.
 ## Verification
 
 ```bash
-# Confirm zero external dependencies and run full lint, rustdoc, and 71-test suite
+# Confirm zero external dependencies and run full lint, rustdoc, and 134-test suite
 test "$(cargo tree --prefix none | wc -l | tr -d ' ')" = "1"
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings

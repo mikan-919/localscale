@@ -72,6 +72,7 @@ use crate::mcp::{
     McpSessionHub, dispatch_json_rpc_payload_with_hub, json_rpc_error, payload_contains_initialize,
     payload_expects_response, payload_has_progress_token,
 };
+use crate::mtp_graft::{handle_mtp_bitmask_bin, handle_mtp_graft_bin};
 use crate::oauth::{
     AppState, AuthRateLimiter, OAuthStore, check_mcp_auth, handle_auth_server_metadata,
     handle_oauth_authorize_get, handle_oauth_authorize_post, handle_oauth_register,
@@ -739,6 +740,37 @@ fn handle_single_request(
             );
         }
         return handle_anatomy_api_impact(stream, peer_addr, req, &base_url, state);
+    }
+
+    // ------------------------------------------------------------------------
+    // Zero-JSON Binary Mask & Graft HTTP IPC (/mtp/bitmask.bin, /mtp/graft.bin)
+    // ------------------------------------------------------------------------
+    if req.path == "/mtp/bitmask.bin" {
+        if req.method != "GET" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "GET, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_mtp_bitmask_bin(stream, peer_addr, req, &base_url, state);
+    }
+
+    if req.path == "/mtp/graft.bin" {
+        if req.method != "POST" {
+            return write_http_response(
+                stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                &[("Allow", "POST, OPTIONS")],
+                br#"{"error":"method_not_allowed"}"#,
+            );
+        }
+        return handle_mtp_graft_bin(stream, peer_addr, req, &base_url, state);
     }
 
     // ------------------------------------------------------------------------

@@ -804,6 +804,46 @@ impl VocabBitmask200k {
         self.vocab_size.saturating_sub(self.allowed_count())
     }
 
+    pub(crate) fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub(crate) fn from_bytes_le(bytes: &[u8], vocab_size: usize) -> Result<Self, String> {
+        let expected = BITMASK_U64_WORDS * 8;
+        if bytes.len() != expected {
+            return Err(format!(
+                "expected {expected} raw bitmask bytes, got {}",
+                bytes.len()
+            ));
+        }
+        let clamped = vocab_size.min(MAX_BITMASK_VOCAB);
+        let mut words: Box<[u64; BITMASK_U64_WORDS]> = vec![0u64; BITMASK_U64_WORDS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("BITMASK_U64_WORDS length is fixed"));
+        for (i, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            words[i] = u64::from_le_bytes(*chunk);
+        }
+        let full_words = clamped / 64;
+        let rem_bits = clamped % 64;
+        if full_words < BITMASK_U64_WORDS {
+            if rem_bits > 0 {
+                words[full_words] &= (1u64 << rem_bits) - 1;
+                for w in &mut words[full_words + 1..] {
+                    *w = 0;
+                }
+            } else {
+                for w in &mut words[full_words..] {
+                    *w = 0;
+                }
+            }
+        }
+        Ok(Self {
+            words,
+            vocab_size: clamped,
+        })
+    }
+
     pub(crate) fn to_bytes_le(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(BITMASK_U64_WORDS * 8);
         for &word in self.words.iter() {
@@ -871,6 +911,673 @@ pub(crate) fn format_bitmask_json(
             JsonValue::str(&mask.to_rle_hex_summary()),
         ),
     ])
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Zero-JSON Binary Mask (`LSMK`) & Graft (`LSGF`) Codecs and HTTP IPC
+// ---------------------------------------------------------------------------
+
+pub(crate) const BITMASK_RAW_BYTES: usize = BITMASK_U64_WORDS * 8;
+pub(crate) const LSMK_HEADER_BYTES: usize = 24;
+pub(crate) const LSMK_FRAMED_BYTES: usize = LSMK_HEADER_BYTES + BITMASK_RAW_BYTES;
+pub(crate) const LSMK_MAGIC: [u8; 4] = *b"LSMK";
+
+pub(crate) const LSGF_HEADER_BYTES: usize = 16;
+pub(crate) const LSGF_NODE_BYTES: usize = 36;
+pub(crate) const LSGF_MAGIC: [u8; 4] = *b"LSGF";
+
+impl DraftNodeOrigin {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::SuffixCorpus => 0,
+            Self::NeuralMtp => 1,
+            Self::HealedLookahead => 2,
+        }
+    }
+
+    fn from_u8(code: u8) -> Result<Self, String> {
+        match code {
+            0 => Ok(Self::SuffixCorpus),
+            1 => Ok(Self::NeuralMtp),
+            2 => Ok(Self::HealedLookahead),
+            other => Err(format!("invalid LSGF DraftNodeOrigin code: {other}")),
+        }
+    }
+}
+
+/// Encodes a [`VocabBitmask200k`] as either raw `25,000` LE bytes (`raw_only = true`)
+/// or a `25,024`-byte `LSMK` v1 binary frame (`raw_only = false`).
+pub(crate) fn encode_lsmk_framed_bitmask(
+    mask: &VocabBitmask200k,
+    oracle_epoch: u64,
+    raw_only: bool,
+) -> Vec<u8> {
+    let raw = mask.to_bytes_le();
+    if raw_only {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(LSMK_FRAMED_BYTES);
+    out.extend_from_slice(&LSMK_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(mask.vocab_size() as u32).to_le_bytes());
+    out.extend_from_slice(&(mask.banned_count() as u32).to_le_bytes());
+    out.extend_from_slice(&oracle_epoch.to_le_bytes());
+    out.extend_from_slice(&raw);
+    out
+}
+
+/// Decodes a `25,024`-byte `LSMK` v1 binary frame into `(mask, oracle_epoch, vocab_size, banned_count)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn decode_lsmk_framed_bitmask(
+    bytes: &[u8],
+) -> Result<(VocabBitmask200k, u64, u32, u32), String> {
+    if bytes.len() != LSMK_FRAMED_BYTES {
+        return Err(format!(
+            "invalid LSMK length: expected {LSMK_FRAMED_BYTES}, got {}",
+            bytes.len()
+        ));
+    }
+    if bytes[..4] != LSMK_MAGIC {
+        return Err("invalid LSMK magic".to_string());
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != 1 {
+        return Err(format!("unsupported LSMK version: {version}"));
+    }
+    let vocab_size = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let banned_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let oracle_epoch = u64::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+    ]);
+    let mask = VocabBitmask200k::from_bytes_le(&bytes[LSMK_HEADER_BYTES..], vocab_size as usize)?;
+    Ok((mask, oracle_epoch, vocab_size, banned_count))
+}
+
+fn compute_node_depth(nodes: &[DraftTreeNode], idx: usize) -> u16 {
+    let mut depth = 0u16;
+    let mut cur = nodes.get(idx).map(|n| n.parent_idx).unwrap_or(-1);
+    let mut steps = 0usize;
+    while cur >= 0 && steps < MAX_DRAFT_TREE_NODES {
+        let p = cur as usize;
+        let Some(parent) = nodes.get(p) else {
+            break;
+        };
+        depth = depth.saturating_add(1);
+        cur = parent.parent_idx;
+        steps += 1;
+    }
+    depth
+}
+
+/// Encodes a [`GraftedDraftTree`] into the compact zero-JSON `LSGF` v1 binary frame.
+pub(crate) fn encode_lsgf_binary_tree(tree: &GraftedDraftTree) -> Vec<u8> {
+    let mut string_table = Vec::<u8>::new();
+    let mut node_records = Vec::with_capacity(tree.nodes.len() * LSGF_NODE_BYTES);
+
+    for (i, node) in tree.nodes.iter().enumerate() {
+        let piece_bytes = node.piece.as_bytes();
+        let offset_usize = string_table.len().min(u16::MAX as usize);
+        let max_len = (u16::MAX as usize).saturating_sub(offset_usize);
+        let piece_len_usize = piece_bytes.len().min(max_len);
+        if piece_len_usize > 0 {
+            string_table.extend_from_slice(&piece_bytes[..piece_len_usize]);
+        }
+
+        let depth = compute_node_depth(&tree.nodes, i);
+        let mask_lo = tree.causal_mask_lo.get(i).copied().unwrap_or(0);
+        let mask_hi = tree.causal_mask_hi.get(i).copied().unwrap_or(0);
+
+        node_records.extend_from_slice(&node.node_idx.to_le_bytes());
+        node_records.extend_from_slice(&node.parent_idx.to_le_bytes());
+        node_records.extend_from_slice(&depth.to_le_bytes());
+        node_records.push(node.origin.to_u8());
+        node_records.push(0);
+        node_records.extend_from_slice(&node.token_id.to_le_bytes());
+        node_records.extend_from_slice(&node.score_q16.to_le_bytes());
+        node_records.extend_from_slice(&mask_lo.to_le_bytes());
+        node_records.extend_from_slice(&mask_hi.to_le_bytes());
+        node_records.extend_from_slice(&(offset_usize as u16).to_le_bytes());
+        node_records.extend_from_slice(&(piece_len_usize as u16).to_le_bytes());
+    }
+
+    let flags: u8 = u8::from(tree.override_bypassed);
+    let mut out = Vec::with_capacity(LSGF_HEADER_BYTES + node_records.len() + string_table.len());
+    out.extend_from_slice(&LSGF_MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(tree.nodes.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(string_table.len() as u32).to_le_bytes());
+    out.push(flags);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&node_records);
+    out.extend_from_slice(&string_table);
+    out
+}
+
+/// Decodes a `LSGF` v1 binary frame back into a [`GraftedDraftTree`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn decode_lsgf_binary_tree(bytes: &[u8]) -> Result<GraftedDraftTree, String> {
+    if bytes.len() < LSGF_HEADER_BYTES {
+        return Err("LSGF frame shorter than 16-byte header".to_string());
+    }
+    if bytes[..4] != LSGF_MAGIC {
+        return Err("invalid LSGF magic".to_string());
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != 1 {
+        return Err(format!("unsupported LSGF version: {version}"));
+    }
+    let node_count = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    if node_count > MAX_DRAFT_TREE_NODES {
+        return Err(format!(
+            "LSGF node_count {node_count} exceeds MAX_DRAFT_TREE_NODES ({MAX_DRAFT_TREE_NODES})"
+        ));
+    }
+    let str_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let override_bypassed = (bytes[12] & 1) != 0;
+
+    let nodes_end = LSGF_HEADER_BYTES
+        .checked_add(
+            node_count
+                .checked_mul(LSGF_NODE_BYTES)
+                .ok_or_else(|| "LSGF node section overflow".to_string())?,
+        )
+        .ok_or_else(|| "LSGF section offset overflow".to_string())?;
+    let expected_total = nodes_end
+        .checked_add(str_len)
+        .ok_or_else(|| "LSGF string table overflow".to_string())?;
+    if bytes.len() != expected_total {
+        return Err(format!(
+            "invalid LSGF total length: expected {expected_total}, got {}",
+            bytes.len()
+        ));
+    }
+
+    let str_table = &bytes[nodes_end..expected_total];
+    let mut nodes = Vec::with_capacity(node_count);
+    let mut causal_mask_lo = Vec::with_capacity(node_count);
+    let mut causal_mask_hi = Vec::with_capacity(node_count);
+    let mut suffix_nodes = 0usize;
+    let mut mtp_seed_nodes = 0usize;
+    let mut healed_graft_nodes = 0usize;
+
+    for i in 0..node_count {
+        let off = LSGF_HEADER_BYTES + i * LSGF_NODE_BYTES;
+        let rec = &bytes[off..off + LSGF_NODE_BYTES];
+        let node_idx = u16::from_le_bytes([rec[0], rec[1]]);
+        let parent_idx = i16::from_le_bytes([rec[2], rec[3]]);
+        let origin = DraftNodeOrigin::from_u8(rec[6])?;
+        match origin {
+            DraftNodeOrigin::SuffixCorpus => suffix_nodes += 1,
+            DraftNodeOrigin::NeuralMtp => mtp_seed_nodes += 1,
+            DraftNodeOrigin::HealedLookahead => healed_graft_nodes += 1,
+        }
+        let token_id = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let score_q16 = u32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]);
+        let mask_lo = u64::from_le_bytes([
+            rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23],
+        ]);
+        let mask_hi = u64::from_le_bytes([
+            rec[24], rec[25], rec[26], rec[27], rec[28], rec[29], rec[30], rec[31],
+        ]);
+        let piece_offset = u16::from_le_bytes([rec[32], rec[33]]) as usize;
+        let piece_len = u16::from_le_bytes([rec[34], rec[35]]) as usize;
+        let piece_end = piece_offset
+            .checked_add(piece_len)
+            .ok_or_else(|| "LSGF piece offset overflow".to_string())?;
+        if piece_end > str_table.len() {
+            return Err("LSGF piece slice out of bounds".to_string());
+        }
+        let piece = std::str::from_utf8(&str_table[piece_offset..piece_end])
+            .map_err(|_| "LSGF piece is not valid UTF-8".to_string())?
+            .to_string();
+
+        nodes.push(DraftTreeNode {
+            node_idx,
+            parent_idx,
+            token_id,
+            piece,
+            origin,
+            score_q16,
+        });
+        causal_mask_lo.push(mask_lo);
+        causal_mask_hi.push(mask_hi);
+    }
+
+    Ok(GraftedDraftTree {
+        nodes,
+        causal_mask_lo,
+        causal_mask_hi,
+        override_bypassed,
+        suffix_nodes,
+        mtp_seed_nodes,
+        healed_graft_nodes,
+    })
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if crate::crypto::url_decode(k) == key {
+            return Some(crate::crypto::url_decode(v));
+        }
+    }
+    None
+}
+
+fn check_mtp_binary_http_auth<W: std::io::Write>(
+    stream: &mut crate::http::HttpConn<'_, W>,
+    peer_addr: Option<std::net::SocketAddr>,
+    req: &crate::http::HttpRequest,
+    base_url: &str,
+    state: &crate::oauth::AppState,
+) -> std::io::Result<bool> {
+    if let Err((status, reason, msg)) =
+        crate::oauth::check_mcp_auth(peer_addr, &req.headers, base_url, state)
+    {
+        crate::logging::security_log(&format!(
+            "rejected {status} method={} path={} reason={msg:?}",
+            req.method,
+            crate::logging::truncate_log_val(&req.path, 80)
+        ));
+        let body = format!(r#"{{"error":{}}}"#, crate::json::json_escape(msg));
+        let safe_base_url = crate::oauth::sanitize_www_auth_base_url(base_url);
+        let www_auth = format!(
+            r#"Bearer resource_metadata="{safe_base_url}/.well-known/oauth-protected-resource/mcp", scope="{}""#,
+            crate::config::DEFAULT_SCOPE
+        );
+        let extra = if status == 401 {
+            vec![("WWW-Authenticate", www_auth.as_str())]
+        } else {
+            vec![]
+        };
+        crate::http::write_http_response(
+            stream,
+            status,
+            reason,
+            "application/json",
+            &extra,
+            body.as_bytes(),
+        )?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn resolve_http_vocab_bridge(
+    config: &crate::config::Config,
+    bvocab_rel: Option<&str>,
+    mtp_idx: &crate::mtp::MtpSuffixIndex,
+) -> Result<VocabBridge, String> {
+    const MAX_BVOCAB_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    if let Some(raw_rel) = bvocab_rel.map(str::trim).filter(|s| !s.is_empty()) {
+        let abs = crate::tools::resolve_config_real_path(config, raw_rel, true)?;
+        let meta = std::fs::metadata(&abs)
+            .map_err(|e| format!("failed to stat bvocab '{raw_rel}': {e}"))?;
+        if !meta.is_file() || meta.len() > MAX_BVOCAB_FILE_BYTES {
+            return Err(format!(
+                "bvocab '{raw_rel}' must be a regular file <= 16 MiB"
+            ));
+        }
+        let bytes =
+            std::fs::read(&abs).map_err(|e| format!("failed to read bvocab '{raw_rel}': {e}"))?;
+        let table = BvocabTable::from_bytes(&bytes)?;
+        Ok(VocabBridge::from_bvocab(table))
+    } else {
+        Ok(VocabBridge::from_dynamic_map(
+            mtp_idx.tokenizer().piece_id_map(),
+        ))
+    }
+}
+
+fn collect_workspace_mtp_files(
+    config: &crate::config::Config,
+) -> Vec<(String, std::path::PathBuf)> {
+    const MAX_MTP_HTTP_FILES: usize = 4_000;
+    let mut out = Vec::new();
+    for mount in config.effective_mounts() {
+        if out.len() >= MAX_MTP_HTTP_FILES {
+            break;
+        }
+        let rem = MAX_MTP_HTTP_FILES - out.len();
+        let mut sub = Vec::new();
+        crate::tools::collect_workspace_files(&mount.path, &mount.path, false, &mut sub, rem);
+        let multi = config.is_virtual_multi_root();
+        for (rel, abs) in sub {
+            let display = if multi {
+                format!("{}/{rel}", mount.name)
+            } else {
+                rel
+            };
+            out.push((display, abs));
+        }
+    }
+    out
+}
+
+/// Authenticated HTTP handler for `GET /mtp/bitmask.bin`.
+///
+/// Serves either a `25,024`-byte `LSMK` v1 binary frame (default) or raw
+/// `25,000` little-endian bitmask bytes (`?raw=1`), computed live from the
+/// workspace `ValidityOracle` quarantine state.
+pub(crate) fn handle_mtp_bitmask_bin<W: std::io::Write>(
+    stream: &mut crate::http::HttpConn<'_, W>,
+    peer_addr: Option<std::net::SocketAddr>,
+    req: &crate::http::HttpRequest,
+    base_url: &str,
+    state: &crate::oauth::AppState,
+) -> std::io::Result<()> {
+    if !check_mtp_binary_http_auth(stream, peer_addr, req, base_url, state)? {
+        return Ok(());
+    }
+    let raw_only = parse_query_param(&req.query, "raw")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let vocab_override = match parse_query_param(&req.query, "vocab_size") {
+        None => None,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=MAX_BITMASK_VOCAB).contains(&n) => Some(n),
+            _ => {
+                return crate::http::write_http_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[("Cache-Control", "no-store")],
+                    br#"{"error":"vocab_size must be an integer in 1..=200000"}"#,
+                );
+            }
+        },
+    };
+    let bvocab = parse_query_param(&req.query, "bvocab");
+    let instruction = parse_query_param(&req.query, "instruction");
+
+    let files = collect_workspace_mtp_files(&state.config);
+    let mtp_idx = crate::mtp::load_or_build_mtp_index(
+        &state.config.root,
+        state.config.state_dir.as_deref(),
+        &files,
+    );
+    let bridge = match resolve_http_vocab_bridge(&state.config, bvocab.as_deref(), &mtp_idx) {
+        Ok(b) => b,
+        Err(msg) => {
+            let body = format!(r#"{{"error":{}}}"#, crate::json::json_escape(&msg));
+            return crate::http::write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                body.as_bytes(),
+            );
+        }
+    };
+
+    let override_bypass = instruction
+        .as_deref()
+        .is_some_and(crate::mtp::has_override_intent);
+    let active_ids =
+        mtp_idx.active_identifiers(&state.config.root, state.config.state_dir.as_deref());
+    let forbidden = if override_bypass {
+        Vec::new()
+    } else {
+        crate::mtp::active_forbidden_identifiers(
+            &state.config.root,
+            state.config.state_dir.as_deref(),
+            &active_ids,
+        )
+    };
+    let mut tids = std::collections::BTreeSet::new();
+    for ident in &forbidden {
+        for id in bridge.map_piece_to_decoder_ids(ident) {
+            tids.insert(id);
+        }
+    }
+    let tids_vec: Vec<u32> = tids.into_iter().collect();
+    let vocab_sz = vocab_override
+        .unwrap_or_else(|| bridge.vocab_len().max(1))
+        .min(MAX_BITMASK_VOCAB);
+    let mask = compile_quarantine_bitmask(vocab_sz, override_bypass, &tids_vec);
+    let epoch =
+        crate::mtp::current_oracle_epoch(&state.config.root, state.config.state_dir.as_deref());
+    let payload = encode_lsmk_framed_bitmask(&mask, epoch, raw_only);
+
+    crate::http::write_http_response(
+        stream,
+        200,
+        "OK",
+        "application/octet-stream",
+        &[("Cache-Control", "no-store")],
+        &payload,
+    )
+}
+
+/// Authenticated HTTP handler for `POST /mtp/graft.bin`.
+///
+/// Accepts `{ "prefix": "...", "mtp_branches": ["..."], "bvocab_path": "...", "instruction": "...", "max_tokens": 48 }`
+/// and returns the zero-JSON `LSGF` v1 binary grafted draft tree (`application/octet-stream`).
+pub(crate) fn handle_mtp_graft_bin<W: std::io::Write>(
+    stream: &mut crate::http::HttpConn<'_, W>,
+    peer_addr: Option<std::net::SocketAddr>,
+    req: &crate::http::HttpRequest,
+    base_url: &str,
+    state: &crate::oauth::AppState,
+) -> std::io::Result<()> {
+    if !check_mtp_binary_http_auth(stream, peer_addr, req, base_url, state)? {
+        return Ok(());
+    }
+    let Ok(body_str) = std::str::from_utf8(&req.body) else {
+        return crate::http::write_http_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[("Cache-Control", "no-store")],
+            br#"{"error":"request body must be valid UTF-8 JSON"}"#,
+        );
+    };
+    let parsed = match JsonValue::parse(body_str) {
+        Ok(v @ JsonValue::Object(_)) => v,
+        Ok(_) => {
+            return crate::http::write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                br#"{"error":"request body must be a JSON object"}"#,
+            );
+        }
+        Err(e) => {
+            let body = format!(r#"{{"error":{}}}"#, crate::json::json_escape(&e));
+            return crate::http::write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                body.as_bytes(),
+            );
+        }
+    };
+
+    let prefix = parsed
+        .get("prefix")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let bvocab_path = parsed.get("bvocab_path").and_then(JsonValue::as_str);
+    let instruction = parsed.get("instruction").and_then(JsonValue::as_str);
+    let max_tokens = parsed
+        .get("max_tokens")
+        .and_then(JsonValue::as_u64)
+        .map(|n| (n as usize).clamp(1, 256))
+        .unwrap_or(48);
+
+    let raw_branches: Vec<String> = match parsed.get("mtp_branches") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Array(arr)) => {
+            if arr.len() > MAX_MTP_BRANCHES {
+                return crate::http::write_http_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[("Cache-Control", "no-store")],
+                    br#"{"error":"mtp_branches exceeds maximum of 8 entries"}"#,
+                );
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return crate::http::write_http_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        br#"{"error":"mtp_branches items must be strings"}"#,
+                    );
+                };
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => {
+            return crate::http::write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                br#"{"error":"mtp_branches must be an array of strings"}"#,
+            );
+        }
+    };
+
+    let files = collect_workspace_mtp_files(&state.config);
+    let mtp_idx = crate::mtp::load_or_build_mtp_index(
+        &state.config.root,
+        state.config.state_dir.as_deref(),
+        &files,
+    );
+    let bridge = match resolve_http_vocab_bridge(&state.config, bvocab_path, &mtp_idx) {
+        Ok(b) => b,
+        Err(msg) => {
+            let body = format!(r#"{{"error":{}}}"#, crate::json::json_escape(&msg));
+            return crate::http::write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                body.as_bytes(),
+            );
+        }
+    };
+
+    let mut parsed_branches = Vec::with_capacity(raw_branches.len());
+    for raw_b in &raw_branches {
+        let mut b = match parse_mtp_branch_spec(raw_b) {
+            Ok(b) => b,
+            Err(msg) => {
+                let body = format!(r#"{{"error":{}}}"#, crate::json::json_escape(&msg));
+                return crate::http::write_http_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    &[("Cache-Control", "no-store")],
+                    body.as_bytes(),
+                );
+            }
+        };
+        b.token_ids = b
+            .pieces
+            .iter()
+            .map(|p| {
+                bridge
+                    .map_piece_to_decoder_ids(p)
+                    .into_iter()
+                    .next()
+                    .unwrap_or(0)
+            })
+            .collect();
+        parsed_branches.push(b);
+    }
+
+    let override_bypass = instruction.is_some_and(crate::mtp::has_override_intent);
+
+    let to_chains = |cands: Vec<crate::mtp::MtpContinuationCandidate>| {
+        cands
+            .into_iter()
+            .map(|c| {
+                let pieces =
+                    crate::mtp::tokenize_pieces(&c.continuation, crate::symbols::SourceLang::Rust);
+                let tids = pieces
+                    .iter()
+                    .map(|p| {
+                        bridge
+                            .map_piece_to_decoder_ids(p)
+                            .into_iter()
+                            .next()
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                CorpusChainInput {
+                    pieces,
+                    token_ids: tids,
+                    score_q16: c.confidence_lcb_q16,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let direct_cands = if override_bypass || prefix.is_empty() {
+        Vec::new()
+    } else {
+        crate::mtp::propose_continuations(
+            &mtp_idx,
+            &state.config.root,
+            state.config.state_dir.as_deref(),
+            prefix,
+            None,
+            max_tokens,
+            4,
+        )
+    };
+    let direct_chains = to_chains(direct_cands);
+
+    let tree = synthesize_grafted_tree(
+        prefix,
+        override_bypass,
+        &direct_chains,
+        &parsed_branches,
+        DEFAULT_MIN_GRAFT_CONF_Q16,
+        |ext_prefix| {
+            let cands = crate::mtp::propose_continuations(
+                &mtp_idx,
+                &state.config.root,
+                state.config.state_dir.as_deref(),
+                ext_prefix,
+                None,
+                max_tokens,
+                3,
+            );
+            to_chains(cands)
+        },
+    );
+
+    let payload = encode_lsgf_binary_tree(&tree);
+    crate::http::write_http_response(
+        stream,
+        200,
+        "OK",
+        "application/octet-stream",
+        &[("Cache-Control", "no-store")],
+        &payload,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,5 +1865,182 @@ mod tests {
         let json = format_bitmask_json(&compiled, &["forbidden_sym".to_string()]).to_json_string();
         assert!(json.contains("\"byte_len\":25000"));
         assert!(json.contains("\"banned_count\":3"));
+    }
+
+    #[test]
+    fn lsmk_and_lsgf_binary_codecs_roundtrip_exact() {
+        let mut mask = VocabBitmask200k::allow_all(128_000);
+        mask.ban_token(0);
+        mask.ban_token(42);
+        mask.ban_token(127_999);
+
+        let raw = encode_lsmk_framed_bitmask(&mask, 11, true);
+        assert_eq!(raw.len(), 25_000);
+
+        let framed = encode_lsmk_framed_bitmask(&mask, 77, false);
+        assert_eq!(framed.len(), 25_024);
+        assert_eq!(&framed[..4], b"LSMK");
+
+        let (decoded_mask, epoch, vsz, banned) = decode_lsmk_framed_bitmask(&framed).unwrap();
+        assert_eq!(epoch, 77);
+        assert_eq!(vsz, 128_000);
+        assert_eq!(banned, 3);
+        assert_eq!(decoded_mask.vocab_size(), 128_000);
+        assert_eq!(decoded_mask.banned_count(), 3);
+        assert!(!decoded_mask.is_allowed(0));
+        assert!(!decoded_mask.is_allowed(42));
+        assert!(decoded_mask.is_allowed(43));
+        assert!(!decoded_mask.is_allowed(127_999));
+
+        let branch = parse_mtp_branch_spec("run,(:0.85").unwrap();
+        let tree = synthesize_grafted_tree(
+            "pub fn ",
+            false,
+            &[],
+            &[branch],
+            DEFAULT_MIN_GRAFT_CONF_Q16,
+            |_| {
+                vec![CorpusChainInput {
+                    pieces: vec!["id".to_string(), ")".to_string()],
+                    token_ids: vec![101, 102],
+                    score_q16: 52_000,
+                }]
+            },
+        );
+        let lsgf = encode_lsgf_binary_tree(&tree);
+        assert_eq!(&lsgf[..4], b"LSGF");
+        let restored = decode_lsgf_binary_tree(&lsgf).unwrap();
+        assert_eq!(restored.nodes.len(), tree.nodes.len());
+        assert_eq!(restored.causal_mask_lo, tree.causal_mask_lo);
+        assert_eq!(restored.causal_mask_hi, tree.causal_mask_hi);
+        assert_eq!(restored.override_bypassed, tree.override_bypassed);
+        assert_eq!(restored.healed_graft_nodes, tree.healed_graft_nodes);
+        for (a, b) in restored.nodes.iter().zip(tree.nodes.iter()) {
+            assert_eq!(a.node_idx, b.node_idx);
+            assert_eq!(a.parent_idx, b.parent_idx);
+            assert_eq!(a.token_id, b.token_id);
+            assert_eq!(a.piece, b.piece);
+            assert_eq!(a.origin, b.origin);
+            assert_eq!(a.score_q16, b.score_q16);
+        }
+    }
+
+    #[test]
+    fn mtp_binary_http_endpoints_enforce_auth_and_serve_lsmk_and_lsgf_e2e() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Mutex};
+
+        let dir = crate::config::create_private_temp_dir(&std::env::temp_dir(), "mtp_bin_http")
+            .expect("temp dir");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            dir.join("lib.rs"),
+            "pub fn process_order(id: u64) -> bool { id > 0 }\n",
+        )
+        .unwrap();
+        crate::mtp::record_quarantined_span(
+            &dir,
+            Some(&state_dir),
+            "stale.rs",
+            Some("legacy_fn"),
+            &["legacy_bad_token".to_string()],
+        );
+
+        let mut cfg = crate::config::build_local_cli_config(Some(&dir), false).unwrap();
+        cfg.state_dir = Some(state_dir);
+        cfg.secret = "mtp-bin-secret".to_string();
+        cfg.allow_static_bearer = true;
+
+        let (tasks, _, _) = crate::tasks::TaskManager::new(None, false).unwrap();
+        let state = Arc::new(crate::oauth::AppState {
+            config: cfg,
+            oauth: Mutex::new(crate::oauth::OAuthStore::default()),
+            oauth_state_path: None,
+            rate_limiter: Mutex::new(crate::oauth::AuthRateLimiter::default()),
+            active_conns: AtomicUsize::new(0),
+            tasks,
+            mcp_hub: Arc::new(crate::mcp::McpSessionHub::default()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = crate::handle_connection(stream, &st_srv);
+            }
+        });
+
+        let send_raw = |raw_req: &[u8]| -> (String, Vec<u8>) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(raw_req).unwrap();
+            s.flush().unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            let sep = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP header separator")
+                + 4;
+            (
+                String::from_utf8_lossy(&buf[..sep]).into_owned(),
+                buf[sep..].to_vec(),
+            )
+        };
+
+        // 1. Unauthenticated GET /mtp/bitmask.bin -> 401 Unauthorized
+        let (h_unauth, _) = send_raw(
+            b"GET /mtp/bitmask.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(h_unauth.contains("401 Unauthorized"), "{h_unauth}");
+
+        // 2. Authenticated GET /mtp/bitmask.bin (framed LSMK = 25,024 bytes)
+        let (h_framed, b_framed) = send_raw(
+            b"GET /mtp/bitmask.bin?vocab_size=64000 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mtp-bin-secret\r\nConnection: close\r\n\r\n",
+        );
+        assert!(h_framed.contains("200 OK"), "{h_framed}");
+        assert!(
+            h_framed
+                .to_ascii_lowercase()
+                .contains("content-type: application/octet-stream"),
+            "{h_framed}"
+        );
+        assert_eq!(b_framed.len(), 25_024);
+        let (decoded_mask, _epoch, vsz, _banned) = decode_lsmk_framed_bitmask(&b_framed).unwrap();
+        assert_eq!(vsz, 64_000);
+        assert_eq!(decoded_mask.vocab_size(), 64_000);
+
+        // 3. Authenticated GET /mtp/bitmask.bin?raw=1 (raw = 25,000 bytes)
+        let (h_raw, b_raw) = send_raw(
+            b"GET /mtp/bitmask.bin?raw=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mtp-bin-secret\r\nConnection: close\r\n\r\n",
+        );
+        assert!(h_raw.contains("200 OK"), "{h_raw}");
+        assert_eq!(b_raw.len(), 25_000);
+
+        // 4. Authenticated POST /mtp/graft.bin -> LSGF binary grafted tree
+        let body = br#"{"prefix":"pub fn ","mtp_branches":["process_order,(:0.90"]}"#;
+        let req_post = format!(
+            "POST /mtp/graft.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer mtp-bin-secret\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut full_post = req_post.into_bytes();
+        full_post.extend_from_slice(body);
+        let (h_graft, b_graft) = send_raw(&full_post);
+        assert!(h_graft.contains("200 OK"), "{h_graft}");
+        let tree = decode_lsgf_binary_tree(&b_graft).unwrap();
+        assert!(!tree.nodes.is_empty());
+        assert!(
+            tree.nodes.iter().any(|n| n.piece.contains("process_")),
+            "expected corpus/MTP grafted pieces in {:?}",
+            tree.nodes
+        );
+        assert!(tree.suffix_nodes + tree.healed_graft_nodes >= 1);
+
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
