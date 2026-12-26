@@ -523,14 +523,26 @@ fn check_cancelled(ctx: &ExecContext<'_>) -> Result<(), ToolError> {
     Ok(())
 }
 
+fn for_git_cli(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(drive) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(drive);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn git_cmd(cwd: &Path, args: &[&str], index_file: Option<&Path>) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(cwd)
+    cmd.current_dir(for_git_cli(cwd))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(args);
     if let Some(idx) = index_file {
-        cmd.env("GIT_INDEX_FILE", idx);
+        cmd.env("GIT_INDEX_FILE", for_git_cli(idx));
     }
     cmd
 }
@@ -858,14 +870,20 @@ fn run_cleanroom_verify(
         Some(&idx_file),
     )?;
 
-    let mut prefix = cleanroom_guard.path().to_string_lossy().into_owned();
-    if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
-        prefix.push(std::path::MAIN_SEPARATOR);
-    }
-    let prefix_arg = format!("--prefix={prefix}");
+    let work_tree_arg = format!(
+        "--work-tree={}",
+        for_git_cli(cleanroom_guard.path()).display()
+    );
     git_stdout(
         &repo.repo_root,
-        &["checkout-index", "-a", "-f", &prefix_arg],
+        &[
+            "-c",
+            "core.autocrlf=false",
+            &work_tree_arg,
+            "checkout-index",
+            "-a",
+            "-f",
+        ],
         Some(&idx_file),
     )?;
 
@@ -888,10 +906,20 @@ fn run_cleanroom_verify(
     }
 
     if let Some(cmd_str) = verify_command {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(cmd_str)
-            .current_dir(cleanroom_guard.path())
+        #[cfg(windows)]
+        let mut vcmd = {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(cmd_str);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut vcmd = {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(cmd_str);
+            c
+        };
+        let output = vcmd
+            .current_dir(for_git_cli(cleanroom_guard.path()))
             .env("GIT_OPTIONAL_LOCKS", "0")
             .output()
             .map_err(|e| format!("failed to execute verify_command: {e}"))?;
@@ -2376,7 +2404,7 @@ mod tests {
             JsonValue::object(vec![
                 ("action", JsonValue::str("integrate")),
                 ("wave_id", JsonValue::str("wv")),
-                ("verify_command", JsonValue::str("test -f does_not_exist")),
+                ("verify_command", JsonValue::str("exit 1")),
                 ("promote_head", JsonValue::Bool(true)),
             ]),
             &config,
