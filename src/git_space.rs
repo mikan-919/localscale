@@ -3,12 +3,17 @@
 //! Stage A (`v0.7.2`) stores wave state as Git blob objects referenced by
 //! `refs/localscale/space/waves/<wave_id>` without creating untracked files or
 //! touching `.git/index.lock` (`GIT_OPTIONAL_LOCKS=0`).
+//!
+//! Stage B (`v0.7.3`) adds deferred oracle slots (`register_oracle`,
+//! `bind_oracle`, `abort_oracle`, `list_oracles`) with monotonic fencing tokens
+//! and a fail-closed integration gate.
 
 #![forbid(unsafe_code)]
 
 use crate::config::{
     Config, MAX_CMD_OUTPUT_BYTES, build_local_cli_config, create_private_temp_dir, now_unix,
 };
+use crate::crypto::constant_time_eq;
 use crate::json::JsonValue;
 use crate::mcp::{ExecContext, ToolError};
 use crate::tools::resolve_config_real_path;
@@ -118,6 +123,171 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Lifecycle state of a deferred oracle slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OracleStatus {
+    Pending,
+    Bound,
+    Aborted,
+}
+
+impl OracleStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Bound => "bound",
+            Self::Aborted => "aborted",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "pending" | "Pending" => Ok(Self::Pending),
+            "bound" | "Bound" => Ok(Self::Bound),
+            "aborted" | "Aborted" => Ok(Self::Aborted),
+            other => Err(format!("invalid oracle status '{other}'")),
+        }
+    }
+}
+
+/// Deferred oracle placeholder persisted in wave state JSON.
+#[derive(Clone, Debug)]
+struct OracleSlot {
+    slot_id: String,
+    placeholder: String,
+    scoped_paths: Vec<String>,
+    status: OracleStatus,
+    resolved_value: Option<String>,
+    fencing_token: String,
+    updated_at: u64,
+}
+
+impl OracleSlot {
+    fn matches_path(&self, rel_path: &str) -> bool {
+        if self.scoped_paths.is_empty() {
+            return true;
+        }
+        self.scoped_paths
+            .iter()
+            .any(|filter| rel_path == filter || rel_path.starts_with(filter))
+    }
+
+    fn to_json(&self) -> JsonValue {
+        JsonValue::object(vec![
+            ("slot_id", JsonValue::String(self.slot_id.clone())),
+            ("placeholder", JsonValue::String(self.placeholder.clone())),
+            (
+                "scoped_paths",
+                JsonValue::Array(
+                    self.scoped_paths
+                        .iter()
+                        .map(|p| JsonValue::String(p.clone()))
+                        .collect(),
+                ),
+            ),
+            ("status", JsonValue::str(self.status.as_str())),
+            (
+                "resolved_value",
+                match &self.resolved_value {
+                    Some(v) => JsonValue::String(v.clone()),
+                    None => JsonValue::Null,
+                },
+            ),
+            (
+                "fencing_token",
+                JsonValue::String(self.fencing_token.clone()),
+            ),
+            ("updated_at", JsonValue::int(self.updated_at as i64)),
+        ])
+    }
+
+    fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let slot_id = value
+            .get("slot_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "oracle slot missing 'slot_id'".to_string())?
+            .to_string();
+        validate_id(&slot_id, "slot_id")?;
+
+        let placeholder = value
+            .get("placeholder")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{{{{ORACLE:{slot_id}}}}}"));
+
+        let scoped_paths = match value.get("scoped_paths") {
+            Some(JsonValue::Array(arr)) => arr
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(ToOwned::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let status_str = value
+            .get("status")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("pending");
+        let status = OracleStatus::parse(status_str)?;
+
+        let resolved_value = match value.get("resolved_value") {
+            Some(JsonValue::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+
+        let fencing_token = value
+            .get("fencing_token")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string();
+
+        let updated_at = value
+            .get("updated_at")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+
+        Ok(Self {
+            slot_id,
+            placeholder,
+            scoped_paths,
+            status,
+            resolved_value,
+            fencing_token,
+            updated_at,
+        })
+    }
+}
+
+fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> (Vec<u8>, usize) {
+    if needle.is_empty() {
+        return (haystack.to_vec(), 0);
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+            count += 1;
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    if i < haystack.len() {
+        out.extend_from_slice(&haystack[i..]);
+    }
+    (out, count)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Persisted wave state stored as a Git blob under `refs/localscale/space/waves/<wave_id>`.
 #[derive(Clone, Debug)]
 struct WaveState {
@@ -127,6 +297,10 @@ struct WaveState {
     /// Map of `agent_id -> (repo_rel_path -> Option<blob_oid>)`.
     /// `None` represents a staged deletion.
     agents: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// Deferred oracle slots scoped to this wave.
+    oracles: BTreeMap<String, OracleSlot>,
+    /// Monotonic counter for oracle fencing tokens.
+    next_oracle_seq: u64,
 }
 
 impl WaveState {
@@ -136,6 +310,8 @@ impl WaveState {
             base_oid,
             created_at: now_unix(),
             agents: BTreeMap::new(),
+            oracles: BTreeMap::new(),
+            next_oracle_seq: 0,
         }
     }
 
@@ -153,11 +329,21 @@ impl WaveState {
             agents_entries.push((agent_id.as_str(), JsonValue::object(file_entries)));
         }
 
+        let mut oracle_entries = Vec::with_capacity(self.oracles.len());
+        for (slot_id, slot) in &self.oracles {
+            oracle_entries.push((slot_id.as_str(), slot.to_json()));
+        }
+
         JsonValue::object(vec![
             ("wave_id", JsonValue::String(self.wave_id.clone())),
             ("base_oid", JsonValue::String(self.base_oid.clone())),
             ("created_at", JsonValue::int(self.created_at as i64)),
             ("agents", JsonValue::object(agents_entries)),
+            ("oracles", JsonValue::object(oracle_entries)),
+            (
+                "next_oracle_seq",
+                JsonValue::int(self.next_oracle_seq as i64),
+            ),
         ])
     }
 
@@ -207,11 +393,26 @@ impl WaveState {
             }
         }
 
+        let mut oracles = BTreeMap::new();
+        if let Some(oracles_obj) = value.get("oracles").and_then(JsonValue::as_object) {
+            for (slot_id, slot_val) in oracles_obj {
+                let slot = OracleSlot::from_json(slot_val)?;
+                oracles.insert(slot_id.clone(), slot);
+            }
+        }
+
+        let next_oracle_seq = value
+            .get("next_oracle_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(oracles.len() as u64);
+
         Ok(Self {
             wave_id,
             base_oid,
             created_at,
             agents,
+            oracles,
+            next_oracle_seq,
         })
     }
 
@@ -223,6 +424,21 @@ impl WaveState {
             }
         }
         set
+    }
+
+    fn apply_bound_oracles_to_bytes(&self, rel_path: &str, input: &[u8]) -> Vec<u8> {
+        let mut data = input.to_vec();
+        for slot in self.oracles.values() {
+            if slot.status == OracleStatus::Bound
+                && slot.matches_path(rel_path)
+                && let Some(ref resolved) = slot.resolved_value
+            {
+                let (updated, _) =
+                    replace_all_bytes(&data, slot.placeholder.as_bytes(), resolved.as_bytes());
+                data = updated;
+            }
+        }
+        data
     }
 }
 
@@ -769,6 +985,63 @@ fn current_head_branch_ref(repo_root: &Path) -> Result<String, String> {
     Ok(branch_ref)
 }
 
+/// Fail-closed oracle gate executed before building trees during `integrate`.
+fn enforce_oracle_gate(repo_root: &Path, state: &WaveState) -> Result<(), String> {
+    let pending_ids: Vec<&str> = state
+        .oracles
+        .values()
+        .filter(|s| s.status == OracleStatus::Pending)
+        .map(|s| s.slot_id.as_str())
+        .collect();
+    if !pending_ids.is_empty() {
+        return Err(format!(
+            "cannot integrate wave '{}': pending oracle slots remain unresolved: {}",
+            state.wave_id,
+            pending_ids.join(", ")
+        ));
+    }
+
+    let guarded: Vec<&OracleSlot> = state
+        .oracles
+        .values()
+        .filter(|s| matches!(s.status, OracleStatus::Pending | OracleStatus::Aborted))
+        .collect();
+    if guarded.is_empty() {
+        return Ok(());
+    }
+
+    for (agent_id, files) in &state.agents {
+        for (rel_path, blob_opt) in files {
+            let Some(blob_oid) = blob_opt else {
+                continue;
+            };
+            let applicable: Vec<&&OracleSlot> = guarded
+                .iter()
+                .filter(|s| s.matches_path(rel_path))
+                .collect();
+            if applicable.is_empty() {
+                continue;
+            }
+            let bytes = git_cat_file_blob(repo_root, blob_oid)?;
+            for slot in applicable {
+                if contains_bytes(&bytes, slot.placeholder.as_bytes()) {
+                    return Err(format!(
+                        "cannot integrate wave '{}': unreplaced {} oracle placeholder '{}' for slot '{}' found in agent '{}' path '{}'",
+                        state.wave_id,
+                        slot.status.as_str(),
+                        slot.placeholder,
+                        slot.slot_id,
+                        agent_id,
+                        rel_path
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn handle_status(repo: &RepoContext, wave_id: Option<&str>) -> Result<String, String> {
     if let Some(id) = wave_id {
         validate_id(id, "wave_id")?;
@@ -804,18 +1077,291 @@ fn handle_list(repo: &RepoContext) -> Result<String, String> {
                 .keys()
                 .map(|a| JsonValue::String(a.clone()))
                 .collect();
+            let pending_oracles = state
+                .oracles
+                .values()
+                .filter(|s| s.status == OracleStatus::Pending)
+                .count();
             waves.push(JsonValue::object(vec![
                 ("wave_id", JsonValue::String(state.wave_id)),
                 ("base_oid", JsonValue::String(state.base_oid)),
                 ("created_at", JsonValue::int(state.created_at as i64)),
                 ("agents", JsonValue::Array(agent_names)),
                 ("files_changed", JsonValue::Array(changed)),
+                ("oracle_count", JsonValue::int(state.oracles.len() as i64)),
+                ("pending_oracles", JsonValue::int(pending_oracles as i64)),
             ]));
         }
     }
     Ok(JsonValue::object(vec![
         ("status", JsonValue::str("ok")),
         ("waves", JsonValue::Array(waves)),
+    ])
+    .to_json_string())
+}
+
+fn handle_register_oracle(
+    args: &JsonValue,
+    config: &Config,
+    repo: &RepoContext,
+) -> Result<String, String> {
+    if let Err(e) = config.check_writable(&repo.repo_root) {
+        return Err(format!("git_space register_oracle rejected: {e}"));
+    }
+
+    let wave_id = args
+        .get("wave_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(DEFAULT_WAVE_ID);
+    validate_id(wave_id, "wave_id")?;
+
+    let slot_id = args
+        .get("slot_id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "register_oracle requires 'slot_id'".to_string())?;
+    validate_id(slot_id, "slot_id")?;
+
+    let base_ref = args
+        .get("base_ref")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(DEFAULT_BASE_REF);
+
+    let placeholder = args
+        .get("placeholder")
+        .and_then(JsonValue::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{{{{ORACLE:{slot_id}}}}}"));
+    if placeholder.is_empty() {
+        return Err("oracle placeholder must not be empty".to_string());
+    }
+
+    let scoped_paths: Vec<String> = match args.get("scoped_paths") {
+        Some(JsonValue::Array(arr)) => arr
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .map(ToOwned::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let _lock = SpaceLockGuard::acquire(&repo.git_common_dir)?;
+
+    let resolved_base_oid = resolve_base_oid(&repo.repo_root, base_ref)?;
+    let mut state = match load_wave_state(&repo.repo_root, wave_id)? {
+        Some(existing) => {
+            if existing.base_oid != resolved_base_oid {
+                return Err(format!(
+                    "base_ref drift detected for wave '{wave_id}': wave pinned to {}, requested '{base_ref}' resolves to {}",
+                    existing.base_oid, resolved_base_oid
+                ));
+            }
+            existing
+        }
+        None => WaveState::new(wave_id.to_string(), resolved_base_oid),
+    };
+
+    state.next_oracle_seq += 1;
+    let fencing_token = format!("oracle-{wave_id}-{}", state.next_oracle_seq);
+    let slot = OracleSlot {
+        slot_id: slot_id.to_string(),
+        placeholder,
+        scoped_paths,
+        status: OracleStatus::Pending,
+        resolved_value: None,
+        fencing_token: fencing_token.clone(),
+        updated_at: now_unix(),
+    };
+    let slot_json = slot.to_json();
+    state.oracles.insert(slot_id.to_string(), slot);
+
+    let state_blob_oid = save_wave_state(&repo.repo_root, &state)?;
+    Ok(JsonValue::object(vec![
+        ("status", JsonValue::str("registered")),
+        ("wave_id", JsonValue::str(wave_id)),
+        ("slot_id", JsonValue::str(slot_id)),
+        ("fencing_token", JsonValue::String(fencing_token)),
+        ("oracle", slot_json),
+        ("state_blob_oid", JsonValue::String(state_blob_oid)),
+    ])
+    .to_json_string())
+}
+
+fn handle_bind_oracle(
+    args: &JsonValue,
+    config: &Config,
+    repo: &RepoContext,
+) -> Result<String, String> {
+    if let Err(e) = config.check_writable(&repo.repo_root) {
+        return Err(format!("git_space bind_oracle rejected: {e}"));
+    }
+
+    let wave_id = args
+        .get("wave_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(DEFAULT_WAVE_ID);
+    validate_id(wave_id, "wave_id")?;
+
+    let slot_id = args
+        .get("slot_id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "bind_oracle requires 'slot_id'".to_string())?;
+    validate_id(slot_id, "slot_id")?;
+
+    let resolved_value = args
+        .get("value")
+        .or_else(|| args.get("resolved_value"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "bind_oracle requires string 'value'".to_string())?;
+
+    let expected_token = args.get("fencing_token").and_then(JsonValue::as_str);
+
+    let _lock = SpaceLockGuard::acquire(&repo.git_common_dir)?;
+
+    let mut state = load_wave_state(&repo.repo_root, wave_id)?
+        .ok_or_else(|| format!("wave '{wave_id}' does not exist"))?;
+
+    let (placeholder, scoped_paths) = {
+        let slot = state
+            .oracles
+            .get(slot_id)
+            .ok_or_else(|| format!("oracle slot '{slot_id}' not found in wave '{wave_id}'"))?;
+        if let Some(tok) = expected_token
+            && !constant_time_eq(slot.fencing_token.as_bytes(), tok.as_bytes())
+        {
+            return Err(format!(
+                "fencing_token mismatch for oracle slot '{slot_id}'"
+            ));
+        }
+        if slot.status == OracleStatus::Aborted {
+            return Err(format!(
+                "cannot bind oracle slot '{slot_id}': slot is already aborted"
+            ));
+        }
+        (slot.placeholder.clone(), slot.scoped_paths.clone())
+    };
+
+    let mut replacements_applied = 0usize;
+    let mut blobs_rewritten = 0usize;
+    let needle = placeholder.as_bytes();
+    let replacement = resolved_value.as_bytes();
+
+    for files in state.agents.values_mut() {
+        for (rel_path, blob_opt) in files.iter_mut() {
+            let matches = scoped_paths.is_empty()
+                || scoped_paths
+                    .iter()
+                    .any(|f| rel_path == f || rel_path.starts_with(f));
+            if !matches {
+                continue;
+            }
+            let Some(blob_oid) = blob_opt.as_ref() else {
+                continue;
+            };
+            let raw = git_cat_file_blob(&repo.repo_root, blob_oid)?;
+            let (updated, count) = replace_all_bytes(&raw, needle, replacement);
+            if count > 0 {
+                let new_oid = git_hash_object_blob(&repo.repo_root, &updated)?;
+                *blob_opt = Some(new_oid);
+                replacements_applied += count;
+                blobs_rewritten += 1;
+            }
+        }
+    }
+
+    let slot = state
+        .oracles
+        .get_mut(slot_id)
+        .ok_or_else(|| format!("oracle slot '{slot_id}' disappeared"))?;
+    slot.status = OracleStatus::Bound;
+    slot.resolved_value = Some(resolved_value.to_string());
+    slot.updated_at = now_unix();
+    let slot_json = slot.to_json();
+
+    let state_blob_oid = save_wave_state(&repo.repo_root, &state)?;
+    Ok(JsonValue::object(vec![
+        ("status", JsonValue::str("bound")),
+        ("wave_id", JsonValue::str(wave_id)),
+        ("slot_id", JsonValue::str(slot_id)),
+        (
+            "replacements_applied",
+            JsonValue::int(replacements_applied as i64),
+        ),
+        ("blobs_rewritten", JsonValue::int(blobs_rewritten as i64)),
+        ("oracle", slot_json),
+        ("state_blob_oid", JsonValue::String(state_blob_oid)),
+    ])
+    .to_json_string())
+}
+
+fn handle_abort_oracle(
+    args: &JsonValue,
+    config: &Config,
+    repo: &RepoContext,
+) -> Result<String, String> {
+    if let Err(e) = config.check_writable(&repo.repo_root) {
+        return Err(format!("git_space abort_oracle rejected: {e}"));
+    }
+
+    let wave_id = args
+        .get("wave_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(DEFAULT_WAVE_ID);
+    validate_id(wave_id, "wave_id")?;
+
+    let slot_id = args
+        .get("slot_id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "abort_oracle requires 'slot_id'".to_string())?;
+    validate_id(slot_id, "slot_id")?;
+
+    let expected_token = args.get("fencing_token").and_then(JsonValue::as_str);
+
+    let _lock = SpaceLockGuard::acquire(&repo.git_common_dir)?;
+
+    let mut state = load_wave_state(&repo.repo_root, wave_id)?
+        .ok_or_else(|| format!("wave '{wave_id}' does not exist"))?;
+
+    let slot = state
+        .oracles
+        .get_mut(slot_id)
+        .ok_or_else(|| format!("oracle slot '{slot_id}' not found in wave '{wave_id}'"))?;
+    if let Some(tok) = expected_token
+        && !constant_time_eq(slot.fencing_token.as_bytes(), tok.as_bytes())
+    {
+        return Err(format!(
+            "fencing_token mismatch for oracle slot '{slot_id}'"
+        ));
+    }
+    slot.status = OracleStatus::Aborted;
+    slot.resolved_value = None;
+    slot.updated_at = now_unix();
+    let slot_json = slot.to_json();
+
+    let state_blob_oid = save_wave_state(&repo.repo_root, &state)?;
+    Ok(JsonValue::object(vec![
+        ("status", JsonValue::str("aborted")),
+        ("wave_id", JsonValue::str(wave_id)),
+        ("slot_id", JsonValue::str(slot_id)),
+        ("oracle", slot_json),
+        ("state_blob_oid", JsonValue::String(state_blob_oid)),
+    ])
+    .to_json_string())
+}
+
+fn handle_list_oracles(args: &JsonValue, repo: &RepoContext) -> Result<String, String> {
+    let wave_id = args
+        .get("wave_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(DEFAULT_WAVE_ID);
+    validate_id(wave_id, "wave_id")?;
+
+    let state = load_wave_state(&repo.repo_root, wave_id)?
+        .ok_or_else(|| format!("wave '{wave_id}' does not exist"))?;
+    let slots: Vec<JsonValue> = state.oracles.values().map(OracleSlot::to_json).collect();
+    Ok(JsonValue::object(vec![
+        ("status", JsonValue::str("ok")),
+        ("wave_id", JsonValue::str(wave_id)),
+        ("oracles", JsonValue::Array(slots)),
     ])
     .to_json_string())
 }
@@ -896,7 +1442,8 @@ fn handle_stage(args: &JsonValue, config: &Config, repo: &RepoContext) -> Result
                 .ok_or_else(|| {
                     format!("file '{raw_path}' must provide 'content' when delete is false")
                 })?;
-            let oid = git_hash_object_blob(&repo.repo_root, content.as_bytes())?;
+            let prepared = state.apply_bound_oracles_to_bytes(&rel_path, content.as_bytes());
+            let oid = git_hash_object_blob(&repo.repo_root, &prepared)?;
             Some(oid)
         };
 
@@ -994,6 +1541,8 @@ fn handle_integrate(
     if state.agents.is_empty() {
         return Err(format!("wave '{wave_id}' has no staged agents"));
     }
+
+    enforce_oracle_gate(&repo.repo_root, &state)?;
 
     let mut agent_commits: Vec<(String, String)> = Vec::with_capacity(state.agents.len());
     for (agent_id, files) in &state.agents {
@@ -1192,7 +1741,7 @@ pub(crate) fn git_space_tool_def() -> JsonValue {
         (
             "description",
             JsonValue::str(
-                "Zero-worktree Git object staging for parallel multi-agent edits (status, stage, list, integrate, abort).",
+                "Zero-worktree Git object staging with deferred oracle slots for parallel multi-agent edits.",
             ),
         ),
         (
@@ -1216,6 +1765,10 @@ pub(crate) fn git_space_tool_def() -> JsonValue {
                                         JsonValue::str("list"),
                                         JsonValue::str("integrate"),
                                         JsonValue::str("abort"),
+                                        JsonValue::str("register_oracle"),
+                                        JsonValue::str("bind_oracle"),
+                                        JsonValue::str("abort_oracle"),
+                                        JsonValue::str("list_oracles"),
                                     ]),
                                 ),
                             ]),
@@ -1279,6 +1832,32 @@ pub(crate) fn git_space_tool_def() -> JsonValue {
                             "keep_wave",
                             JsonValue::object(vec![("type", JsonValue::str("boolean"))]),
                         ),
+                        (
+                            "slot_id",
+                            JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                        ),
+                        (
+                            "placeholder",
+                            JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                        ),
+                        (
+                            "scoped_paths",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "items",
+                                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "value",
+                            JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                        ),
+                        (
+                            "fencing_token",
+                            JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                        ),
                     ]),
                 ),
             ]),
@@ -1314,13 +1893,17 @@ pub(crate) fn tool_git_space_ctx(
         "stage" => handle_stage(args, config, &repo),
         "integrate" => handle_integrate(args, config, &repo),
         "abort" => handle_abort(args, &repo),
+        "register_oracle" => handle_register_oracle(args, config, &repo),
+        "bind_oracle" => handle_bind_oracle(args, config, &repo),
+        "abort_oracle" => handle_abort_oracle(args, config, &repo),
+        "list_oracles" => handle_list_oracles(args, &repo),
         other => Err(format!("unknown git_space action '{other}'")),
     };
 
     result.map_err(ToolError::Message)
 }
 
-/// CLI entry point for `localscale space <status|stage|list|integrate|abort> ...`.
+/// CLI entry point for `localscale space <subcommand> ...`.
 pub(crate) fn cmd_space_cli(args: &[String]) -> Result<i32, String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let mut cwd_str = ".".to_string();
@@ -1331,6 +1914,11 @@ pub(crate) fn cmd_space_cli(args: &[String]) -> Result<i32, String> {
     let mut verify_command: Option<String> = None;
     let mut target_ref: Option<String> = None;
     let mut lease_token: Option<String> = None;
+    let mut slot_id: Option<String> = None;
+    let mut placeholder: Option<String> = None;
+    let mut value: Option<String> = None;
+    let mut fencing_token: Option<String> = None;
+    let mut scoped_paths: Vec<String> = Vec::new();
     let mut fast_rmeta = false;
     let mut promote_head = false;
     let mut sync_worktree = false;
@@ -1412,6 +2000,46 @@ pub(crate) fn cmd_space_cli(args: &[String]) -> Result<i32, String> {
                         .ok_or_else(|| "--files-json requires a value".to_string())?,
                 );
             }
+            "--slot" | "--slot-id" => {
+                i += 1;
+                slot_id = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--slot-id requires a value".to_string())?,
+                );
+            }
+            "--placeholder" => {
+                i += 1;
+                placeholder = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--placeholder requires a value".to_string())?,
+                );
+            }
+            "--scope" | "--scoped-path" => {
+                i += 1;
+                scoped_paths.push(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--scoped-path requires a value".to_string())?,
+                );
+            }
+            "--value" => {
+                i += 1;
+                value = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--value requires a value".to_string())?,
+                );
+            }
+            "--fencing-token" => {
+                i += 1;
+                fencing_token = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| "--fencing-token requires a value".to_string())?,
+                );
+            }
             "--fast-rmeta" => fast_rmeta = true,
             "--promote-head" => promote_head = true,
             "--sync-worktree" => sync_worktree = true,
@@ -1479,9 +2107,70 @@ pub(crate) fn cmd_space_cli(args: &[String]) -> Result<i32, String> {
             let config = build_local_cli_config(Some(&repo.repo_root), true)?;
             handle_integrate(&JsonValue::object(entries), &config, &repo)?
         }
+        "register-oracle" => {
+            let mut entries = Vec::new();
+            if let Some(w) = wave_id {
+                entries.push(("wave_id", JsonValue::String(w)));
+            }
+            if let Some(s) = slot_id {
+                entries.push(("slot_id", JsonValue::String(s)));
+            }
+            if let Some(p) = placeholder {
+                entries.push(("placeholder", JsonValue::String(p)));
+            }
+            if let Some(b) = base_ref {
+                entries.push(("base_ref", JsonValue::String(b)));
+            }
+            if !scoped_paths.is_empty() {
+                entries.push((
+                    "scoped_paths",
+                    JsonValue::Array(scoped_paths.into_iter().map(JsonValue::String).collect()),
+                ));
+            }
+            let config = build_local_cli_config(Some(&repo.repo_root), true)?;
+            handle_register_oracle(&JsonValue::object(entries), &config, &repo)?
+        }
+        "bind-oracle" => {
+            let mut entries = Vec::new();
+            if let Some(w) = wave_id {
+                entries.push(("wave_id", JsonValue::String(w)));
+            }
+            if let Some(s) = slot_id {
+                entries.push(("slot_id", JsonValue::String(s)));
+            }
+            if let Some(v) = value {
+                entries.push(("value", JsonValue::String(v)));
+            }
+            if let Some(f) = fencing_token {
+                entries.push(("fencing_token", JsonValue::String(f)));
+            }
+            let config = build_local_cli_config(Some(&repo.repo_root), true)?;
+            handle_bind_oracle(&JsonValue::object(entries), &config, &repo)?
+        }
+        "abort-oracle" => {
+            let mut entries = Vec::new();
+            if let Some(w) = wave_id {
+                entries.push(("wave_id", JsonValue::String(w)));
+            }
+            if let Some(s) = slot_id {
+                entries.push(("slot_id", JsonValue::String(s)));
+            }
+            if let Some(f) = fencing_token {
+                entries.push(("fencing_token", JsonValue::String(f)));
+            }
+            let config = build_local_cli_config(Some(&repo.repo_root), true)?;
+            handle_abort_oracle(&JsonValue::object(entries), &config, &repo)?
+        }
+        "list-oracles" => {
+            let mut entries = Vec::new();
+            if let Some(w) = wave_id {
+                entries.push(("wave_id", JsonValue::String(w)));
+            }
+            handle_list_oracles(&JsonValue::object(entries), &repo)?
+        }
         other => {
             return Err(format!(
-                "unknown space subcommand '{other}' (expected status|stage|list|integrate|abort)"
+                "unknown space subcommand '{other}' (expected status|stage|list|integrate|abort|register-oracle|bind-oracle|abort-oracle|list-oracles)"
             ));
         }
     };
@@ -1876,5 +2565,294 @@ mod tests {
         )
         .expect_err("drift should reject");
         assert!(matches!(drift_err, ToolError::Message(m) if m.contains("base_ref drift")));
+    }
+
+    #[test]
+    fn oracle_register_stage_reject_pending_bind_and_integrate() {
+        let (_guard, config) = init_temp_repo("gs_test_oracle_flow");
+
+        let reg_res = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("register_oracle")),
+                ("wave_id", JsonValue::str("wo")),
+                ("slot_id", JsonValue::str("bench_score")),
+            ]),
+            &config,
+        )
+        .expect("register ok");
+        let reg_json = JsonValue::parse(&reg_res).expect("json");
+        let token = reg_json
+            .get("fencing_token")
+            .and_then(JsonValue::as_str)
+            .expect("token")
+            .to_string();
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("stage")),
+                ("wave_id", JsonValue::str("wo")),
+                ("agent_id", JsonValue::str("worker_a")),
+                (
+                    "files",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("path", JsonValue::str("REPORT.md")),
+                        (
+                            "content",
+                            JsonValue::str("Score: {{ORACLE:bench_score}} pts\n"),
+                        ),
+                    ])]),
+                ),
+            ]),
+            &config,
+        )
+        .expect("stage ok");
+
+        let pending_err = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("integrate")),
+                ("wave_id", JsonValue::str("wo")),
+            ]),
+            &config,
+        )
+        .expect_err("pending oracle must block integrate");
+        assert!(matches!(pending_err, ToolError::Message(m) if m.contains("bench_score")));
+
+        let bind_res = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("bind_oracle")),
+                ("wave_id", JsonValue::str("wo")),
+                ("slot_id", JsonValue::str("bench_score")),
+                ("value", JsonValue::str("98.4")),
+                ("fencing_token", JsonValue::str(&token)),
+            ]),
+            &config,
+        )
+        .expect("bind ok");
+        let bind_json = JsonValue::parse(&bind_res).expect("json");
+        assert_eq!(
+            bind_json
+                .get("replacements_applied")
+                .and_then(JsonValue::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            bind_json.get("blobs_rewritten").and_then(JsonValue::as_u64),
+            Some(1)
+        );
+
+        assert!(!config.root.join("REPORT.md").exists());
+
+        let int_res = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("integrate")),
+                ("wave_id", JsonValue::str("wo")),
+            ]),
+            &config,
+        )
+        .expect("integrate ok");
+        let int_json = JsonValue::parse(&int_res).expect("json");
+        let commit_oid = int_json
+            .get("commit_oid")
+            .and_then(JsonValue::as_str)
+            .expect("commit_oid");
+        let body = git_stdout(
+            &config.root,
+            &["show", &format!("{commit_oid}:REPORT.md")],
+            None,
+        )
+        .expect("show");
+        assert_eq!(body, "Score: 98.4 pts\n");
+    }
+
+    #[test]
+    fn oracle_fencing_token_mismatch_rejected() {
+        let (_guard, config) = init_temp_repo("gs_test_oracle_fence");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("register_oracle")),
+                ("wave_id", JsonValue::str("wf")),
+                ("slot_id", JsonValue::str("metric")),
+            ]),
+            &config,
+        )
+        .expect("register ok");
+
+        let err = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("bind_oracle")),
+                ("wave_id", JsonValue::str("wf")),
+                ("slot_id", JsonValue::str("metric")),
+                ("value", JsonValue::str("42")),
+                ("fencing_token", JsonValue::str("stale-token")),
+            ]),
+            &config,
+        )
+        .expect_err("wrong fencing token must fail");
+        assert!(matches!(err, ToolError::Message(m) if m.contains("fencing_token mismatch")));
+    }
+
+    #[test]
+    fn oracle_abort_blocks_remaining_placeholder_and_allows_clean_integrate() {
+        let (_guard, config) = init_temp_repo("gs_test_oracle_abort");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("register_oracle")),
+                ("wave_id", JsonValue::str("wao")),
+                ("slot_id", JsonValue::str("latency")),
+            ]),
+            &config,
+        )
+        .expect("register ok");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("stage")),
+                ("wave_id", JsonValue::str("wao")),
+                ("agent_id", JsonValue::str("worker")),
+                (
+                    "files",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("path", JsonValue::str("perf.txt")),
+                        ("content", JsonValue::str("p99={{ORACLE:latency}}ms\n")),
+                    ])]),
+                ),
+            ]),
+            &config,
+        )
+        .expect("stage ok");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("abort_oracle")),
+                ("wave_id", JsonValue::str("wao")),
+                ("slot_id", JsonValue::str("latency")),
+            ]),
+            &config,
+        )
+        .expect("abort oracle ok");
+
+        let err = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("integrate")),
+                ("wave_id", JsonValue::str("wao")),
+            ]),
+            &config,
+        )
+        .expect_err("unreplaced aborted placeholder must block integrate");
+        assert!(matches!(
+            err,
+            ToolError::Message(m) if m.contains("unreplaced aborted oracle placeholder")
+        ));
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("stage")),
+                ("wave_id", JsonValue::str("wao")),
+                ("agent_id", JsonValue::str("worker")),
+                (
+                    "files",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("path", JsonValue::str("perf.txt")),
+                        ("content", JsonValue::str("p99=n/a\n")),
+                    ])]),
+                ),
+            ]),
+            &config,
+        )
+        .expect("re-stage ok");
+
+        let int_res = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("integrate")),
+                ("wave_id", JsonValue::str("wao")),
+            ]),
+            &config,
+        )
+        .expect("integrate ok after removing placeholder");
+        let parsed = JsonValue::parse(&int_res).expect("json");
+        assert_eq!(
+            parsed.get("status").and_then(JsonValue::as_str),
+            Some("integrated")
+        );
+    }
+
+    #[test]
+    fn oracle_already_bound_substitutes_during_stage() {
+        let (_guard, config) = init_temp_repo("gs_test_oracle_prebound");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("register_oracle")),
+                ("wave_id", JsonValue::str("wpb")),
+                ("slot_id", JsonValue::str("version_tag")),
+            ]),
+            &config,
+        )
+        .expect("register ok");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("bind_oracle")),
+                ("wave_id", JsonValue::str("wpb")),
+                ("slot_id", JsonValue::str("version_tag")),
+                ("value", JsonValue::str("v0.7.3")),
+            ]),
+            &config,
+        )
+        .expect("bind ok");
+
+        call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("stage")),
+                ("wave_id", JsonValue::str("wpb")),
+                ("agent_id", JsonValue::str("worker")),
+                (
+                    "files",
+                    JsonValue::Array(vec![JsonValue::object(vec![
+                        ("path", JsonValue::str("VERSION")),
+                        ("content", JsonValue::str("{{ORACLE:version_tag}}\n")),
+                    ])]),
+                ),
+            ]),
+            &config,
+        )
+        .expect("stage ok");
+
+        let list_res = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("list_oracles")),
+                ("wave_id", JsonValue::str("wpb")),
+            ]),
+            &config,
+        )
+        .expect("list ok");
+        let list_json = JsonValue::parse(&list_res).expect("json");
+        assert_eq!(
+            list_json.get("status").and_then(JsonValue::as_str),
+            Some("ok")
+        );
+
+        let int_res = call_tool(
+            JsonValue::object(vec![
+                ("action", JsonValue::str("integrate")),
+                ("wave_id", JsonValue::str("wpb")),
+            ]),
+            &config,
+        )
+        .expect("integrate ok");
+        let int_json = JsonValue::parse(&int_res).expect("json");
+        let commit_oid = int_json
+            .get("commit_oid")
+            .and_then(JsonValue::as_str)
+            .expect("commit_oid");
+        let body = git_stdout(
+            &config.root,
+            &["show", &format!("{commit_oid}:VERSION")],
+            None,
+        )
+        .expect("show");
+        assert_eq!(body, "v0.7.3\n");
     }
 }

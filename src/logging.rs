@@ -275,15 +275,22 @@ pub(crate) fn summarize_tool_args(name: &str, args: &JsonValue) -> String {
                 .get("wave_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("default");
+            let slot = args.get("slot_id").and_then(|v| v.as_str()).unwrap_or("-");
             let has_tok = args
                 .get("lease_token")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| !s.is_empty());
+            let has_fence = args
+                .get("fencing_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty());
             format!(
-                "action={} wave={} lease_token={}",
+                "action={} wave={} slot={} lease_token={} fencing_token={}",
                 truncate_log_val(action, 24),
                 truncate_log_val(wave, 48),
-                if has_tok { "[REDACTED]" } else { "none" }
+                truncate_log_val(slot, 48),
+                if has_tok { "[REDACTED]" } else { "none" },
+                if has_fence { "[REDACTED]" } else { "none" }
             )
         }
         "git_inspect" => {
