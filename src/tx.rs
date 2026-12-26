@@ -1853,6 +1853,24 @@ fn op_symbol_and_identifiers(op: &TxOp) -> (Option<&str>, Vec<String>) {
     }
 }
 
+fn op_code_snippet(op: &TxOp) -> Option<(SourceLang, String)> {
+    let lang = detect_source_lang(Path::new(&op.raw_path));
+    match &op.kind {
+        TxOpKind::ReplaceSymbol { new_code, .. } => Some((lang, new_code.clone())),
+        TxOpKind::ReplaceLines { new_text, .. } => Some((lang, new_text.clone())),
+        TxOpKind::Edit { hunks } => {
+            let mut combined = String::new();
+            for h in hunks {
+                combined.push_str(&h.new_text);
+                combined.push('\n');
+            }
+            Some((lang, combined))
+        }
+        TxOpKind::Write { content, .. } => Some((lang, content.clone())),
+        TxOpKind::Delete => None,
+    }
+}
+
 fn notify_mtp_oracle_verified(config: &Config, committed_ops: &[TxOp]) {
     for op in committed_ops {
         if matches!(op.kind, TxOpKind::Delete) {
@@ -1867,6 +1885,14 @@ fn notify_mtp_oracle_verified(config: &Config, committed_ops: &[TxOp]) {
             sym,
             &idents,
         );
+        if let Some((lang, code)) = op_code_snippet(op) {
+            crate::mtp::rehabilitate_verified_code_patterns(
+                &config.root,
+                config.state_dir.as_deref(),
+                &code,
+                lang,
+            );
+        }
     }
 }
 
@@ -1883,6 +1909,16 @@ fn notify_mtp_oracle_quarantined(config: &Config, ops: &[TxOp], culprits: &BTree
                     sym,
                     &idents,
                 );
+                if let Some((lang, code)) = op_code_snippet(op) {
+                    crate::mtp::record_quarantined_code_patterns(
+                        &config.root,
+                        config.state_dir.as_deref(),
+                        &rel,
+                        sym,
+                        &code,
+                        lang,
+                    );
+                }
             }
         }
     } else if ops.len() == 1 && !matches!(ops[0].kind, TxOpKind::Delete) {
@@ -1895,6 +1931,16 @@ fn notify_mtp_oracle_quarantined(config: &Config, ops: &[TxOp], culprits: &BTree
             sym,
             &idents,
         );
+        if let Some((lang, code)) = op_code_snippet(&ops[0]) {
+            crate::mtp::record_quarantined_code_patterns(
+                &config.root,
+                config.state_dir.as_deref(),
+                &rel,
+                sym,
+                &code,
+                lang,
+            );
+        }
     }
 }
 

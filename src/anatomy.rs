@@ -21,7 +21,7 @@ use crate::index::{
 use crate::json::{JsonValue, json_escape};
 use crate::logging::{format_utc_timestamp, security_log, truncate_log_val};
 use crate::mcp::ToolError;
-use crate::mtp::{QuarantinedSpanInfo, active_quarantined_spans};
+use crate::mtp::{QuarantinedSpanInfo, active_quarantined_patterns, active_quarantined_spans};
 use crate::oauth::AppState;
 use crate::ownership::{ActiveLeaseSnapshot, ActiveScopeKind, anatomy_symbols_overlap};
 use crate::symbols::{SourceLang, SymbolSpan, detect_source_lang};
@@ -363,6 +363,28 @@ fn collect_repo_quarantines(
         .collect()
 }
 
+fn collect_repo_quarantined_pattern_count(config: &Config, repo: &DiscoveredRepo) -> usize {
+    let mut hashes = BTreeSet::new();
+    let prefix = if repo.repo_path == "." || repo.repo_path.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", repo.repo_path.trim_end_matches('/'))
+    };
+
+    for pat in active_quarantined_patterns(&config.root, config.state_dir.as_deref()) {
+        let norm = pat.rel_path.replace('\\', "/");
+        if prefix.is_empty() || norm.starts_with(&prefix) {
+            hashes.insert(pat.pattern_hash_hex);
+        }
+    }
+    if repo.canon_path != config.root {
+        for pat in active_quarantined_patterns(&repo.canon_path, config.state_dir.as_deref()) {
+            hashes.insert(pat.pattern_hash_hex);
+        }
+    }
+    hashes.len()
+}
+
 /// Builds the `GET /api/anatomy/repos` JSON payload.
 pub(crate) fn build_repos_json(config: &Config) -> JsonValue {
     let discovered = discover_workspace_repos(config);
@@ -426,6 +448,7 @@ pub(crate) fn build_repos_json(config: &Config) -> JsonValue {
 
         let quarantines = collect_repo_quarantines(config, &repo);
         let quarantined_count = quarantines.len();
+        let quarantined_pattern_count = collect_repo_quarantined_pattern_count(config, &repo);
         let updated_iso = if updated_at > 0 {
             format_utc_timestamp(updated_at)
         } else {
@@ -464,6 +487,10 @@ pub(crate) fn build_repos_json(config: &Config) -> JsonValue {
             (
                 "quarantined_count",
                 JsonValue::int(quarantined_count as i64),
+            ),
+            (
+                "quarantined_pattern_count",
+                JsonValue::int(quarantined_pattern_count as i64),
             ),
         ]);
 

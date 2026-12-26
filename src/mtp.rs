@@ -35,6 +35,27 @@ const DEFAULT_MAX_CONTINUATION_TOKENS: usize = 48;
 /// Default minimum Q16.16 Laplace lower confidence bound required to push (`~0.70`).
 pub(crate) const DEFAULT_MIN_PUSH_LCB_Q16: u32 = 45_875;
 
+/// Initial repellent pheromone deposit in Q16.16 (`1.5`).
+const DELTA_ANTI_ETA_Q16: u32 = 98_304;
+/// Maximum capped repellent pheromone in Q16.16 (`8.0`).
+const MAX_ANTI_ETA_Q16: u32 = 524_288;
+/// Minimum active repellent threshold in Q16.16 (`0.125`).
+const MIN_ACTIVE_ANTI_ETA_Q16: u32 = 8_192;
+/// Maximum number of retained quarantined code patterns per workspace.
+const MAX_QUARANTINED_PATTERNS: usize = 256;
+/// Multiplicative decay factor per verified epoch (`floor(0.90 * 65536)`).
+const ANTI_ETA_DECAY_NUM_Q16: u64 = 58_982;
+/// Maximum epoch delta before unconditional evaporation.
+const MAX_DECAY_EPOCHS: u64 = 64;
+/// Maximum length of stored skeleton preview in ASCII bytes.
+const MAX_SKELETON_PREVIEW_LEN: usize = 96;
+/// Minimum normalized token count for a clause to be eligible for quarantine.
+const MIN_PATTERN_TOKENS: usize = 5;
+/// `log2(e)` in Q32.32 fixed-point (`1.4426950408889634 * 2^32`).
+const LOG2E_Q32: u128 = 6_196_328_019;
+/// `ln(2)` in Q32.32 fixed-point (`0.6931471805599453 * 2^32`).
+const LN2_Q32: u128 = 2_977_044_472;
+
 #[cfg(test)]
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -78,6 +99,27 @@ struct OracleSpanRecord {
     identifiers: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuarantinedPatternRecord {
+    pattern_hash: u64,
+    skeleton: String,
+    anti_eta_q16: u32,
+    hits: u32,
+    last_epoch: u64,
+    rel_path: String,
+    symbol: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuarantinedPatternInfo {
+    pub(crate) pattern_hash_hex: String,
+    pub(crate) skeleton: String,
+    pub(crate) hits: u32,
+    pub(crate) effective_anti_eta_q16: u32,
+    pub(crate) rel_path: String,
+    pub(crate) symbol: Option<String>,
+}
+
 #[derive(Default)]
 struct OracleWorkspaceState {
     loaded_from_disk: bool,
@@ -85,6 +127,7 @@ struct OracleWorkspaceState {
     records: Vec<OracleSpanRecord>,
     superseded_identifiers: HashSet<String>,
     quarantined_identifiers: HashSet<String>,
+    quarantined_patterns: Vec<QuarantinedPatternRecord>,
 }
 
 fn oracle_registry() -> &'static Mutex<HashMap<PathBuf, OracleWorkspaceState>> {
@@ -181,12 +224,15 @@ fn load_oracle_from_disk(canon_root: &Path, state_dir: &Path) -> Option<OracleWo
         }
     }
 
+    let quarantined_patterns = deserialize_quarantined_patterns(root.get("quarantined_patterns"));
+
     Some(OracleWorkspaceState {
         loaded_from_disk: true,
         epoch,
         records,
         superseded_identifiers,
         quarantined_identifiers,
+        quarantined_patterns,
     })
 }
 
@@ -238,6 +284,10 @@ fn save_oracle_to_disk(canon_root: &Path, state_dir: &Path, state: &OracleWorksp
         (
             "quarantined_identifiers",
             JsonValue::Array(quar_sorted.into_iter().map(|s| JsonValue::str(s)).collect()),
+        ),
+        (
+            "quarantined_patterns",
+            serialize_quarantined_patterns(&state.quarantined_patterns),
         ),
     ]);
 
@@ -444,6 +494,701 @@ pub(crate) fn active_quarantined_spans(
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
     out
+}
+
+fn is_preserved_token(ident: &str) -> bool {
+    matches!(
+        ident,
+        "if" | "else"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "let"
+            | "mut"
+            | "const"
+            | "static"
+            | "unsafe"
+            | "await"
+            | "async"
+            | "try"
+            | "catch"
+            | "throw"
+            | "raise"
+            | "def"
+            | "fn"
+            | "pub"
+            | "impl"
+            | "as"
+            | "in"
+            | "true"
+            | "false"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "null"
+            | "undefined"
+            | "unwrap"
+            | "expect"
+            | "unreachable"
+            | "todo"
+            | "transmute"
+            | "get_unchecked"
+            | "set_len"
+            | "from_raw_parts"
+            | "panic"
+    )
+}
+
+fn is_complexity_delimiter_or_op(tok: &str) -> bool {
+    matches!(
+        tok,
+        "[" | "(" | "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "==" | "!=" | "<" | ">" | "?" | "!"
+    )
+}
+
+fn is_pattern_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_pattern_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn rust_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if start + 2 >= len || bytes[start] != b'\'' {
+        return None;
+    }
+    if bytes[start + 1] == b'\\' {
+        let mut j = start + 2;
+        while j < len && j < start + 12 && bytes[j] != b'\n' {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        None
+    } else if bytes[start + 2] == b'\'' {
+        Some(start + 3)
+    } else {
+        None
+    }
+}
+
+fn tokenize_code_clauses(code: &str, lang: SourceLang) -> Vec<Vec<String>> {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let hash_comments = is_hash_comment_lang(lang);
+    let is_rust = matches!(lang, SourceLang::Rust);
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    let flush_clause = |clauses: &mut Vec<Vec<String>>, current: &mut Vec<String>| {
+        if !current.is_empty() {
+            clauses.push(std::mem::take(current));
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if b == b';' || b == b'{' || b == b'}' || (lang == SourceLang::Python && b == b'\n') {
+            flush_clause(&mut clauses, &mut current);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if hash_comments && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !hash_comments && b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if is_rust && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
+        if is_rust && (b == b'r' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'r')) {
+            let mut j = if b == b'b' { i + 2 } else { i + 1 };
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut matched_hashes = 0usize;
+                        while matched_hashes < hashes
+                            && j + 1 + matched_hashes < len
+                            && bytes[j + 1 + matched_hashes] == b'#'
+                        {
+                            matched_hashes += 1;
+                        }
+                        if matched_hashes == hashes {
+                            j += 1 + hashes;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                current.push("$str".to_owned());
+                i = if closed { j } else { len };
+                continue;
+            }
+        }
+        if b == b'"' || (is_rust && b == b'b' && i + 1 < len && bytes[i + 1] == b'"') {
+            i = if b == b'b' { i + 2 } else { i + 1 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            current.push("$str".to_owned());
+            continue;
+        }
+        if b == b'\'' {
+            if is_rust {
+                if let Some(end) = rust_char_literal_end(bytes, i) {
+                    current.push("$str".to_owned());
+                    i = end;
+                    continue;
+                }
+                current.push("'".to_owned());
+                i += 1;
+                continue;
+            }
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            current.push("$str".to_owned());
+            continue;
+        }
+        if b.is_ascii_digit() {
+            if b == b'0'
+                && i + 1 < len
+                && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+            {
+                i += 2;
+                while i < len && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            } else {
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if i < len && matches!(bytes[i], b'e' | b'E') {
+                    let mut exp = i + 1;
+                    if exp < len && matches!(bytes[exp], b'+' | b'-') {
+                        exp += 1;
+                    }
+                    if exp < len && bytes[exp].is_ascii_digit() {
+                        i = exp;
+                        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            if i < len && is_pattern_ident_start(bytes[i]) {
+                while i < len && is_pattern_ident_cont(bytes[i]) {
+                    i += 1;
+                }
+            }
+            current.push("$num".to_owned());
+            continue;
+        }
+        if is_pattern_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_pattern_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let ident = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
+            current.push(ident.to_owned());
+            continue;
+        }
+        if b == b'(' && i + 1 < len && bytes[i + 1] == b')' {
+            current.push("()".to_owned());
+            i += 2;
+            continue;
+        }
+        if i + 1 < len {
+            let op = match &bytes[i..i + 2] {
+                b"==" => Some("=="),
+                b"!=" => Some("!="),
+                b"<=" => Some("<="),
+                b">=" => Some(">="),
+                b"=>" => Some("=>"),
+                b"->" => Some("->"),
+                b"<<" => Some("<<"),
+                b">>" => Some(">>"),
+                b"&&" => Some("&&"),
+                b"||" => Some("||"),
+                b"::" => Some("::"),
+                b"+=" => Some("+="),
+                b"-=" => Some("-="),
+                b"*=" => Some("*="),
+                b"/=" => Some("/="),
+                b"%=" => Some("%="),
+                _ => None,
+            };
+            if let Some(tok) = op {
+                current.push(tok.to_owned());
+                i += 2;
+                continue;
+            }
+        }
+        if b.is_ascii_graphic() {
+            current.push((b as char).to_string());
+        }
+        i += 1;
+    }
+
+    flush_clause(&mut clauses, &mut current);
+    clauses
+}
+
+fn normalize_clause_tokens(tokens: &[String]) -> Option<(u64, String)> {
+    if tokens.len() < MIN_PATTERN_TOKENS || !tokens.iter().any(|t| is_complexity_delimiter_or_op(t))
+    {
+        return None;
+    }
+
+    let mut id_map: Vec<&str> = Vec::new();
+    let mut normalized: Vec<String> = Vec::with_capacity(tokens.len());
+
+    for tok in tokens {
+        let first = tok.as_bytes().first().copied().unwrap_or(0);
+        if tok == "$str"
+            || tok == "$num"
+            || !is_pattern_ident_start(first)
+            || is_preserved_token(tok)
+        {
+            normalized.push(tok.clone());
+        } else {
+            let slot = if let Some(pos) = id_map.iter().position(|&seen| seen == tok.as_str()) {
+                pos
+            } else {
+                let pos = id_map.len();
+                id_map.push(tok.as_str());
+                pos
+            };
+            normalized.push(format!("$id{slot}"));
+        }
+    }
+
+    let skeleton = normalized.join(" ");
+    let digest = sha256(skeleton.as_bytes());
+    let hash = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+
+    let preview = if skeleton.len() > MAX_SKELETON_PREVIEW_LEN {
+        let mut end = MAX_SKELETON_PREVIEW_LEN;
+        while end > 0 && !skeleton.is_char_boundary(end) {
+            end -= 1;
+        }
+        skeleton[..end].to_owned()
+    } else {
+        skeleton
+    };
+
+    Some((hash, preview))
+}
+
+pub(crate) fn extract_normalized_code_patterns(code: &str, lang: SourceLang) -> Vec<(u64, String)> {
+    let clauses = tokenize_code_clauses(code, lang);
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut out: Vec<(u64, String)> = Vec::new();
+
+    for tokens in &clauses {
+        if let Some((h, skel)) = normalize_clause_tokens(tokens)
+            && seen.insert(h)
+        {
+            out.push((h, skel));
+        }
+        if let Some(eq_idx) = tokens.iter().position(|t| t == "=")
+            && eq_idx + 1 < tokens.len()
+            && let Some((h, skel)) = normalize_clause_tokens(&tokens[eq_idx + 1..])
+            && seen.insert(h)
+        {
+            out.push((h, skel));
+        }
+    }
+
+    out
+}
+
+pub(crate) fn exp_neg_q16(eta_q16: u32) -> u32 {
+    if eta_q16 == 0 {
+        return Q16_ONE as u32;
+    }
+    let t_q16 = (u128::from(eta_q16) * LOG2E_Q32) >> 32;
+    let k = t_q16 >> 16;
+    if k >= 16 {
+        return 1;
+    }
+    let frac_q16 = t_q16 & 0xFFFF;
+    let u_q24 = ((frac_q16 * LN2_Q32) >> 24) as u64;
+    let one_q24: u64 = 1 << 24;
+
+    let term1 = u_q24;
+    let term2 = ((u128::from(term1) * u128::from(u_q24)) >> 24) as u64 / 2;
+    let term3 = ((u128::from(term2) * u128::from(u_q24)) >> 24) as u64 / 3;
+    let term4 = ((u128::from(term3) * u128::from(u_q24)) >> 24) as u64 / 4;
+    let term5 = ((u128::from(term4) * u128::from(u_q24)) >> 24) as u64 / 5;
+    let term6 = ((u128::from(term5) * u128::from(u_q24)) >> 24) as u64 / 6;
+
+    let pos = one_q24 + term2 + term4 + term6;
+    let neg = term1 + term3 + term5;
+    let exp_frac_q16 = (pos.saturating_sub(neg) + (1 << 7)) >> 8;
+    (exp_frac_q16 >> (k as u32)).clamp(1, Q16_ONE) as u32
+}
+
+fn effective_anti_eta_q16(rec: &QuarantinedPatternRecord, current_epoch: u64) -> u32 {
+    let dt = current_epoch.saturating_sub(rec.last_epoch);
+    if dt > MAX_DECAY_EPOCHS {
+        return 0;
+    }
+    let mut eta = u64::from(rec.anti_eta_q16);
+    for _ in 0..dt {
+        eta = (eta * ANTI_ETA_DECAY_NUM_Q16) >> 16;
+        if eta < u64::from(MIN_ACTIVE_ANTI_ETA_Q16) {
+            return 0;
+        }
+    }
+    if eta < u64::from(MIN_ACTIVE_ANTI_ETA_Q16) {
+        0
+    } else {
+        eta.min(u64::from(u32::MAX)) as u32
+    }
+}
+
+fn apply_pattern_repellent_weight(
+    state: &OracleWorkspaceState,
+    candidate_text: &str,
+    lang: SourceLang,
+    raw_weight_q16: u64,
+) -> u64 {
+    if state.quarantined_patterns.is_empty() || raw_weight_q16 == 0 {
+        return raw_weight_q16;
+    }
+    let patterns = extract_normalized_code_patterns(candidate_text, lang);
+    if patterns.is_empty() {
+        return raw_weight_q16;
+    }
+    let mut max_anti_eta = 0u32;
+    for (hash, _) in patterns {
+        if let Some(rec) = state
+            .quarantined_patterns
+            .iter()
+            .find(|r| r.pattern_hash == hash)
+        {
+            let eff = effective_anti_eta_q16(rec, state.epoch);
+            if eff > max_anti_eta {
+                max_anti_eta = eff;
+            }
+        }
+    }
+    if max_anti_eta == 0 {
+        return raw_weight_q16;
+    }
+    let decay_q16 = u64::from(exp_neg_q16(max_anti_eta));
+    ((u128::from(raw_weight_q16) * u128::from(decay_q16)) >> 16) as u64
+}
+
+fn apply_quarantined_patterns(
+    state: &mut OracleWorkspaceState,
+    rel_path: &str,
+    symbol: Option<&str>,
+    code: &str,
+    lang: SourceLang,
+) {
+    let patterns = extract_normalized_code_patterns(code, lang);
+    if patterns.is_empty() {
+        return;
+    }
+    let current_epoch = state.epoch;
+    for (hash, skeleton) in patterns {
+        if let Some(rec) = state
+            .quarantined_patterns
+            .iter_mut()
+            .find(|r| r.pattern_hash == hash)
+        {
+            let base = effective_anti_eta_q16(rec, current_epoch);
+            rec.anti_eta_q16 = base
+                .saturating_add(DELTA_ANTI_ETA_Q16)
+                .min(MAX_ANTI_ETA_Q16);
+            rec.hits = rec.hits.saturating_add(1);
+            rec.last_epoch = current_epoch;
+            rec.rel_path = rel_path.to_owned();
+            if symbol.is_some() {
+                rec.symbol = symbol.map(ToOwned::to_owned);
+            }
+            if !skeleton.is_empty() {
+                rec.skeleton = skeleton;
+            }
+        } else {
+            state.quarantined_patterns.push(QuarantinedPatternRecord {
+                pattern_hash: hash,
+                skeleton,
+                anti_eta_q16: DELTA_ANTI_ETA_Q16,
+                hits: 1,
+                last_epoch: current_epoch,
+                rel_path: rel_path.to_owned(),
+                symbol: symbol.map(ToOwned::to_owned),
+            });
+        }
+    }
+
+    while state.quarantined_patterns.len() > MAX_QUARANTINED_PATTERNS {
+        if let Some((evict_idx, _)) =
+            state
+                .quarantined_patterns
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, rec)| {
+                    (
+                        effective_anti_eta_q16(rec, current_epoch),
+                        rec.last_epoch,
+                        rec.hits,
+                    )
+                })
+        {
+            state.quarantined_patterns.swap_remove(evict_idx);
+        } else {
+            break;
+        }
+    }
+}
+
+fn apply_rehabilitate_patterns(state: &mut OracleWorkspaceState, code: &str, lang: SourceLang) {
+    let patterns = extract_normalized_code_patterns(code, lang);
+    if patterns.is_empty() || state.quarantined_patterns.is_empty() {
+        return;
+    }
+    let hashes: HashSet<u64> = patterns.into_iter().map(|(h, _)| h).collect();
+    let current_epoch = state.epoch;
+    state.quarantined_patterns.retain_mut(|rec| {
+        if hashes.contains(&rec.pattern_hash) {
+            let eff = effective_anti_eta_q16(rec, current_epoch) / 2;
+            if eff < MIN_ACTIVE_ANTI_ETA_Q16 {
+                return false;
+            }
+            rec.anti_eta_q16 = eff;
+            rec.last_epoch = current_epoch;
+            true
+        } else {
+            effective_anti_eta_q16(rec, current_epoch) >= MIN_ACTIVE_ANTI_ETA_Q16
+        }
+    });
+}
+
+fn collect_active_quarantined_patterns(
+    state: &OracleWorkspaceState,
+) -> Vec<QuarantinedPatternInfo> {
+    let mut active: Vec<QuarantinedPatternInfo> = state
+        .quarantined_patterns
+        .iter()
+        .filter_map(|rec| {
+            let eff = effective_anti_eta_q16(rec, state.epoch);
+            if eff < MIN_ACTIVE_ANTI_ETA_Q16 {
+                return None;
+            }
+            Some(QuarantinedPatternInfo {
+                pattern_hash_hex: format!("{:016x}", rec.pattern_hash),
+                skeleton: rec.skeleton.clone(),
+                hits: rec.hits,
+                effective_anti_eta_q16: eff,
+                rel_path: rec.rel_path.clone(),
+                symbol: rec.symbol.clone(),
+            })
+        })
+        .collect();
+    active.sort_by(|a, b| {
+        b.effective_anti_eta_q16
+            .cmp(&a.effective_anti_eta_q16)
+            .then_with(|| b.hits.cmp(&a.hits))
+            .then_with(|| a.pattern_hash_hex.cmp(&b.pattern_hash_hex))
+    });
+    active
+}
+
+fn serialize_quarantined_patterns(patterns: &[QuarantinedPatternRecord]) -> JsonValue {
+    let items = patterns
+        .iter()
+        .map(|rec| {
+            let sym_val = match rec.symbol.as_deref() {
+                Some(s) => JsonValue::str(s),
+                None => JsonValue::Null,
+            };
+            JsonValue::object(vec![
+                (
+                    "pattern_hash",
+                    JsonValue::String(format!("{:016x}", rec.pattern_hash)),
+                ),
+                ("skeleton", JsonValue::str(&rec.skeleton)),
+                ("anti_eta_q16", JsonValue::int(i64::from(rec.anti_eta_q16))),
+                ("hits", JsonValue::int(i64::from(rec.hits))),
+                (
+                    "last_epoch",
+                    JsonValue::int(rec.last_epoch.min(i64::MAX as u64) as i64),
+                ),
+                ("rel_path", JsonValue::str(&rec.rel_path)),
+                ("symbol", sym_val),
+            ])
+        })
+        .collect();
+    JsonValue::Array(items)
+}
+
+fn deserialize_quarantined_patterns(val: Option<&JsonValue>) -> Vec<QuarantinedPatternRecord> {
+    let Some(JsonValue::Array(arr)) = val else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(hash_hex) = item.get("pattern_hash").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let Ok(pattern_hash) = u64::from_str_radix(hash_hex, 16) else {
+            continue;
+        };
+        let skeleton = item
+            .get("skeleton")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let anti_eta_q16 = item
+            .get("anti_eta_q16")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0)
+            .min(u64::from(MAX_ANTI_ETA_Q16)) as u32;
+        let hits = item
+            .get("hits")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1)
+            .min(u64::from(u32::MAX)) as u32;
+        let last_epoch = item
+            .get("last_epoch")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let rel_path = item
+            .get("rel_path")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let symbol = item
+            .get("symbol")
+            .and_then(JsonValue::as_str)
+            .map(ToOwned::to_owned);
+        out.push(QuarantinedPatternRecord {
+            pattern_hash,
+            skeleton,
+            anti_eta_q16,
+            hits,
+            last_epoch,
+            rel_path,
+            symbol,
+        });
+    }
+    out
+}
+
+pub(crate) fn record_quarantined_code_patterns(
+    workspace_root: &Path,
+    state_dir: Option<&Path>,
+    rel_path: &str,
+    symbol: Option<&str>,
+    code: &str,
+    lang: SourceLang,
+) {
+    let canon_root = canonicalize_root(workspace_root);
+    let mut guard = oracle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let state = ensure_oracle_loaded(&mut guard, &canon_root, state_dir);
+    apply_quarantined_patterns(state, rel_path, symbol, code, lang);
+    if let Some(dir) = state_dir {
+        save_oracle_to_disk(&canon_root, dir, state);
+    }
+}
+
+pub(crate) fn rehabilitate_verified_code_patterns(
+    workspace_root: &Path,
+    state_dir: Option<&Path>,
+    code: &str,
+    lang: SourceLang,
+) {
+    let canon_root = canonicalize_root(workspace_root);
+    let mut guard = oracle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let state = ensure_oracle_loaded(&mut guard, &canon_root, state_dir);
+    apply_rehabilitate_patterns(state, code, lang);
+    if let Some(dir) = state_dir {
+        save_oracle_to_disk(&canon_root, dir, state);
+    }
+}
+
+pub(crate) fn active_quarantined_patterns(
+    workspace_root: &Path,
+    state_dir: Option<&Path>,
+) -> Vec<QuarantinedPatternInfo> {
+    let canon_root = canonicalize_root(workspace_root);
+    let mut guard = oracle_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let state = ensure_oracle_loaded(&mut guard, &canon_root, state_dir);
+    collect_active_quarantined_patterns(state)
 }
 
 fn oracle_span_status(
@@ -1909,23 +2654,40 @@ pub(crate) fn propose_continuations(
         }
     }
 
-    drop(oracle_guard);
-
     if groups.is_empty() {
         return Vec::new();
     }
 
-    let total_weight: u64 = groups.values().map(|g| g.weight_q16).sum();
-    if total_weight == 0 {
+    let total_unpenalized_weight: u64 = groups.values().map(|g| g.weight_q16).sum();
+    if total_unpenalized_weight == 0 {
         return Vec::new();
     }
+
+    for g in groups.values_mut() {
+        let combined_clause = format!("{prefix}{}", g.continuation);
+        let pen_full = apply_pattern_repellent_weight(
+            oracle_state,
+            &combined_clause,
+            SourceLang::Rust,
+            g.weight_q16,
+        );
+        let pen_cont = apply_pattern_repellent_weight(
+            oracle_state,
+            &g.continuation,
+            SourceLang::Rust,
+            g.weight_q16,
+        );
+        g.weight_q16 = pen_full.min(pen_cont);
+    }
+
+    drop(oracle_guard);
 
     let mut candidates: Vec<MtpContinuationCandidate> = groups
         .into_values()
         .map(|g| {
-            let raw_share =
-                ((g.weight_q16.saturating_mul(Q16_ONE)) / total_weight).min(Q16_ONE) as u32;
-            let lcb_denom = total_weight.saturating_add(ALPHA_0_Q16);
+            let raw_share = ((g.weight_q16.saturating_mul(Q16_ONE)) / total_unpenalized_weight)
+                .min(Q16_ONE) as u32;
+            let lcb_denom = total_unpenalized_weight.saturating_add(ALPHA_0_Q16);
             let lcb = ((g.weight_q16.saturating_mul(Q16_ONE)) / lcb_denom).min(Q16_ONE) as u32;
             MtpContinuationCandidate {
                 continuation: g.continuation,
@@ -2005,11 +2767,20 @@ fn format_q16_two_decimals(q16: u32) -> String {
     format!("{}.{:02}", pct / 100, pct % 100)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn format_push_mtp_tail_block(
     pushed: &[(String, MtpContinuationCandidate)],
     forbidden_identifiers: &[String],
 ) -> String {
-    if pushed.is_empty() && forbidden_identifiers.is_empty() {
+    format_push_mtp_tail_block_with_patterns(pushed, forbidden_identifiers, &[])
+}
+
+pub(crate) fn format_push_mtp_tail_block_with_patterns(
+    pushed: &[(String, MtpContinuationCandidate)],
+    forbidden_identifiers: &[String],
+    quarantined_patterns: &[QuarantinedPatternInfo],
+) -> String {
+    if pushed.is_empty() && forbidden_identifiers.is_empty() && quarantined_patterns.is_empty() {
         return String::new();
     }
 
@@ -2041,6 +2812,21 @@ pub(crate) fn format_push_mtp_tail_block(
             out.push('`');
         }
         out.push('\n');
+    }
+
+    if !quarantined_patterns.is_empty() {
+        out.push_str("=== [Epistemic Pattern Quarantine — Avoid Renamed Bug Skeletons] ===\n");
+        for pat in quarantined_patterns.iter().take(8) {
+            let loc = pat.symbol.as_deref().map_or_else(
+                || pat.rel_path.clone(),
+                |s| format!("{}::{s}", pat.rel_path),
+            );
+            let eta_str = format_q16_two_decimals(pat.effective_anti_eta_q16);
+            out.push_str(&format!(
+                "- [{}] `{}` (hits={}, anti_eta={eta_str}, src={loc})\n",
+                pat.pattern_hash_hex, pat.skeleton, pat.hits
+            ));
+        }
     }
 
     out
@@ -2544,5 +3330,172 @@ pub fn process_payment(amount: u64) -> Result<Receipt, Error> {
         let serialized = json_val.to_json_string();
         let parsed = JsonValue::parse(&serialized).expect("valid JSON");
         assert_eq!(parsed.get("epoch").and_then(JsonValue::as_u64), Some(7));
+    }
+
+    #[test]
+    fn pattern_positional_id_rename_invariance_and_relational_distinction() {
+        let code_a = "arr[idx] = arr[idx + 1];";
+        let code_b = "buf[pos] = buf[pos + 99];";
+        let pa = extract_normalized_code_patterns(code_a, SourceLang::Rust);
+        let pb = extract_normalized_code_patterns(code_b, SourceLang::Rust);
+        assert!(!pa.is_empty(), "expected patterns for code_a");
+        assert_eq!(pa, pb, "variable renames and numeric changes must collide");
+
+        let code_diff = "arr[idx] = other[j + 1];";
+        let pd = extract_normalized_code_patterns(code_diff, SourceLang::Rust);
+        assert_ne!(
+            pa[0].0, pd[0].0,
+            "a[i] = a[i+1] and a[i] = b[j+1] must have distinct skeleton hashes"
+        );
+    }
+
+    #[test]
+    fn pattern_trivial_clause_rejection_and_hazard_preservation() {
+        assert!(extract_normalized_code_patterns("Ok(())", SourceLang::Rust).is_empty());
+        assert!(extract_normalized_code_patterns("foo();", SourceLang::Rust).is_empty());
+        assert!(extract_normalized_code_patterns("let x = 1;", SourceLang::Rust).is_empty());
+        assert!(
+            extract_normalized_code_patterns("// a[i] = a[i + 1];\n", SourceLang::Rust).is_empty()
+        );
+        assert!(
+            extract_normalized_code_patterns("# a[i] = a[i + 1]\n", SourceLang::Python).is_empty()
+        );
+
+        let p_unwrap =
+            extract_normalized_code_patterns("let x = foo.get(i).unwrap();", SourceLang::Rust);
+        let p_expect = extract_normalized_code_patterns(
+            "let x = foo.get(i).expect(\"msg\");",
+            SourceLang::Rust,
+        );
+        assert_ne!(p_unwrap[0].0, p_expect[0].0);
+        assert!(p_unwrap[0].1.contains("unwrap"));
+        assert!(p_expect[0].1.contains("expect"));
+    }
+
+    #[test]
+    fn exp_neg_q16_accuracy_monotonicity_and_lcb_suppression() {
+        assert_eq!(exp_neg_q16(0), 65_536);
+        let e1 = exp_neg_q16(65_536);
+        assert!((i64::from(e1) - 24_109).abs() <= 2, "exp(-1) got {e1}");
+        let e15 = exp_neg_q16(DELTA_ANTI_ETA_Q16);
+        assert!((i64::from(e15) - 14_623).abs() <= 2, "exp(-1.5) got {e15}");
+        let e8 = exp_neg_q16(MAX_ANTI_ETA_Q16);
+        assert!((i64::from(e8) - 22).abs() <= 2, "exp(-8) got {e8}");
+
+        let mut prev = exp_neg_q16(0);
+        for x in (1_000..=MAX_ANTI_ETA_Q16).step_by(4_096) {
+            let cur = exp_neg_q16(x);
+            assert!(cur <= prev, "non-monotonic at x={x}: {cur} > {prev}");
+            prev = cur;
+        }
+
+        let mut state = OracleWorkspaceState::default();
+        let bad_code = "let v = items[idx + 1];";
+        apply_quarantined_patterns(
+            &mut state,
+            "src/lib.rs",
+            Some("f"),
+            bad_code,
+            SourceLang::Rust,
+        );
+
+        for spans in [1u64, 10u64] {
+            let raw = spans * 4 * Q16_ONE;
+            let pen = apply_pattern_repellent_weight(&state, bad_code, SourceLang::Rust, raw);
+            let lcb = ((pen * Q16_ONE) / (raw + ALPHA_0_Q16)) as u32;
+            assert!(
+                lcb < DEFAULT_MIN_PUSH_LCB_Q16,
+                "quarantined LCB {lcb} for {spans} spans must drop below {DEFAULT_MIN_PUSH_LCB_Q16}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_rehabilitation_evaporation_and_json_roundtrip() {
+        let mut state = OracleWorkspaceState {
+            epoch: 3,
+            ..Default::default()
+        };
+        let code = "arr[idx] = arr[idx + 1];";
+        apply_quarantined_patterns(&mut state, "src/a.rs", Some("step"), code, SourceLang::Rust);
+        let json_val = serialize_quarantined_patterns(&state.quarantined_patterns);
+        let restored = deserialize_quarantined_patterns(Some(&json_val));
+        assert_eq!(restored, state.quarantined_patterns);
+
+        apply_rehabilitate_patterns(&mut state, code, SourceLang::Rust);
+        let after_one = collect_active_quarantined_patterns(&state);
+        assert_eq!(after_one[0].effective_anti_eta_q16, DELTA_ANTI_ETA_Q16 / 2);
+
+        state.epoch += 64;
+        assert!(collect_active_quarantined_patterns(&state).is_empty());
+    }
+
+    #[test]
+    fn propose_continuations_demotes_renamed_bug_pattern_below_push_gate() {
+        let tmp = make_temp_dir("mtp_pat_demote");
+        let state_dir = tmp.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let src_a =
+            "pub fn step_a(buf: &mut [u32], idx: usize) {\n    buf[idx] = buf[idx + 1];\n}\n";
+        let src_b =
+            "pub fn step_b(buf: &mut [u32], idx: usize) {\n    buf[idx] = buf[idx + 1];\n}\n";
+        let src_c =
+            "pub fn step_c(buf: &mut [u32], idx: usize) {\n    buf[idx] = buf[idx + 1];\n}\n";
+        let fa = tmp.join("a.rs");
+        let fb = tmp.join("b.rs");
+        let fc = tmp.join("c.rs");
+        fs::write(&fa, src_a).unwrap();
+        fs::write(&fb, src_b).unwrap();
+        fs::write(&fc, src_c).unwrap();
+
+        let files = vec![
+            ("a.rs".to_owned(), fa),
+            ("b.rs".to_owned(), fb),
+            ("c.rs".to_owned(), fc),
+        ];
+        let idx = load_or_build_mtp_index(&tmp, Some(&state_dir), &files);
+
+        let before = evaluate_epistemic_push_mtp(
+            &idx,
+            &tmp,
+            Some(&state_dir),
+            "(buf: &mut [u32], idx: usize) {\n    buf[idx] = ",
+            None,
+            None,
+            DEFAULT_MIN_PUSH_LCB_Q16,
+            24,
+        );
+        assert!(
+            matches!(before, PushDisposition::Pushed(_)),
+            "expected push before pattern quarantine, got {before:?}"
+        );
+
+        // Quarantine the same bug skeleton in an unrelated file with renamed variables!
+        record_quarantined_code_patterns(
+            &tmp,
+            Some(&state_dir),
+            "other.rs",
+            Some("broken_shift"),
+            "arr[pos] = arr[pos + 99];",
+            SourceLang::Rust,
+        );
+
+        let after = evaluate_epistemic_push_mtp(
+            &idx,
+            &tmp,
+            Some(&state_dir),
+            "(buf: &mut [u32], idx: usize) {\n    buf[idx] = ",
+            None,
+            None,
+            DEFAULT_MIN_PUSH_LCB_Q16,
+            24,
+        );
+        assert!(
+            matches!(after, PushDisposition::BelowConfidence { .. }),
+            "expected renamed bug skeleton to demote below confidence gate, got {after:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

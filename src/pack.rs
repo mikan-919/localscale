@@ -1269,8 +1269,11 @@ fn build_pack_mtp_tail(
         config.state_dir.as_deref(),
         &active_ids,
     );
+    let quar_patterns =
+        crate::mtp::active_quarantined_patterns(&config.root, config.state_dir.as_deref());
 
-    let mut tail = crate::mtp::format_push_mtp_tail_block(&pushed, &forbidden);
+    let mut tail =
+        crate::mtp::format_push_mtp_tail_block_with_patterns(&pushed, &forbidden, &quar_patterns);
     if req.include_dfa_mask {
         let bridge = resolve_vocab_bridge(config, req.bvocab_path.as_deref(), &mtp_idx)?;
         let forbidden_tids = collect_forbidden_token_ids(&bridge, &forbidden);
