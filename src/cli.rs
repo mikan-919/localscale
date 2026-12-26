@@ -814,6 +814,8 @@ fn cmd_impact(args: &[String]) -> Result<i32, String> {
     let mut proposed_sig: Option<String> = None;
     let mut hops: Option<i64> = None;
     let mut budget_tokens: Option<i64> = None;
+    let mut invariants: Vec<JsonValue> = Vec::new();
+    let mut what_if: Vec<JsonValue> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -850,6 +852,20 @@ fn cmd_impact(args: &[String]) -> Result<i32, String> {
                     v.parse()
                         .map_err(|_| format!("invalid --budget-tokens value: {v}"))?,
                 );
+            }
+            "--invariant" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--invariant requires a constraint expression")?;
+                invariants.push(JsonValue::str(v));
+            }
+            "--what-if" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--what-if requires a constraint expression")?;
+                what_if.push(JsonValue::str(v));
             }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown impact flag: {flag}"));
@@ -894,6 +910,12 @@ fn cmd_impact(args: &[String]) -> Result<i32, String> {
     if let Some(b) = budget_tokens {
         fields.push(("budget_tokens", JsonValue::int(b)));
     }
+    if !invariants.is_empty() {
+        fields.push(("invariants", JsonValue::Array(invariants)));
+    }
+    if !what_if.is_empty() {
+        fields.push(("what_if", JsonValue::Array(what_if)));
+    }
 
     let config = build_local_cli_config(root.as_deref(), false)?;
     let payload = JsonValue::object(fields);
@@ -911,6 +933,8 @@ fn cmd_tx(args: &[String]) -> Result<i32, String> {
     let mut partial = false;
     let mut dry_run = false;
     let mut lease_token: Option<String> = None;
+    let mut invariants: Vec<JsonValue> = Vec::new();
+    let mut what_if: Vec<JsonValue> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -953,6 +977,20 @@ fn cmd_tx(args: &[String]) -> Result<i32, String> {
                         .clone(),
                 );
             }
+            "--invariant" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--invariant requires a constraint expression")?;
+                invariants.push(JsonValue::str(v));
+            }
+            "--what-if" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--what-if requires a constraint expression")?;
+                what_if.push(JsonValue::str(v));
+            }
             other => return Err(format!("unknown tx flag: {other}")),
         }
         i += 1;
@@ -992,6 +1030,12 @@ fn cmd_tx(args: &[String]) -> Result<i32, String> {
     }
     if let Some(tok) = lease_token {
         map.insert("lease_token".to_string(), JsonValue::str(&tok));
+    }
+    if !invariants.is_empty() {
+        map.insert("invariants".to_string(), JsonValue::Array(invariants));
+    }
+    if !what_if.is_empty() {
+        map.insert("what_if".to_string(), JsonValue::Array(what_if));
     }
 
     let config = build_local_cli_config(root.as_deref(), true)?;

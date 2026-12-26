@@ -158,6 +158,46 @@ pub(crate) fn impact_check_tool_def() -> JsonValue {
                 ),
             ]),
         ),
+        (
+            "invariants",
+            JsonValue::object(vec![
+                ("type", JsonValue::str("array")),
+                (
+                    "maxItems",
+                    JsonValue::int(crate::unsat::MAX_USER_CONSTRAINTS as i64),
+                ),
+                (
+                    "items",
+                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                ),
+                (
+                    "description",
+                    JsonValue::str(
+                        "Optional pre-wave integer/interval/difference-logic invariants (e.g., 'RING_BYTES in 64..=4096', 'HEAD + 8 <= TAIL', 'BATCH <= MAX_BATCH') verified against workspace constants and what_if overrides.",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "what_if",
+            JsonValue::object(vec![
+                ("type", JsonValue::str("array")),
+                (
+                    "maxItems",
+                    JsonValue::int(crate::unsat::MAX_USER_CONSTRAINTS as i64),
+                ),
+                (
+                    "items",
+                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                ),
+                (
+                    "description",
+                    JsonValue::str(
+                        "Optional counterfactual constant overrides or interval assumptions (e.g., 'MAX_BATCH == 128', 'RING_BYTES == 8192') substituted before checking invariants.",
+                    ),
+                ),
+            ]),
+        ),
     ]);
 
     JsonValue::object(vec![
@@ -198,6 +238,8 @@ struct ImpactArgs {
     hops: usize,
     max_hits_per_symbol: usize,
     budget_tokens: Option<usize>,
+    invariants: Vec<crate::unsat::ConstraintAtom>,
+    what_if: Vec<crate::unsat::ConstraintAtom>,
 }
 
 #[derive(Debug, Clone)]
@@ -530,7 +572,19 @@ pub(crate) fn tool_impact_check_ctx(
         }
     }
 
-    // Step 5: Format compact Markdown report.
+    // Step 5: Format compact Markdown report (plus optional Pre-Wave What-If & UNSAT section).
+    let unsat_section = if !parsed.invariants.is_empty() || !parsed.what_if.is_empty() {
+        Some(evaluate_impact_unsat(
+            &hop1_results,
+            &scanned_files,
+            &cache,
+            &parsed.what_if,
+            &parsed.invariants,
+        ))
+    } else {
+        None
+    };
+
     let scope_display: Vec<&str> = scopes.iter().map(|(_, label)| label.as_str()).collect();
     let mut report = format_report(
         &scope_display,
@@ -542,6 +596,13 @@ pub(crate) fn tool_impact_check_ctx(
         &hop2_results,
         &checklist,
     );
+    if let Some(ref sec) = unsat_section {
+        if !report.ends_with('\n') {
+            report.push('\n');
+        }
+        report.push('\n');
+        report.push_str(sec);
+    }
     if let Some(budget) = parsed.budget_tokens
         && crate::index::estimate_tokens(&report) > budget
     {
@@ -693,6 +754,22 @@ fn parse_args(args: &JsonValue) -> Result<ImpactArgs, ToolError> {
         }
     };
 
+    let invariants = crate::unsat::parse_json_constraint_array(
+        args.get("invariants"),
+        "invariants",
+        "invariant",
+        crate::unsat::AtomPriority::UserInvariant,
+    )
+    .map_err(ToolError::Message)?;
+
+    let what_if = crate::unsat::parse_json_constraint_array(
+        args.get("what_if"),
+        "what_if",
+        "what_if",
+        crate::unsat::AtomPriority::UserWhatIf,
+    )
+    .map_err(ToolError::Message)?;
+
     Ok(ImpactArgs {
         targets,
         scope_path,
@@ -700,7 +777,88 @@ fn parse_args(args: &JsonValue) -> Result<ImpactArgs, ToolError> {
         hops,
         max_hits_per_symbol,
         budget_tokens,
+        invariants,
+        what_if,
     })
+}
+
+fn evaluate_impact_unsat(
+    hop1_results: &[(ResolvedTargetDef, Vec<RefHit>, bool)],
+    scanned_files: &[(String, PathBuf)],
+    cache: &HashMap<PathBuf, FileCacheEntry>,
+    what_if: &[crate::unsat::ConstraintAtom],
+    invariants: &[crate::unsat::ConstraintAtom],
+) -> String {
+    let mut referenced = BTreeSet::new();
+    for a in what_if {
+        a.collect_referenced_names(&mut referenced);
+    }
+    for a in invariants {
+        a.collect_referenced_names(&mut referenced);
+    }
+    let leaf_needles: Vec<String> = referenced
+        .iter()
+        .map(|s| s.rsplit_once("::").map(|(_, l)| l).unwrap_or(s).to_owned())
+        .collect();
+
+    let target_abs: std::collections::HashSet<&Path> = hop1_results
+        .iter()
+        .map(|(def, _, _)| def.abs_path.as_path())
+        .collect();
+
+    let mut consts = Vec::new();
+    for (display_rel, abs_path) in scanned_files {
+        let lang = detect_source_lang(abs_path);
+        if !matches!(
+            lang,
+            SourceLang::Rust
+                | SourceLang::CudaCpp
+                | SourceLang::TypeScript
+                | SourceLang::Python
+                | SourceLang::Go
+        ) {
+            continue;
+        }
+        let priority = if target_abs.contains(abs_path.as_path()) {
+            crate::unsat::AtomPriority::Extracted
+        } else {
+            crate::unsat::AtomPriority::Background
+        };
+
+        if let Some(cached) = cache.get(abs_path) {
+            if leaf_needles.iter().any(|n| cached.content.contains(n)) {
+                consts.extend(crate::unsat::extract_workspace_scalar_constants(
+                    &cached.content,
+                    cached.lang,
+                    display_rel,
+                    priority,
+                ));
+            }
+            continue;
+        }
+
+        let Ok(meta) = fs::metadata(abs_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_READ_BYTES as u64 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(abs_path) else {
+            continue;
+        };
+        if leaf_needles.iter().any(|n| content.contains(n)) {
+            consts.extend(crate::unsat::extract_workspace_scalar_constants(
+                &content,
+                lang,
+                display_rel,
+                priority,
+            ));
+        }
+    }
+
+    let atoms = crate::unsat::assemble_pre_wave_atoms(&consts, what_if, invariants);
+    let report = crate::unsat::solve_constraints(&atoms);
+    crate::unsat::format_unsat_report(&report)
 }
 
 fn target_display_path(_target: &ResolvedTarget, raw_path: &str) -> String {
@@ -1806,4 +1964,74 @@ pub(crate) fn compute_anatomy_impact_json(
         ("file_impacts", JsonValue::Array(file_impacts_json)),
         ("edges", JsonValue::Array(edges_json)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impact_check_evaluates_counterfactual_what_if_and_unsat_core() {
+        let dir = crate::config::create_private_temp_dir(&std::env::temp_dir(), "impact_unsat")
+            .expect("create temp dir");
+        fs::write(
+            dir.join("limits.rs"),
+            "pub const MAX_RING_BYTES: usize = 4096;\npub const HEADER_BYTES: usize = 128;\npub fn alloc_ring() -> usize { MAX_RING_BYTES }\n",
+        )
+        .unwrap();
+        let cfg = crate::config::build_local_cli_config(Some(&dir), false).expect("test config");
+        let mut ctx = ExecContext::new(None, None, None);
+
+        let sat_args = JsonValue::object(vec![
+            (
+                "targets",
+                JsonValue::Array(vec![JsonValue::object(vec![
+                    ("path", JsonValue::str("limits.rs")),
+                    ("symbol", JsonValue::str("alloc_ring")),
+                ])]),
+            ),
+            (
+                "invariants",
+                JsonValue::Array(vec![
+                    JsonValue::str("HEADER_BYTES + 256 <= MAX_RING_BYTES"),
+                    JsonValue::str("MAX_RING_BYTES in 512..=8192"),
+                ]),
+            ),
+        ]);
+        let sat_out = tool_impact_check_ctx(&sat_args, &cfg, &mut ctx).unwrap();
+        assert!(sat_out.contains("Status: SAT"), "got: {sat_out}");
+
+        let unsat_args = JsonValue::object(vec![
+            (
+                "targets",
+                JsonValue::Array(vec![JsonValue::object(vec![
+                    ("path", JsonValue::str("limits.rs")),
+                    ("symbol", JsonValue::str("alloc_ring")),
+                ])]),
+            ),
+            (
+                "what_if",
+                JsonValue::Array(vec![JsonValue::str("MAX_RING_BYTES == 256")]),
+            ),
+            (
+                "invariants",
+                JsonValue::Array(vec![
+                    JsonValue::str("HEADER_BYTES + 256 <= MAX_RING_BYTES"),
+                    JsonValue::str("MAX_RING_BYTES in 64..=8192"),
+                ]),
+            ),
+        ]);
+        let unsat_out = tool_impact_check_ctx(&unsat_args, &cfg, &mut ctx).unwrap();
+        assert!(unsat_out.contains("Status: UNSAT"), "got: {unsat_out}");
+        assert!(
+            unsat_out.contains("MAX_RING_BYTES == 256"),
+            "got: {unsat_out}"
+        );
+        assert!(
+            unsat_out.contains("HEADER_BYTES + 256 <= MAX_RING_BYTES"),
+            "got: {unsat_out}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

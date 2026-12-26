@@ -931,6 +931,8 @@ struct ParsedTxRequest {
     dry_run: bool,
     lease_token: Option<String>,
     release_lease_on_commit: bool,
+    invariants: Vec<crate::unsat::ConstraintAtom>,
+    what_if: Vec<crate::unsat::ConstraintAtom>,
 }
 
 struct QuarantinedOp {
@@ -1200,6 +1202,46 @@ pub(crate) fn apply_transaction_tool_def() -> JsonValue {
                             ),
                         ),
                         (
+                            "invariants",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "maxItems",
+                                    JsonValue::int(crate::unsat::MAX_USER_CONSTRAINTS as i64),
+                                ),
+                                (
+                                    "items",
+                                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                                ),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional pre-wave integer/interval/difference-logic invariants (e.g., 'RING_BYTES in 64..=4096', 'HEAD + 8 <= TAIL') checked on post-edit code BEFORE touching disk or spawning rustc; aborts fail-closed with Minimal Unsatisfiable Core (MUS) if UNSAT.",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
+                            "what_if",
+                            JsonValue::object(vec![
+                                ("type", JsonValue::str("array")),
+                                (
+                                    "maxItems",
+                                    JsonValue::int(crate::unsat::MAX_USER_CONSTRAINTS as i64),
+                                ),
+                                (
+                                    "items",
+                                    JsonValue::object(vec![("type", JsonValue::str("string"))]),
+                                ),
+                                (
+                                    "description",
+                                    JsonValue::str(
+                                        "Optional counterfactual constant overrides or assumptions paired with invariants.",
+                                    ),
+                                ),
+                            ]),
+                        ),
+                        (
                             "verify_mux_candidates",
                             JsonValue::object(vec![
                                 ("type", JsonValue::str("array")),
@@ -1391,7 +1433,13 @@ pub(crate) fn tool_apply_transaction_ctx(
     if req.dry_run {
         let plan = synthesize_plan(config, &req.ops, req.lease_token.as_deref())
             .map_err(ToolError::Message)?;
-        return Ok(format_dry_run_report(&plan, &req.ops));
+        let unsat_note = enforce_pre_wave_unsat_gate(config, &req, &plan)?;
+        let mut out = format_dry_run_report(&plan, &req.ops);
+        if let Some(sec) = unsat_note {
+            out.push('\n');
+            out.push_str(&sec);
+        }
+        return Ok(out);
     }
 
     let lock_paths = collect_target_paths_for_lock(
@@ -1419,6 +1467,7 @@ pub(crate) fn tool_apply_transaction_ctx(
 
     let mut plan = synthesize_plan(config, &req.ops, req.lease_token.as_deref())
         .map_err(ToolError::Message)?;
+    let unsat_note = enforce_pre_wave_unsat_gate(config, &req, &plan)?;
     apply_plan(&mut plan).map_err(|err| {
         let rb_err = rollback_plan(&plan);
         let suffix = match rb_err {
@@ -1430,7 +1479,12 @@ pub(crate) fn tool_apply_transaction_ctx(
 
     let Some(verify_cmd) = effective_verify else {
         let _ = release_committed_leases(config, &req, &req.ops, &BTreeSet::new());
-        return Ok(format_commit_report(&plan, None, &[]));
+        let mut out = format_commit_report(&plan, None, &[]);
+        if let Some(sec) = unsat_note {
+            out.push('\n');
+            out.push_str(&sec);
+        }
+        return Ok(out);
     };
     let cwd = verify_cwd
         .as_deref()
@@ -1468,7 +1522,12 @@ pub(crate) fn tool_apply_transaction_ctx(
     if is_verify_success(&outcome) {
         notify_mtp_oracle_verified(config, &req.ops);
         let _ = release_committed_leases(config, &req, &req.ops, &BTreeSet::new());
-        return Ok(format_commit_report(&plan, Some(&outcome), &[]));
+        let mut out = format_commit_report(&plan, Some(&outcome), &[]);
+        if let Some(sec) = unsat_note {
+            out.push('\n');
+            out.push_str(&sec);
+        }
+        return Ok(out);
     }
 
     let diagnostics = parse_diagnostics(&outcome.stdout, &outcome.stderr, cwd);
@@ -1797,6 +1856,18 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
         .get("release_lease_on_commit")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let invariants = crate::unsat::parse_json_constraint_array(
+        args.get("invariants"),
+        "invariants",
+        "invariant",
+        crate::unsat::AtomPriority::UserInvariant,
+    )?;
+    let what_if = crate::unsat::parse_json_constraint_array(
+        args.get("what_if"),
+        "what_if",
+        "what_if",
+        crate::unsat::AtomPriority::UserWhatIf,
+    )?;
 
     Ok(ParsedTxRequest {
         ops,
@@ -1811,7 +1882,139 @@ fn parse_request(args: &JsonValue, config: &Config) -> Result<ParsedTxRequest, S
         dry_run,
         lease_token,
         release_lease_on_commit,
+        invariants,
+        what_if,
     })
+}
+
+fn enforce_pre_wave_unsat_gate(
+    config: &Config,
+    req: &ParsedTxRequest,
+    plan: &TxPlan,
+) -> Result<Option<String>, ToolError> {
+    if req.invariants.is_empty() && req.what_if.is_empty() {
+        return Ok(None);
+    }
+
+    let mut referenced = BTreeSet::new();
+    for a in &req.what_if {
+        a.collect_referenced_names(&mut referenced);
+    }
+    for a in &req.invariants {
+        a.collect_referenced_names(&mut referenced);
+    }
+    let leaf_needles: Vec<String> = referenced
+        .iter()
+        .map(|s| s.rsplit_once("::").map(|(_, l)| l).unwrap_or(s).to_owned())
+        .collect();
+
+    let mut planned_canon: HashSet<PathBuf> = HashSet::with_capacity(plan.files.len());
+    let mut consts = Vec::new();
+    let mut scan_roots: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for f in &plan.files {
+        planned_canon.insert(f.canon_path.clone());
+        if let Some(m) = config.matching_mount(&f.canon_path) {
+            let mount_canon = fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone());
+            let mut probe = f.canon_path.parent().unwrap_or(&f.canon_path);
+            let mut chosen = mount_canon.clone();
+            loop {
+                if probe.join(".git").exists() || probe.join("Cargo.toml").is_file() {
+                    chosen = probe.to_path_buf();
+                    break;
+                }
+                if probe == mount_canon {
+                    break;
+                }
+                let Some(p) = probe.parent() else {
+                    break;
+                };
+                probe = p;
+            }
+            scan_roots.insert(chosen);
+        }
+
+        if let PlannedAction::Write { bytes, .. } = &f.action
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            let lang = detect_source_lang(Path::new(&f.raw_path));
+            let norm_rel = f.raw_path.replace('\\', "/");
+            let clean_rel = norm_rel.trim_start_matches("./");
+            consts.extend(crate::unsat::extract_workspace_scalar_constants(
+                text,
+                lang,
+                clean_rel,
+                crate::unsat::AtomPriority::Extracted,
+            ));
+        }
+    }
+
+    const MAX_BG_SCAN: usize = 2_000;
+    const MAX_BG_FILE_BYTES: u64 = 1024 * 1024;
+    for root in &scan_roots {
+        let mut raw_files = Vec::new();
+        crate::tools::collect_workspace_files(root, root, false, &mut raw_files, MAX_BG_SCAN);
+        for (_rel_in_root, abs_path) in raw_files {
+            let canon = fs::canonicalize(&abs_path).unwrap_or_else(|_| abs_path.clone());
+            if planned_canon.contains(&canon) {
+                continue;
+            }
+            let lang = detect_source_lang(&canon);
+            if !matches!(
+                lang,
+                SourceLang::Rust
+                    | SourceLang::CudaCpp
+                    | SourceLang::TypeScript
+                    | SourceLang::Python
+                    | SourceLang::Go
+            ) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&canon) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_BG_FILE_BYTES {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&canon) else {
+                continue;
+            };
+            if !leaf_needles.iter().any(|n| content.contains(n)) {
+                continue;
+            }
+            let display_rel = if let Some(m) = config.matching_mount(&canon) {
+                let mc = fs::canonicalize(&m.path).unwrap_or_else(|_| m.path.clone());
+                let rel = canon
+                    .strip_prefix(&mc)
+                    .unwrap_or(&canon)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if config.is_virtual_multi_root() {
+                    format!("{}/{rel}", m.name)
+                } else {
+                    rel
+                }
+            } else {
+                canon.to_string_lossy().replace('\\', "/")
+            };
+            consts.extend(crate::unsat::extract_workspace_scalar_constants(
+                &content,
+                lang,
+                &display_rel,
+                crate::unsat::AtomPriority::Background,
+            ));
+        }
+    }
+
+    let atoms = crate::unsat::assemble_pre_wave_atoms(&consts, &req.what_if, &req.invariants);
+    let report = crate::unsat::solve_constraints(&atoms);
+    let rendered = crate::unsat::format_unsat_report(&report);
+    if !report.sat {
+        return Err(ToolError::Message(format!(
+            "status: unsat_rejected\nrolled_back: true (pre-wave gate: disk untouched)\n{rendered}"
+        )));
+    }
+    Ok(Some(rendered))
 }
 
 fn rel_path_for_oracle(config: &Config, raw_path: &str) -> String {
@@ -2074,11 +2277,17 @@ fn execute_cleanroom_transaction(
 ) -> Result<String, ToolError> {
     let mut plan = synthesize_plan(config, &req.ops, req.lease_token.as_deref())
         .map_err(ToolError::Message)?;
+    let unsat_note = enforce_pre_wave_unsat_gate(config, req, &plan)?;
 
     let Some(verify_cmd) = effective_verify else {
         commit_plan_or_rollback(&mut plan)?;
         let _ = release_committed_leases(config, req, &req.ops, &BTreeSet::new());
-        return Ok(format_commit_report(&plan, None, &[]));
+        let mut out = format_commit_report(&plan, None, &[]);
+        if let Some(sec) = unsat_note {
+            out.push('\n');
+            out.push_str(&sec);
+        }
+        return Ok(out);
     };
     let cwd = verify_cwd
         .ok_or_else(|| ToolError::Message("internal error: missing verify_cwd".to_string()))?;
@@ -3812,5 +4021,87 @@ mod tests {
             Err(ToolError::Cancelled(msg)) => assert!(msg.contains("cancelled")),
             other => panic!("expected Cancelled error, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pre_wave_unsat_gate_rejects_contradiction_without_touching_disk() {
+        let dir = allocate_cleanroom_dir().unwrap();
+        let header_rs = dir.join("header.rs");
+        let ring_rs = dir.join("ring.rs");
+        fs::write(&header_rs, "pub const HEADER_BYTES: usize = 128;\n").unwrap();
+        let orig_ring = "pub const RING_BYTES: usize = 1024;\n";
+        fs::write(&ring_rs, orig_ring).unwrap();
+
+        let cfg = crate::config::build_local_cli_config(Some(&dir), false).expect("test config");
+
+        // Attempt to shrink RING_BYTES to 64 while invariant requires HEADER_BYTES + 64 <= RING_BYTES.
+        let bad_args = JsonValue::object(vec![
+            (
+                "operations",
+                JsonValue::Array(vec![JsonValue::object(vec![
+                    ("op", JsonValue::str("write")),
+                    ("path", JsonValue::str("ring.rs")),
+                    (
+                        "content",
+                        JsonValue::str("pub const RING_BYTES: usize = 64;\n"),
+                    ),
+                ])]),
+            ),
+            (
+                "invariants",
+                JsonValue::Array(vec![
+                    JsonValue::str("RING_BYTES in 32..=4096"),
+                    JsonValue::str("HEADER_BYTES + 64 <= RING_BYTES"),
+                ]),
+            ),
+        ]);
+        let mut ctx = ExecContext::new(None, None, None);
+        let err = tool_apply_transaction_ctx(&bad_args, &cfg, None, &mut ctx)
+            .expect_err("expected UNSAT gate rejection");
+        match err {
+            ToolError::Message(msg) => {
+                assert!(msg.contains("status: unsat_rejected"), "got: {msg}");
+                assert!(msg.contains("Status: UNSAT"), "got: {msg}");
+                assert!(
+                    msg.contains("HEADER_BYTES + 64 <= RING_BYTES"),
+                    "got: {msg}"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+        // Verify disk was NEVER touched!
+        assert_eq!(fs::read_to_string(&ring_rs).unwrap(), orig_ring);
+
+        // Now propose RING_BYTES = 512, which satisfies both invariants -> commits cleanly!
+        let ok_args = JsonValue::object(vec![
+            (
+                "operations",
+                JsonValue::Array(vec![JsonValue::object(vec![
+                    ("op", JsonValue::str("write")),
+                    ("path", JsonValue::str("ring.rs")),
+                    (
+                        "content",
+                        JsonValue::str("pub const RING_BYTES: usize = 512;\n"),
+                    ),
+                ])]),
+            ),
+            (
+                "invariants",
+                JsonValue::Array(vec![
+                    JsonValue::str("RING_BYTES in 32..=4096"),
+                    JsonValue::str("HEADER_BYTES + 64 <= RING_BYTES"),
+                ]),
+            ),
+        ]);
+        let ok_out = tool_apply_transaction_ctx(&ok_args, &cfg, None, &mut ctx)
+            .expect("expected SAT transaction to commit");
+        assert!(ok_out.contains("status: committed"));
+        assert!(ok_out.contains("Status: SAT"));
+        assert_eq!(
+            fs::read_to_string(&ring_rs).unwrap(),
+            "pub const RING_BYTES: usize = 512;\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

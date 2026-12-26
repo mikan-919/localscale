@@ -43,6 +43,7 @@ mod tasks;
 mod tools;
 mod tx;
 mod tx_engine;
+mod unsat;
 
 use std::io::{self, BufReader, IsTerminal};
 use std::net::{SocketAddr, TcpListener, TcpStream};
